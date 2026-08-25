@@ -152,6 +152,11 @@ class Candidate:
     doi: str = ""
     year: str = ""
     abstract: str = ""
+    # Alternate OA copies of the same work (other OpenAlex locations).
+    # download_pdf() falls back to these when the primary URL fails: the
+    # publisher-hosted primary (MDPI/Elsevier/SAGE/...) 403s any scripted
+    # client from any IP, while the repository copy downloads fine.
+    alt_urls: list = field(default_factory=list)
 
 
 # A URL whose download failed for a *transient* reason (5xx, timeout, momentary
@@ -364,10 +369,18 @@ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Itera
             src = "openalex"
         if not pdf_url or looks_like_junk(pdf_url):
             continue
+        # Every other OA location of the work is a fallback copy — usually a
+        # repository (university IR, PMC) that, unlike the publisher, does
+        # not 403 scripted downloads.
+        alt_urls: list[str] = []
+        for other in (work.get("locations") or []):
+            u = (other or {}).get("pdf_url")
+            if u and u != pdf_url and u not in alt_urls and not looks_like_junk(u):
+                alt_urls.append(u)
         yield Candidate(
             title=title, pdf_url=pdf_url, source=src, query=query,
             doi=doi, year=str(work.get("publication_year") or ""),
-            abstract=abstract,
+            abstract=abstract, alt_urls=alt_urls[:4],
         )
         n += 1
 
@@ -608,11 +621,35 @@ def head_precheck(url: str) -> str:
 def download_pdf(cand: Candidate, pdf_dir: Path, state: CrawlerState) -> Optional[dict]:
     """Fetch, validate and save one candidate; return its provenance row or None.
 
+    Tries the candidate's URL chain in order: the primary pdf_url, any
+    alternate OA locations discovered with it, and — when the work has a
+    DOI — a fresh Unpaywall lookup as the last resort. A blocked
+    publisher-hosted primary therefore no longer sinks the whole candidate
+    when a repository hosts a downloadable copy of the same paper.
+    """
+    tried: list[str] = []
+    for url in dict.fromkeys([cand.pdf_url, *cand.alt_urls]):
+        if not url:
+            continue
+        tried.append(url)
+        row = _download_url(cand, url, pdf_dir, state)
+        if row:
+            return row
+    if cand.doi:
+        alt = unpaywall_pdf_url(cand.doi)
+        if alt and alt not in tried:
+            return _download_url(cand, alt, pdf_dir, state)
+    return None
+
+
+def _download_url(cand: Candidate, url: str, pdf_dir: Path,
+                  state: CrawlerState) -> Optional[dict]:
+    """Fetch, validate and save one URL of a candidate.
+
     Outcome bookkeeping (see CrawlerState): a save or a deterministic rejection
     is *final* (URL goes to seen_urls); a transient failure is counted in
     state.failed and the URL is retried on a later run.
     """
-    url = cand.pdf_url
     if url in state.seen_urls or url in state.attempted:
         return None
     state.attempted.add(url)
