@@ -151,3 +151,55 @@ def test_openalex_alt_locations_harvested(env, monkeypatch):
     assert cands[0].pdf_url == PUB
     assert cands[0].alt_urls == [REPO, REPO2]
     assert cands[0].doi == "10.1/x"
+
+
+def _openalex_response(monkeypatch, work):
+    class _R:
+        url = "http://api"
+        def json(self):
+            return {"results": [work]}
+    monkeypatch.setattr(C, "http_get", lambda url, **kw: _R())
+
+
+TITLE = "Thermoplastic composite tensile modulus datasheet PEEK"
+
+
+def test_openalex_no_discovery_time_unpaywall_lookup(env, monkeypatch):
+    """A work without any known PDF URL is still yielded (DOI-resolvable at
+    download time) — discovery must NOT hit the Unpaywall API per work."""
+    _openalex_response(monkeypatch, {
+        "display_name": TITLE, "publication_year": 2026,
+        "doi": "https://doi.org/10.1/x",
+        "best_oa_location": {}, "locations": [],
+    })
+    cands = list(C.search_openalex("peek", 5))
+    assert env["unpaywall"]["calls"] == 0
+    assert len(cands) == 1 and cands[0].pdf_url == "" and cands[0].doi == "10.1/x"
+    # ...and the download chain resolves it via Unpaywall, on demand
+    # (restore the per-URL HTTP fake the _openalex_response patch replaced)
+    monkeypatch.setattr(
+        C, "http_get",
+        lambda url, **kw: env["script"].get(url, {"get": None})["get"])
+    env["script"][UPW] = {"head": _Head(), "get": _Get(_real_pdf_bytes())}
+    env["unpaywall"]["url"] = UPW
+    row = C.download_pdf(cands[0], env["pdf_dir"], env["state"])
+    assert row is not None and row["url"] == UPW
+
+
+def test_openalex_alt_promoted_when_primary_missing(env, monkeypatch):
+    _openalex_response(monkeypatch, {
+        "display_name": TITLE, "publication_year": 2026,
+        "doi": "https://doi.org/10.1/x",
+        "best_oa_location": {}, "locations": [{"pdf_url": REPO}],
+    })
+    cands = list(C.search_openalex("peek", 5))
+    assert len(cands) == 1
+    assert cands[0].pdf_url == REPO and cands[0].alt_urls == []
+
+
+def test_openalex_urlless_doiless_work_dropped(env, monkeypatch):
+    _openalex_response(monkeypatch, {
+        "display_name": TITLE, "publication_year": 2026,
+        "doi": None, "best_oa_location": {}, "locations": [],
+    })
+    assert list(C.search_openalex("peek", 5)) == []

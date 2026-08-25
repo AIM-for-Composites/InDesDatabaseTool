@@ -358,16 +358,10 @@ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Itera
                 for i in idxs:
                     pos[i] = word
             abstract = " ".join(pos[i] for i in sorted(pos))[:2000]
-        # Gate on relevance BEFORE the (network) Unpaywall lookup and before
-        # counting toward `limit`.
+        # Gate on relevance before counting toward `limit`.
         if relevance_score(title + " " + abstract) < min_score:
             continue
-        if not pdf_url and doi:
-            pdf_url = unpaywall_pdf_url(doi)
-            src = "unpaywall"
-        else:
-            src = "openalex"
-        if not pdf_url or looks_like_junk(pdf_url):
+        if pdf_url and looks_like_junk(pdf_url):
             continue
         # Every other OA location of the work is a fallback copy — usually a
         # repository (university IR, PMC) that, unlike the publisher, does
@@ -377,8 +371,17 @@ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Itera
             u = (other or {}).get("pdf_url")
             if u and u != pdf_url and u not in alt_urls and not looks_like_junk(u):
                 alt_urls.append(u)
+        if not pdf_url and alt_urls:
+            pdf_url = alt_urls.pop(0)
+        if not pdf_url and not doi:
+            continue                      # nothing to download, nothing to resolve
+        # NOTE: no Unpaywall lookup here. Discovery used to resolve
+        # missing-PDF works via the (throttled) Unpaywall API one DOI at a
+        # time, which scaled with page size and stalled whole cycles.
+        # download_pdf() already consults Unpaywall by DOI as its last
+        # resort, and only for candidates that are actually attempted.
         yield Candidate(
-            title=title, pdf_url=pdf_url, source=src, query=query,
+            title=title, pdf_url=pdf_url or "", source="openalex", query=query,
             doi=doi, year=str(work.get("publication_year") or ""),
             abstract=abstract, alt_urls=alt_urls[:4],
         )
