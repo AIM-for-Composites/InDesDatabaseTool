@@ -310,7 +310,7 @@ def relevance_score(text: str) -> int:
 def _passes_gate(title: str, abstract: str, pdf_url: str, min_score: int) -> bool:
     """The junk-URL + relevance gate, applied INSIDE each search lane.
 
-    The lanes over-fetch (min(limit*3, 50)) precisely because this gate
+    The lanes over-fetch (min(limit*5, 100)) precisely because this gate
     discards a good share of hits; counting toward `limit` before applying it
     made the over-fetch a no-op (the first `limit` entries were yielded and
     then filtered in main(), exactly as if nothing had been over-fetched).
@@ -334,7 +334,7 @@ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Itera
         "https://api.openalex.org/works"
         f"?search={urllib.parse.quote(query)}"
         "&filter=open_access.is_oa:true"
-        f"&per-page={min(limit * 3, 50)}"
+        f"&per-page={min(limit * 5, 100)}"
         f"&mailto={CONTACT_EMAIL}"
     )
     r = http_get(url)
@@ -405,7 +405,7 @@ S2_API_KEY = os.environ.get("S2_API_KEY") or os.environ.get("SEMANTIC_SCHOLAR_AP
 
 def search_semantic_scholar(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
     headers = {"x-api-key": S2_API_KEY} if S2_API_KEY else None
-    r = http_get(S2_API, params={"query": query, "limit": min(limit * 3, 50),
+    r = http_get(S2_API, params={"query": query, "limit": min(limit * 5, 100),
                                  "fields": S2_FIELDS}, headers=headers)
     if r is None:
         log.warning("Semantic Scholar unreachable for query %r%s", query,
@@ -447,7 +447,7 @@ def search_arxiv(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable
     # loop (see _passes_gate) so `limit` counts relevant candidates, not raw
     # entries — asking for exactly `limit` left arXiv under-yielding ~3x.
     url = (f"https://export.arxiv.org/api/query?search_query={q}"
-           f"&max_results={min(limit * 3, 50)}&sortBy=relevance")
+           f"&max_results={min(limit * 5, 100)}&sortBy=relevance")
     r = http_get(url)
     if r is None:
         log.warning("arXiv unreachable for query %r", query)
