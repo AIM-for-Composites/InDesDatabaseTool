@@ -94,7 +94,9 @@ def generate_queries(n: int, focus: str, api_key: str, model: str) -> list[str]:
             "responseSchema": QUERY_SCHEMA,
         },
     }
-    url = GEMINI_URL_TEMPLATE.format(model=model, key=api_key)
+    # Callers that don't care about the model pass "" — fall back to the
+    # project-wide default rather than building a /models//generateContent URL.
+    url = GEMINI_URL_TEMPLATE.format(model=model or GEMINI_MODEL, key=api_key)
     resp = gemini_request(url, payload, timeout=REQUEST_TIMEOUT_S)  # retry/backoff
     if resp is None:
         return []
