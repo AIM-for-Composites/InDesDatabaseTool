@@ -9,3 +9,4 @@ pint           # unit normalization — extraction.py (value_si / unit_canonical
 PyMuPDF        # PDF text extraction (import fitz) — extraction.py grounding + scanned detection
 psycopg[binary]  # Postgres mirror — batch_ingest.py --pg / pg_migrate.py (the DB the HF Space reads)
 # ocrmypdf     # optional — OCR for scanned/image-only PDFs (not required)
+# boto3        # optional — --link-figures uploads linked PNGs to S3 when S3_BUCKET is set (figure_links.py)
