@@ -82,6 +82,10 @@ Python 3.11+. The API key is read from the environment only — never hardcode i
 python pdf_crawler.py                 # writes crawl_out/pdfs/
 
 # 2. ingest into the SQLite mirror
+#    NOTE: put --db on a path OneDrive does NOT sync (e.g. %LOCALAPPDATA%\aim\).
+#    OneDrive's file locking can corrupt or stall SQLite writes mid-ingest;
+#    the project folder itself is OneDrive-synced, so the bare filename below
+#    is only safe while sync is paused.
 python batch_ingest.py --input crawl_out/pdfs --db materials_mirror.sqlite \
     --review review_queue.csv --report run_report.json
 
