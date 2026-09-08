@@ -61,6 +61,14 @@ def test_known_numbers_gate_continuations_but_not_the_first():
     assert L.parse_figure_refs("Fig. 9", known_numbers={1, 2}) == [(9, None)]
 
 
+def test_sanity_cap_applies_when_figure_numbers_are_unknown():
+    # no harvested captions to check against: an absurd first number is noise,
+    # not a citation of a figure the harvest missed
+    assert L.parse_figure_refs("see Fig. 999") == []
+    # a PDF that really announces figure 999 keeps the citation
+    assert L.parse_figure_refs("see Fig. 999", known_numbers={999}) == [(999, None)]
+
+
 def test_caption_number_is_anchored_to_the_label():
     assert L.caption_figure_number("Fig. 3. Stress-strain curves") == 3
     assert L.caption_figure_number("Figure 12: modulus") == 12
@@ -141,6 +149,28 @@ def test_fallback_is_off_by_default_and_marked_when_on():
     r = _row("strength was 824 MPa", page=9, prop="Density", mat="PA6")
     L.link_rows_to_figures([r], figs, allow_fallback=True)
     assert r.figure_id == ""
+
+
+def test_fallback_score_stays_below_the_citation_band():
+    # same page + near-total caption token overlap used to reach 0.90+, which
+    # the docs reserve for real citations; the clamp keeps fallback at <= 0.89
+    figs = [_fig("f1", 3, "Fig. 1 Tensile strength PEKK composite laminates")]
+    r = _row("strength was 824 MPa", page=3, prop="Tensile strength",
+             mat="PEKK composite laminates")
+    L.link_rows_to_figures([r], figs, allow_fallback=True)
+    assert r.figure_id == "f1" and r.figure_link_score == 0.89
+    assert r.figure_link_score < L.CITATION_BASE_SCORE
+    assert r.figure_link_signals == "page, tokens"
+
+
+def test_empty_token_sets_are_no_evidence():
+    assert L._token_overlap("", "") == 0.0
+    # public-API caller with empty prop/mat + an uncaptioned same-page figure
+    # must not produce a (previously perfect-scoring) link out of nothing
+    figs = [_fig("f1", 3, "")]
+    r = _row("no citation", page=3, prop="", mat="")
+    L.link_rows_to_figures([r], figs, allow_fallback=True)
+    assert r.figure_id == "" and r.figure_link_score is None
 
 
 def test_figure_rows_and_prelinked_rows_are_skipped_and_missing_is_counted():
@@ -382,6 +412,28 @@ def test_link_stage_failure_leaves_rows_unlinked_but_inserted(tmp_path, fake_gem
     assert res.link_error.startswith("link_stage_error:RuntimeError")
     assert all(r[3] is None for r in _rows(conn))
     assert bi.summarize([res])["figure_links"]["link_errors_by_kind"] == {"link_stage_error": 1}
+
+
+def test_backfill_failure_rolls_back_partial_figure_writes(tmp_path, fake_gemini, monkeypatch):
+    """A link stage that dies after store_linked_figure has written must not
+    let that write ride the connection's NEXT commit as orphan provenance."""
+    pdf = _link_pdf(tmp_path)
+    conn = bi.init_db(tmp_path / "m.sqlite")
+    first = bi.process_pdf(pdf, conn, "k")                       # no linking
+    assert first.inserted == 4
+    real = bi.store_linked_figure
+    stored = []
+    def store_then_boom(c, fig):
+        real(c, fig)
+        stored.append(fig.figure_id)
+        raise RuntimeError("s3 exploded")
+    monkeypatch.setattr(bi, "store_linked_figure", store_then_boom)
+    res = bi.process_pdf(pdf, conn, "k",
+                         link_opts=bi.LinkOptions(out_dir=tmp_path / "figs", upload_s3=False))
+    assert res.link_error.startswith("link_stage_error:RuntimeError") and len(stored) == 1
+    conn.commit()            # the next PDF in a real run commits on this connection
+    assert conn.execute("SELECT count(*) FROM figures").fetchone()[0] == 0
+    assert all(r[3] is None for r in _rows(conn))
 
 
 def test_link_and_figure_stage_together_keep_figure_status(tmp_path, fake_gemini):

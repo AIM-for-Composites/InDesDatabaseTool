@@ -151,7 +151,7 @@ def parse_figure_refs(text: str,
                         if known is None or k in known:
                             refs.append((k, None))
             else:
-                if num > MAX_FIGURE_NUMBER and known is not None and num not in known:
+                if num > MAX_FIGURE_NUMBER and (known is None or num not in known):
                     break
             refs.append((num, letter))
             prev = num
@@ -185,8 +185,7 @@ def _tokenize(s: str) -> list[str]:
 
 def _token_overlap(a: str, b: str) -> float:
     sa, sb = set(_tokenize(a)), set(_tokenize(b))
-    if not sa and not sb:
-        return 1.0
+    # Two empty token sets are absence of evidence, not a perfect match.
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)
@@ -347,7 +346,10 @@ def link_rows_to_figures(rows: list[Any], figures: list[Any],
                 fp = getattr(fig, "page", None)
                 pscore = _page_score(page, fp)
                 tscore = _token_overlap(f"{pname} {mname}", getattr(fig, "caption", "") or "")
-                score = W_PAGE_NOEMBED * pscore + W_TOKEN_NOEMBED * tscore
+                # Fallback links must stay below the citation band: the schema
+                # docs and --figure-link-fallback help promise score < 0.90.
+                score = min(W_PAGE_NOEMBED * pscore + W_TOKEN_NOEMBED * tscore,
+                            CITATION_BASE_SCORE - 0.01)
                 if score < MAP_MIN_SCORE:
                     continue
                 signals = []

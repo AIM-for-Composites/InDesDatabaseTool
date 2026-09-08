@@ -588,6 +588,12 @@ def _run_link_stage(
             row.figure_id = row.figure_id if (row.origin or "text") == "figure" else ""
             row.figure_ref = ""; row.figure_link_score = None
             row.figure_link_signals = ""; row.image_url = ""; row.image = b""
+        try:
+            # Pending store_linked_figure writes must not ride the caller's
+            # next commit as partial figure provenance.
+            conn.rollback()
+        except Exception:
+            pass
     return info
 
 

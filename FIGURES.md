@@ -307,7 +307,8 @@ own sentence (`0.80`, `citation_near_quote`) and then the sentence after it
 figure_id            the cited figure (same column figure rows use for the figure they were read from;
                      `origin` tells the two apart)
 figure_ref           citation as parsed, e.g. "Fig. 3(b)"
-figure_link_score    0.95 / 0.90 citation, 0.80 same sentence, 0.70 next sentence, < 0.90 fallback
+figure_link_score    citation 0.90, same sentence 0.80, next sentence 0.70 — each +0.05 when the
+                     figure sits on the row's own page (0.95 / 0.85 / 0.75); fallback capped at 0.89
 figure_link_signals  "figure_citation, page_confirm" | "citation_near_quote" | "citation_next_sentence" | "page, tokens"
 image_url            S3 ref when S3_BUCKET is configured (mapper5 convention), else NULL
 image                PNG bytes when --embed-figure-images, else NULL
@@ -343,7 +344,8 @@ read back, linked, and updated in place — value and status untouched. A link
 stage failure never loses a row: rows are inserted unlinked and `link_error`
 is recorded (`figure_links.link_errors_by_kind` in the run report).
 
-Run report: `figure_links` = `rows_linked`, `link_rate` (linked share of the
+Run report: `figure_links` = `rows_seen` (text rows the pass examined),
+`rows_linked`, `link_rate` (linked share of the
 rows inserted this run), `figures_harvested`, `via_citation`,
 `via_near_quote`, `via_fallback`, `cited_but_missing` (rows citing a figure
 number the harvest has no figure for — usually the cap or a junk-filtered
