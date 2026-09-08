@@ -26,6 +26,9 @@ database. Built for the ME8930 course project.
             │   • grounds every value in the PDF text
             │   • unit-normalizes (pint) → value_si / unit_canonical
             ├──────────────────────────────┐
+            │   figure_links.py (--link-figures, opt-in)  2a. text row → cited figure
+            │     • local harvest, "see Fig. 3" → figure_id/figure_ref/score on the row
+            │     • image_url / image filled so the shared Space shows the plot per row
             │                              ▼
             │              figures.py  (--figures, opt-in)   2b. PDF figures → estimates
             │                • harvest: rasters + vector plots → PNGs (+ caption, page, bbox)
@@ -42,8 +45,8 @@ database. Built for the ME8930 course project.
 
 See **[EXTRACTION.md](EXTRACTION.md)** for the extraction schema, per-row
 statuses, unit handling, and DB columns, and **[FIGURES.md](FIGURES.md)** for
-figure harvesting, classification, mining, the `figures` table and the cost
-model.
+figure harvesting, classification, mining, the `figures` table, the cost
+model, and figure citation linking.
 
 ## Components
 
@@ -55,6 +58,7 @@ model.
 | `crawler_ui.py` | Streamlit UI for the crawler |
 | `extraction.py` | **Single source of truth** for the Gemini prompt/schema + all post-extraction processing (grounding, unit normalization, classification, dedup) |
 | `figures.py` | **Single source of truth for figures**: PyMuPDF harvest (raster + vector, captions, junk filters), one-call-per-PDF vision classification, per-plot mining → `origin='figure'` estimate rows |
+| `figure_links.py` | Figure **citation linking** for text rows (ported from the InDeS `mapper5.py` mapper, separator bug fixed): `figure_id` / `figure_ref` / score / signals + `image_url` / `image` per row; `--links-csv` labelling sheet for linkage precision |
 | `batch_ingest.py` | Batch driver: PDFs → extraction (→ `--figures` stage) → validation → SQLite mirror + review queue |
 | `migrate.py` | Non-destructive DB migration (also `batch_ingest.py --migrate`): hardening columns + `sources` re-key on `pdf_sha1` |
 | `pg_mirror.py` / `pg_migrate.py` | Postgres backend for `--pg` (the DB the HF Space reads) + its dry-run-default migration |
@@ -84,6 +88,10 @@ python batch_ingest.py --input crawl_out/pdfs --db materials_mirror.sqlite \
 # 2b. also mine figures (plots / table images) — estimates, quarantined until promoted
 python batch_ingest.py --figures --input crawl_out/pdfs --db materials_mirror.sqlite
 python batch_ingest.py --figures --no-figure-mining --input crawl_out/pdfs   # harvest+classify only
+
+# 2c. link each text row to the figure its evidence cites (local, no API calls; also backfills)
+python batch_ingest.py --link-figures --input crawl_out/pdfs --db materials_mirror.sqlite \
+    --links-csv figure_links.csv
 
 # migrate an existing DB to the latest columns (backs up .sqlite first)
 python batch_ingest.py --migrate --db materials_mirror.sqlite

@@ -273,3 +273,89 @@ verifies the figure page/caption exist.
   `--figures --pg` guard.
 - HF Space port: figure PNGs behind the review queue, per-row promote that is
   origin-aware (the agent Space's per-PDF blanket promote must exclude figure rows).
+
+## Figure citation linking (`figure_links.py`, `--link-figures`)
+
+The mining stage above reads values *off* figures. Linking does the reverse
+for the text pass: it attaches to each **text** row the harvested figure the
+row's evidence **cites** ("… 824 MPa (Fig. 2)"). A link is grounding
+evidence, not a value: the row's `value` still comes from the PDF text and its
+`status` is untouched; the row simply also points at the figure a reviewer (or
+the Space) can show next to it.
+
+The code is a port of the InDeS tool's plot–property mapper
+(`InDesDatabaseTool/page_files/categorized/Backend/mapper5.py`, Tejaswi's
+"MAP" step), adapted to this pipeline's objects:
+
+| mapper5 | here |
+|---|---|
+| `_parse_figure_refs` / `_FIG_ANCHOR_RE`, `_FIG_ITEM_RE`, `_FIG_SEP_RE` | `parse_figure_refs` — same regexes, **`^` removed from the separator** (mapper5.py:337: `pattern.match(s, pos)` anchors `^` to the string start, so "Figs. 3 and 4" only ever linked 3; CODE_CLEANUP.md), plus range expansion ("Figs. 3–5") and a guard so "Fig. 3, 25 MPa" cannot make 25 a figure |
+| `_caption_figure_number` | `caption_figure_number`, anchored to the caption label (a caption saying "compare Fig. 5" is not figure 5) |
+| citation signal `0.90 + 0.05 same page (+0.05 subplot)` | same constants; no subplot crops here, the letter is kept in `figure_ref` |
+| page + SciBERT + token fallback, `MAP_MIN_SCORE 0.45` | page + token fallback with the no-embedder weights (0.40/0.60), **off by default** (`--figure-link-fallback`); SciBERT dropped |
+| `plot_image_path` (S3 URL or local path) on the row; Space reads `image_url` / `image` | `image_url` (S3, same env names `S3_BUCKET` / `S3_PREFIX` / `AWS_DEFAULT_REGION` / `S3_PUBLIC`) and `image` (PNG bytes, `--embed-figure-images`) on the row — the two columns `Categorized_Search._load_plot_bytes` reads, so agent rows show their plot in the shared Space exactly like InDeS rows |
+
+New here: when the citation is not inside Gemini's `source_quote` (a
+fragment), the pass locates the quote in the page text and scans the quote's
+own sentence (`0.80`, `citation_near_quote`) and then the sentence after it
+(`0.70`, `citation_next_sentence`). Earlier sentences are never scanned — a
+"see Fig. 3" before the quote belongs to the previous statement.
+
+### Row columns (additive, `migrate.EXTRA_COLUMNS`)
+
+```
+figure_id            the cited figure (same column figure rows use for the figure they were read from;
+                     `origin` tells the two apart)
+figure_ref           citation as parsed, e.g. "Fig. 3(b)"
+figure_link_score    0.95 / 0.90 citation, 0.80 same sentence, 0.70 next sentence, < 0.90 fallback
+figure_link_signals  "figure_citation, page_confirm" | "citation_near_quote" | "citation_next_sentence" | "page, tokens"
+image_url            S3 ref when S3_BUCKET is configured (mapper5 convention), else NULL
+image                PNG bytes when --embed-figure-images, else NULL
+```
+
+`figures` gains `png_bytes` (SQLite): the PNG of every figure some row links
+to, so a link survives the ephemeral work dir on the Space. Only linked
+figures are stored.
+
+**Postgres gate**: the three link columns are new on the category tables
+(`image_url` / `image` already exist there — InDeS schema), so as with every
+`EXTRA_COLUMNS` change, `batch_ingest --pg` refuses to run until
+`python pg_migrate.py` (dry-run) then `--apply` has added them. `--link-figures
+--pg` itself is supported: Postgres has no `figures` table, so the link there
+is the row-level part (figure_id / ref / score / signals + image_url / image),
+which is all the Space needs.
+
+### Wiring
+
+| flag | meaning |
+|---|---|
+| `--link-figures` | master switch (off by default); local PyMuPDF harvest, **no Gemini call** |
+| `--figure-link-fallback` | also accept mapper5's page+caption-token links (score < 0.90) |
+| `--embed-figure-images` | copy the linked PNG into the row's `image` column |
+| `--no-s3` | never upload even if `S3_BUCKET` is set |
+| `--max-link-figures N` | harvest cap for the link pass (default 40; captioned figures kept first) |
+| `--links-csv PATH` | labelling sheet: every linked row + caption + PNG path + blank `link_correct` |
+
+Order inside `process_pdf`: text pass → grounding → **link** → insert (one
+INSERT per row, link included) → figure stage. On an already-ingested PDF
+(`skipped_seen_sha1`) the pass **backfills**: text rows without a link are
+read back, linked, and updated in place — value and status untouched. A link
+stage failure never loses a row: rows are inserted unlinked and `link_error`
+is recorded (`figure_links.link_errors_by_kind` in the run report).
+
+Run report: `figure_links` = `rows_linked`, `link_rate` (linked share of the
+rows inserted this run), `figures_harvested`, `via_citation`,
+`via_near_quote`, `via_fallback`, `cited_but_missing` (rows citing a figure
+number the harvest has no figure for — usually the cap or a junk-filtered
+figure), `figures_indexed`.
+
+### Measuring linkage precision / recall (paper metric 1.1)
+
+`--links-csv` is the labelling sheet: a reviewer opens `image_path`, reads
+`source_quote` + `figure_ref`, fills `link_correct` (yes / no / partial).
+Precision = yes / labelled, per `figure_link_signals` class, so the
+citation-only default and the `--figure-link-fallback` ablation can be
+reported side by side. Recall needs the gold set (FOLLOWUPS): for each gold
+row, does the paper cite a figure for it, and did the pass find it. On seven
+corpus papers (dry run, 2026-09-08) the harvest gave 6–12 numbered captions per
+paper and 85–100 % of the figure-citing sentences cited a harvested figure.

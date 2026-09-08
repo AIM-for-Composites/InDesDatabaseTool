@@ -38,6 +38,11 @@ Usage:
     python batch_ingest.py --figures --input ./pdfs --db ./materials_mirror.sqlite
     python batch_ingest.py --figures --no-figure-mining --input ./pdfs   # harvest+classify only
 
+    # figure citation linking (opt-in; local, no API calls; works with --pg;
+    # ported from the InDeS mapper — see FIGURES.md "Figure citation linking"):
+    python batch_ingest.py --link-figures --input ./pdfs --links-csv figure_links.csv
+    python batch_ingest.py --link-figures --embed-figure-images --pg --input ./pdfs
+
 Author: Mathias Heider, ME8930 course project, May 2026.
 Extraction prompt and schema now centralized in extraction.py (was adapted from
 the live Streamlit app's page_files/categorized/Backend/upload_backend.py,
@@ -144,6 +149,11 @@ class PdfResult:
     vision_calls: int = 0         # classify + mining Gemini calls
     figure_error: Optional[str] = None   # non-fatal: text rows still inserted
     figure_filters: dict[str, int] = dataclasses.field(default_factory=dict)
+    # figure-linking phase (all zero when --link-figures is off)
+    rows_linked: int = 0          # text rows that got a figure link (new or backfilled)
+    link_figures_found: int = 0   # figures harvested for the link pass (local, no API call)
+    link_stats: dict[str, int] = dataclasses.field(default_factory=dict)
+    link_error: Optional[str] = None     # non-fatal: rows are inserted unlinked
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +237,12 @@ def _row_values(row: PropertyRow) -> tuple:
         "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "origin": row.origin or "text",
         "figure_id": row.figure_id or None,
+        # figure-linking phase (None when the row links to nothing)
+        "figure_ref": row.figure_ref or None,
+        "figure_link_score": row.figure_link_score,
+        "figure_link_signals": row.figure_link_signals or None,
+        "image_url": row.image_url or None,
+        "image": row.image or None,
     }
     return tuple(mapping[c] for c in _INSERT_COLS)
 
@@ -272,10 +288,14 @@ _FIGURE_COLS = [
 ]
 
 
-def upsert_figure(conn: sqlite3.Connection, fig: Any) -> None:
+def upsert_figure(conn: sqlite3.Connection, fig: Any, png_bytes: Optional[bytes] = None) -> None:
     """Insert or refresh one harvested figure's provenance row (keyed on
     figure_id = sha of the PNG, so a re-harvest is idempotent while a later
-    classify/mine pass can update kind/status)."""
+    classify/mine pass can update kind/status).
+
+    ``png_bytes``: store the PNG itself (figure-linking phase: only for
+    figures a text row links to). An upsert without bytes never clears bytes
+    stored earlier."""
     from datetime import datetime, timezone
 
     vals = {
@@ -288,15 +308,74 @@ def upsert_figure(conn: sqlite3.Connection, fig: Any) -> None:
         "mining_status": fig.mining_status, "n_values": fig.n_values,
         "model": fig.model, "figure_prompt_version": fig.figure_prompt_version,
         "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "png_bytes": png_bytes or None,
     }
-    cols = ", ".join(_FIGURE_COLS)
-    ph = ", ".join("?" for _ in _FIGURE_COLS)
+    all_cols = _FIGURE_COLS + ["png_bytes"]
+    cols = ", ".join(all_cols)
+    ph = ", ".join("?" for _ in all_cols)
     upd = ", ".join(f"{c}=excluded.{c}" for c in _FIGURE_COLS if c != "figure_id")
+    upd += ", png_bytes=COALESCE(excluded.png_bytes, figures.png_bytes)"
     conn.execute(
         f"INSERT INTO figures ({cols}) VALUES ({ph}) "
         f"ON CONFLICT(figure_id) DO UPDATE SET {upd}",
-        tuple(vals[c] for c in _FIGURE_COLS),
+        tuple(vals[c] for c in all_cols),
     )
+
+
+# --- figure-linking phase: read rows back for a link backfill ----------------
+
+_LINK_BACKFILL_COLS = [
+    "id", "material_name", "material_abbreviation", "material_key", "material_class",
+    "section", "property_name", "value_raw", "unit", "test_condition", "comments",
+    "page", "source_quote",
+]
+
+
+def rows_for_link_backfill(conn: sqlite3.Connection, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
+    """TEXT rows of an already-ingested PDF that carry no figure link yet, as
+    (row_id, PropertyRow stub) pairs the linker can work on."""
+    cols = ", ".join(_LINK_BACKFILL_COLS)
+    cur = conn.execute(
+        f"SELECT {cols} FROM {table} WHERE source_sha1 = ? "
+        f"AND IFNULL(origin,'text') = 'text' AND figure_id IS NULL",
+        (sha1,),
+    )
+    return [_stub_row(dict(zip(_LINK_BACKFILL_COLS, rec))) for rec in cur.fetchall()]
+
+
+def _stub_row(d: dict) -> tuple[int, PropertyRow]:
+    row = PropertyRow(
+        material_name=d.get("material_name") or "", material_abbreviation=d.get("material_abbreviation") or "",
+        material_key=d.get("material_key") or "", material_class=d.get("material_class") or "",
+        section=d.get("section") or "", property_name=d.get("property_name") or "",
+        value=d.get("value_raw") or "", unit=d.get("unit") or "", english="",
+        test_condition=d.get("test_condition") or "", comments=d.get("comments") or "",
+        value_raw=d.get("value_raw") or "", page=d.get("page"), source_quote=d.get("source_quote") or "",
+    )
+    return int(d["id"]), row
+
+
+def update_row_link(conn: sqlite3.Connection, table: str, row_id: int, row: PropertyRow) -> None:
+    """Write a backfilled link onto an existing row (never touches value/status)."""
+    conn.execute(
+        f"UPDATE {table} SET figure_id = ?, figure_ref = ?, figure_link_score = ?, "
+        f"figure_link_signals = ?, image_url = COALESCE(?, image_url), image = COALESCE(?, image) "
+        f"WHERE id = ?",
+        (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
+         row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
+    )
+
+
+def store_linked_figure(conn: sqlite3.Connection, fig: Any) -> None:
+    """Figure-linking phase: make sure a figure some text row links to has a
+    `figures` row and its PNG bytes, without disturbing the kind/status a
+    --figures run may already have written for it."""
+    exists = conn.execute("SELECT 1 FROM figures WHERE figure_id = ?", (fig.figure_id,)).fetchone()
+    if exists:
+        conn.execute("UPDATE figures SET png_bytes = COALESCE(png_bytes, ?) WHERE figure_id = ?",
+                     (fig.png_bytes or None, fig.figure_id))
+    else:
+        upsert_figure(conn, fig, png_bytes=fig.png_bytes or None)
 
 
 def figures_recorded_for(conn: sqlite3.Connection, sha1: str) -> int:
@@ -464,12 +543,87 @@ def _run_figure_stage(
             pass
 
 
+@dataclasses.dataclass
+class LinkOptions:
+    """--link-figures settings handed to process_pdf (None = linking off).
+
+    Links TEXT rows to the harvested figure their evidence cites (figure_links.py,
+    ported from the InDeS mapper). The harvest is local PyMuPDF work; the link
+    pass makes no Gemini call and never changes a row's value or status.
+    """
+    out_dir: Path = Path("crawl_out/figures")
+    max_figures: int = 40        # harvest is local and free: cap higher than --figures' 12 so a
+                                 # figure-heavy review keeps its later figures linkable
+    fallback: bool = False       # mapper5 page+token fallback links (default: citations only)
+    embed_images: bool = False   # copy the PNG into each linked row's `image` column
+    upload_s3: bool = True       # when S3_BUCKET is set: upload the PNG, fill image_url
+
+
+def _run_link_stage(
+    pdf_path: Path, pdf_bytes: bytes, sha1: str, rows: list[PropertyRow],
+    page_texts: Optional[list[str]], conn: Any, db: Any, opts: LinkOptions,
+) -> dict[str, Any]:
+    """harvest (local) -> link citations -> image refs -> figure provenance.
+    NEVER raises: a failure leaves the rows unlinked and lands in link_error.
+    Returns the PdfResult fields to set."""
+    info: dict[str, Any] = {"rows_linked": 0, "link_figures_found": 0, "link_stats": {}, "link_error": None}
+    try:
+        import figures as F
+        import figure_links as L
+        figs = F.harvest_figures(pdf_bytes, pdf_path.name, sha1, opts.out_dir, opts.max_figures,
+                                 stats=F.HarvestStats())
+        info["link_figures_found"] = len(figs)
+        st = L.link_rows_to_figures(rows, figs, page_texts, allow_fallback=opts.fallback)
+        L.attach_images(rows, figs, embed=opts.embed_images, upload_s3=opts.upload_s3)
+        if st.linked_figure_ids and hasattr(db, "store_linked_figure"):
+            by_id = {f.figure_id: f for f in figs}
+            for fid in st.linked_figure_ids:
+                db.store_linked_figure(conn, by_id[fid])
+        info["rows_linked"] = st.rows_linked
+        info["link_stats"] = st.as_dict()
+    except Exception as exc:
+        logging.getLogger("batch_ingest").exception("link stage failed for %s", pdf_path.name)
+        info["link_error"] = f"link_stage_error:{type(exc).__name__}:{exc}"
+        for row in rows:      # never insert a half-written link
+            row.figure_id = row.figure_id if (row.origin or "text") == "figure" else ""
+            row.figure_ref = ""; row.figure_link_score = None
+            row.figure_link_signals = ""; row.image_url = ""; row.image = b""
+    return info
+
+
+def _backfill_links(
+    pdf_path: Path, pdf_bytes: bytes, sha1: str, conn: Any, db: Any,
+    opts: LinkOptions, result: PdfResult,
+) -> None:
+    """Link pass for an already-ingested PDF: rows that carry no figure link
+    are read back, linked, and updated in place (value/status untouched)."""
+    if not hasattr(db, "rows_for_link_backfill"):
+        return
+    pending: list[tuple[str, int, PropertyRow]] = []
+    for table in ALL_TABLES:
+        for row_id, row in db.rows_for_link_backfill(conn, table, sha1):
+            pending.append((table, row_id, row))
+    if not pending:
+        return
+    rows = [r for _, _, r in pending]
+    page_texts = extraction.pdf_page_texts(pdf_bytes)
+    info = _run_link_stage(pdf_path, pdf_bytes, sha1, rows, page_texts, conn, db, opts)
+    if not info["link_error"]:
+        for table, row_id, row in pending:
+            if row.figure_id:
+                db.update_row_link(conn, table, row_id, row)
+        conn.commit()
+    for k, v in info.items():
+        setattr(result, k, v)
+
+
 def process_pdf(
     pdf_path: Path,
     conn: Any,
     api_key: str,
     db: Any = None,
     figure_opts: Optional[FigureOptions] = None,
+    link_opts: Optional[LinkOptions] = None,
 ) -> PdfResult:
     # `db` = backend module providing seen_sha1 / record_source /
     # already_inserted / insert_row. Defaults to this module (SQLite);
@@ -483,7 +637,8 @@ def process_pdf(
     # this PDF has no figures recorded yet (backfill for PDFs whose text pass
     # predates --figures) or has figures still pending (classify/mining
     # failed or --no-figure-mining last time): then run ONLY the figure stage,
-    # and only for the pending figures.
+    # and only for the pending figures. Likewise --link-figures backfills
+    # links onto rows written before linking existed.
     if db.seen_sha1(conn, sha1):
         result = _empty_result(pdf_path, started, "skipped_seen_sha1")
         # Whole-page scans are not figures: a PDF the text pass refused as
@@ -496,6 +651,9 @@ def process_pdf(
             mats = db.materials_for_source(conn, sha1)
             _run_figure_stage(pdf_path, pdf_bytes, sha1, mats, api_key, conn, db,
                               figure_opts, result)
+            result.elapsed_s = time.time() - started
+        if link_opts is not None and not scanned:
+            _backfill_links(pdf_path, pdf_bytes, sha1, conn, db, link_opts, result)
             result.elapsed_s = time.time() - started
         return result
 
@@ -519,12 +677,19 @@ def process_pdf(
 
     rows = to_rows(extracted, pdf_path.name, sha1)
 
+    # Figure-linking phase: attach the cited figure to each text row BEFORE the
+    # insert, so the row is written once with its link (figure_id, figure_ref,
+    # score, signals, image_url/image). Local harvest only, no API call.
+    link_info: dict[str, Any] = {}
+    if link_opts is not None:
+        link_info = _run_link_stage(pdf_path, pdf_bytes, sha1, rows, page_texts, conn, db, link_opts)
+
     classes = [extraction.classify_material(m) for m in extracted.materials]
     primary_class = classes[0] if classes else None
     primary_abbr = rows[0].material_abbreviation if rows else None
     db.record_source(conn, pdf_path, sha1, primary_class, primary_abbr)
 
-    inserted = flagged = duplicates = 0
+    inserted = flagged = duplicates = linked = 0
     for row in rows:
         table = TABLE_FOR_CLASS.get(row.material_class, "Polymers")
         if db.already_inserted(conn, table, row):
@@ -534,7 +699,11 @@ def process_pdf(
         inserted += 1
         if row.status != "ok":
             flagged += 1
+        if row.figure_id:
+            linked += 1
     conn.commit()   # text rows are safe on disk before the figure stage runs
+    if link_info:
+        link_info["rows_linked"] = linked      # links that actually reached the DB
 
     result = PdfResult(
         pdf=pdf_path.name,
@@ -546,6 +715,8 @@ def process_pdf(
         duplicates=duplicates,
         material_classes=sorted(set(classes)),
     )
+    for k, v in link_info.items():
+        setattr(result, k, v)
 
     if figure_opts is not None:
         _run_figure_stage(pdf_path, pdf_bytes, sha1, extracted.materials, api_key,
@@ -660,6 +831,16 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
             key = r.figure_error.split(":", 1)[0]
             fig_errors[key] = fig_errors.get(key, 0) + 1
     figure_rows = sum(r.figure_rows for r in results)
+    # figure-linking phase
+    link_stats: dict[str, int] = {}
+    link_errors: dict[str, int] = {}
+    for r in results:
+        for k, v in (r.link_stats or {}).items():
+            link_stats[k] = link_stats.get(k, 0) + int(v)
+        if r.link_error:
+            key = r.link_error.split(":", 1)[0]
+            link_errors[key] = link_errors.get(key, 0) + 1
+    rows_linked = sum(r.rows_linked for r in results)
     return {
         "pdfs_seen": total_pdfs,
         "pdfs_ok": len(successes),
@@ -682,6 +863,15 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
             "vision_calls": sum(r.vision_calls for r in results),
             "figure_errors_by_kind": fig_errors,
             "harvest_filters": fig_filters,
+        },
+        "figure_links": {
+            "rows_linked": rows_linked,
+            # share of newly inserted text rows that carry a link (backfilled
+            # links on seen PDFs are counted in rows_linked but not here)
+            "link_rate": (sum(r.rows_linked for r in successes) / inserted) if inserted else 0.0,
+            "figures_harvested": sum(r.link_figures_found for r in results),
+            "link_errors_by_kind": link_errors,
+            **{k: v for k, v in link_stats.items() if k != "rows_linked"},
         },
     }
 
@@ -717,6 +907,27 @@ def main() -> int:
     parser.add_argument("--no-figure-mining", action="store_true",
                         help="With --figures: harvest + classify only, skip the "
                              "per-figure mining calls (cheap mode)")
+    # --- figure-linking phase (opt-in; local, no API calls) ---
+    parser.add_argument("--link-figures", action="store_true",
+                        help="Link each text row to the harvested figure its evidence "
+                             "cites ('see Fig. 3'): figure_id/figure_ref/score/signals on "
+                             "the row. Also backfills links onto rows of already-ingested "
+                             "PDFs. Works with --pg (no figures table needed).")
+    parser.add_argument("--figure-link-fallback", action="store_true",
+                        help="With --link-figures: also accept the InDeS mapper's "
+                             "page+caption-token fallback links (score < 0.9, lower "
+                             "precision). Default: explicit citations only.")
+    parser.add_argument("--embed-figure-images", action="store_true",
+                        help="With --link-figures: copy the linked figure's PNG into the "
+                             "row's `image` column so the shared Space shows it without S3")
+    parser.add_argument("--no-s3", action="store_true",
+                        help="With --link-figures: never upload PNGs even if S3_BUCKET is set")
+    parser.add_argument("--max-link-figures", type=int, default=40,
+                        help="With --link-figures: harvest cap for the link pass (no API cost; "
+                             "captioned figures are kept first when it bites)")
+    parser.add_argument("--links-csv", type=Path, default=None,
+                        help="After the run, write every linked row + its figure caption/PNG "
+                             "path to this CSV (labelling sheet for figure-linkage precision)")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -746,6 +957,14 @@ def main() -> int:
         figure_opts = FigureOptions(out_dir=args.figures_dir,
                                     max_figures=args.max_figures_per_pdf,
                                     mine=not args.no_figure_mining)
+
+    link_opts: Optional[LinkOptions] = None
+    if args.link_figures:
+        link_opts = LinkOptions(out_dir=args.figures_dir,
+                                max_figures=args.max_link_figures,
+                                fallback=args.figure_link_fallback,
+                                embed_images=args.embed_figure_images,
+                                upload_s3=not args.no_s3)
 
     if args.migrate:
         if args.pg:
@@ -794,7 +1013,8 @@ def main() -> int:
     results: list[PdfResult] = []
     for i, pdf in enumerate(pdfs, start=1):
         log.info("[%d/%d] %s", i, len(pdfs), pdf.name)
-        result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts)
+        result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts,
+                             link_opts=link_opts)
         results.append(result)
         log.info(
             "  -> materials=%d classes=%s extracted=%d inserted=%d "
@@ -814,12 +1034,24 @@ def main() -> int:
                 result.figures_found, result.figures_mined, result.figure_rows,
                 result.figure_duplicates, result.vision_calls, result.figure_error,
             )
+        if link_opts is not None:
+            log.info(
+                "  -> figure links: rows_linked=%d figures=%d %s error=%s",
+                result.rows_linked, result.link_figures_found,
+                " ".join(f"{k}={v}" for k, v in (result.link_stats or {}).items()
+                         if k in ("via_citation", "via_near_quote", "via_fallback", "cited_but_missing")),
+                result.link_error,
+            )
 
     n_flagged = db.export_review_queue(conn, args.review)
     summary = summarize(results)
     args.report.write_text(json.dumps(summary, indent=2))
     log.info("Run summary written to %s", args.report)
     log.info("Review queue (%d flagged rows) written to %s", n_flagged, args.review)
+    if args.links_csv is not None:
+        import figure_links as L
+        n_links = L.export_figure_links(conn, args.links_csv, with_figures_table=not args.pg)
+        log.info("Figure-link labelling sheet (%d linked rows) written to %s", n_links, args.links_csv)
 
     conn.close()
     print(json.dumps(summary, indent=2))

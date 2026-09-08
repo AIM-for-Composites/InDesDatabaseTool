@@ -115,6 +115,54 @@ never `ok`" is the export guard. Human steps:
 
 ---
 
+### A6. Figure citation linking — landed 2026-09-08 (`figure_links.py`, `--link-figures`)
+
+Ported from the InDeS mapper (`mapper5.py`, MaterialsDatabase Space), see
+FIGURES.md "Figure citation linking". Human steps before it does anything on
+the live DB / Space:
+
+- **Re-run `python pg_migrate.py` (dry-run) then `--apply` against the shared
+  Postgres** before the next `batch_ingest --pg` or the next agent cycle that
+  runs the new pipeline files. `figure_ref`, `figure_link_score`,
+  `figure_link_signals` are new `EXTRA_COLUMNS` and `check_schema()` refuses
+  to ingest until they exist (`image_url` / `image` already exist there from
+  the InDeS schema). Additive, idempotent, same procedure as A3.
+- **Agent Space wiring** (`hf_agent_deploy`, `agent/orchestrator.py`
+  `node_ingest`): add a `link_figures` knob to `agent/config.py` DEFAULTS
+  (default `True` — the pass is local and free) and pass
+  `link_opts=batch_ingest.LinkOptions(out_dir=C.WORK_DIR / "figures",
+  embed_images=True, upload_s3=False)` to `process_pdf`. `embed_images=True`
+  is what makes the shared Space show the plot for agent rows without an S3
+  bucket; switch to `upload_s3=True` + the `S3_BUCKET` / `AWS_*` secrets the
+  InDeS Space already uses if the per-row bytes (≈ 0.1–0.4 MB per linked row)
+  become a problem. Surface `rows_linked` in `agent_runs` (one more counter
+  column, same pattern as `figure_rows`).
+- **Backfill the corpus**: the 64 ingested PDFs are gone from the Space's work
+  dir, but 41 are in `crawl_out/pdfs`. `python batch_ingest.py --link-figures
+  --pg --input crawl_out/pdfs --embed-figure-images --links-csv figure_links.csv`
+  (after the migration) links their existing rows in place — text pass is
+  skipped (`skipped_seen_sha1`), only the link pass runs.
+- **Label the links** for the paper's figure-linkage precision:
+  `figure_links.csv` (`--links-csv`) is the sheet — one row per link, blank
+  `link_correct`. Report precision per `figure_link_signals` class; the
+  `--figure-link-fallback` run is the ablation.
+
+Still open:
+
+- Recall needs the gold set: for each gold row, whether the paper cites a
+  figure for it (add a `figure_ref` field to the gold JSON) — then
+  `python -m eval` can score linkage recall.
+- Sub-figure panels: several journals embed (a)/(b)/(c) as separate rasters
+  under one caption; all get the same caption number and the first wins.
+  `figure_ref` keeps the letter. A panel-order heuristic (left-to-right,
+  top-to-bottom → a, b, c) would resolve most of these.
+- Postgres `figures` table (also A5): until it exists, `--link-figures --pg`
+  stores no PNG in `figures.png_bytes` there; the row-level `image` /
+  `image_url` is the durable copy on the Space.
+- `mapper5.py` on the live MaterialsDatabase Space still has the `^`
+  separator bug (`materialsdb_cleanup.patch` was never applied) — InDeS-side
+  links of "Figs. 3 and 4" citations still only get figure 3.
+
 ## B. InDeS agentic repo (`InDesDatabaseTool`, branch `agentic_code`)
 
 Reviewed 2026-06 (5-subsystem code review). This is the live agentic system:
