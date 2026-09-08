@@ -293,6 +293,16 @@ class PropertyRow:
     # figures.py). figure_id points at the harvested PNG.
     origin: str = "text"
     figure_id: str = ""
+    # figure-linking phase (figure_links.py, ported from the InDeS mapper):
+    # for a TEXT row, figure_id may instead point at the harvested figure the
+    # row's evidence CITES ("see Fig. 3"). The link is grounding evidence,
+    # never a value — status is untouched. image_url / image are the columns
+    # the shared Space reads to show a row's plot (S3 ref / PNG bytes).
+    figure_ref: str = ""                       # citation as parsed, e.g. "Fig. 3(b)"
+    figure_link_score: Optional[float] = None  # mapper5 score: 0.90-1.00 citation, <0.9 fallback
+    figure_link_signals: str = ""              # "figure_citation, page_confirm" / "page, tokens"
+    image_url: str = ""
+    image: bytes = dataclasses.field(default=b"", repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------

@@ -118,6 +118,8 @@ def _pg_type(sqlite_type: str) -> str:
         return "double precision" + t[4:]
     if upper.startswith("INTEGER"):
         return "integer" + t[7:]
+    if upper.startswith("BLOB"):
+        return "bytea" + t[4:]
     raise ValueError(f"unmapped SQLite type: {sqlite_type!r}")
 
 
@@ -327,6 +329,35 @@ def insert_row(conn, table: str, row: PropertyRow) -> None:
     with conn.cursor() as cur:
         cur.execute(
             f"INSERT INTO {_q(table)} ({cols}) VALUES ({placeholders})", values
+        )
+
+
+# --- figure-linking phase ------------------------------------------------------
+# Postgres has no `figures` table yet, so a link there is the row-level part
+# only: figure_id/figure_ref/score/signals plus image_url / image, which is
+# exactly what the InDeS Space reads to show a plot. (No store_linked_figure
+# here on purpose — batch_ingest skips it via hasattr.)
+
+def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
+    cols = ", ".join(_bi._LINK_BACKFILL_COLS)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {cols} FROM {_q(table)} WHERE source_sha1 = %s "
+            f"AND COALESCE(origin, 'text') = 'text' AND figure_id IS NULL",
+            (sha1,),
+        )
+        recs = cur.fetchall()
+    return [_bi._stub_row(dict(zip(_bi._LINK_BACKFILL_COLS, rec))) for rec in recs]
+
+
+def update_row_link(conn, table: str, row_id: int, row: PropertyRow) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"UPDATE {_q(table)} SET figure_id = %s, figure_ref = %s, figure_link_score = %s, "
+            f"figure_link_signals = %s, image_url = COALESCE(%s, image_url), "
+            f"image = COALESCE(%s, image) WHERE id = %s",
+            (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
+             row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
         )
 
 

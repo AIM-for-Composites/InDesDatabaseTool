@@ -59,6 +59,16 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
     # estimate, status 'figure_estimate', never exported unless promoted.
     ("origin", "TEXT DEFAULT 'text'"),
     ("figure_id", "TEXT"),
+    # Figure-linking phase (additive): a TEXT row's citation of a harvested
+    # figure (figure_links.py). image_url / image are the two columns the
+    # shared Space reads to show a row's plot; both already exist on the
+    # Postgres category tables (InDeS schema), so only the three link columns
+    # are new there.
+    ("figure_ref", "TEXT"),
+    ("figure_link_score", "REAL"),
+    ("figure_link_signals", "TEXT"),
+    ("image_url", "TEXT"),
+    ("image", "BLOB"),
 ]
 
 TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")
@@ -85,18 +95,32 @@ CREATE TABLE IF NOT EXISTS figures (
     n_values INTEGER,
     model TEXT,
     figure_prompt_version TEXT,
-    extracted_at TEXT
+    extracted_at TEXT,
+    png_bytes BLOB
 );
 CREATE INDEX IF NOT EXISTS ix_figures_source_sha1 ON figures (source_sha1);
 """
 
+# Columns added to `figures` after its first version (additive, like
+# EXTRA_COLUMNS for the material tables). png_bytes: the PNG itself, stored
+# for figures a text row links to, so the link survives the ephemeral work
+# dir on the Space (figure-linking phase).
+FIGURE_EXTRA_COLUMNS: list[tuple[str, str]] = [
+    ("png_bytes", "BLOB"),
+]
+
 
 def ensure_figures_table(conn: sqlite3.Connection) -> bool:
-    """Create the `figures` table + index if missing. Idempotent; True if created."""
+    """Create the `figures` table + index if missing, and add any missing
+    FIGURE_EXTRA_COLUMNS to an existing one. Idempotent; True if created."""
     existed = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='figures'"
     ).fetchone() is not None
     conn.executescript(FIGURES_DDL)
+    have = _existing_columns(conn, "figures")
+    for name, coltype in FIGURE_EXTRA_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE figures ADD COLUMN {name} {coltype}")
     return not existed
 
 
