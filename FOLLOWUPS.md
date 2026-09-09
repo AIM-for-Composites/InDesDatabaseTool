@@ -150,9 +150,17 @@ the live DB / Space:
 
 Still open:
 
-- Recall needs the gold set: for each gold row, whether the paper cites a
-  figure for it (add a `figure_ref` field to the gold JSON) — then
-  `python -m eval` can score linkage recall.
+- ~~Recall needs the gold set~~ landed 2026-09-08: every gold property now
+  carries a `figure_ref` linkage label ('' = the text cites no figure; the
+  pekk tensile values are labeled `Fig. 6`) and `python -m eval --link-check`
+  scores linkage recall + false links offline, citation-tiers and
+  fallback-ablation both. First measurement: 0 false links on 26 uncited
+  labels; recall 0/2 on the cited ones — both pekk citations sit BEFORE the
+  quote ("...are given in Figure 6 and Table 5", previous page), which the
+  linker deliberately never scans, and the fallback misses at 0.444 < 0.45
+  because the harvested Figure 6 caption block absorbs the following
+  paragraph, diluting token overlap. Growing gold with citation-rich journal
+  papers (A1) is what makes this denominator meaningful.
 - ~~Sub-figure panels~~ landed 2026-09-08: a cited panel letter now picks the
   raster in reading order (top-edge bands then left edge → a, b, c;
   `panel_order` in `figure_link_signals`). Remaining edge: panels whose

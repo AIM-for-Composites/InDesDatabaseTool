@@ -7,8 +7,8 @@
       "aliases": ["tc1100", "pps", "carbon", "woven", "5hs", "t300"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile strength (0)", "aliases": ["tensile strength"], "value_num": 752, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Tensile modulus (0)", "aliases": ["tensile modulus"], "value_num": 58.0, "unit": "GPa", "tolerance_pct": 5}
+        {"property_name": "Tensile strength (0)", "aliases": ["tensile strength"], "value_num": 752, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Tensile modulus (0)", "aliases": ["tensile modulus"], "value_num": 58.0, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""}
       ]
     }
   ]

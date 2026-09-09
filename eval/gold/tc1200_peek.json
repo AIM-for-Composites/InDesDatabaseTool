@@ -7,10 +7,10 @@
       "aliases": ["tc1200", "peek", "carbon", "woven", "5hs", "t300"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile strength (0)", "aliases": ["tensile strength"], "value_num": 776, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Tensile modulus (0)", "aliases": ["tensile modulus"], "value_num": 56.1, "unit": "GPa", "tolerance_pct": 5},
-        {"property_name": "Compression strength (0)", "aliases": ["compression strength", "compressive strength"], "value_num": 585, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "In-plane shear strength", "aliases": ["in-plane shear strength", "shear strength"], "value_num": 155, "unit": "MPa", "tolerance_pct": 5}
+        {"property_name": "Tensile strength (0)", "aliases": ["tensile strength"], "value_num": 776, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Tensile modulus (0)", "aliases": ["tensile modulus"], "value_num": 56.1, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Compression strength (0)", "aliases": ["compression strength", "compressive strength"], "value_num": 585, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "In-plane shear strength", "aliases": ["in-plane shear strength", "shear strength"], "value_num": 155, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""}
       ]
     }
   ]

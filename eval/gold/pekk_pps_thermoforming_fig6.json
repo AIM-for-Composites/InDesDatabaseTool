@@ -10,7 +10,7 @@
       "aliases": ["pps"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile strength", "aliases": ["tensile strength", "ultimate tensile", "stress at break", "peak stress", "maximum stress"], "value_num": 608, "unit": "MPa", "tolerance_pct": 15},
+        {"property_name": "Tensile strength", "aliases": ["tensile strength", "ultimate tensile", "stress at break", "peak stress", "maximum stress"], "value_num": 608, "unit": "MPa", "tolerance_pct": 15, "figure_ref": "Fig. 6"},
         {"property_name": "Strain at break", "aliases": ["strain at break", "elongation", "failure strain", "strain to failure", "ultimate strain"], "value_num": 2.7, "unit": "%", "tolerance_pct": 15}
       ]
     },
@@ -19,7 +19,7 @@
       "aliases": ["pekk"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile strength", "aliases": ["tensile strength", "ultimate tensile", "stress at break", "peak stress", "maximum stress"], "value_num": 824, "unit": "MPa", "tolerance_pct": 15},
+        {"property_name": "Tensile strength", "aliases": ["tensile strength", "ultimate tensile", "stress at break", "peak stress", "maximum stress"], "value_num": 824, "unit": "MPa", "tolerance_pct": 15, "figure_ref": "Fig. 6"},
         {"property_name": "Strain at break", "aliases": ["strain at break", "elongation", "failure strain", "strain to failure", "ultimate strain"], "value_num": 3.3, "unit": "%", "tolerance_pct": 15}
       ]
     }

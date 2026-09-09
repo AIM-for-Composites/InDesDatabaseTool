@@ -104,6 +104,7 @@ python batch_ingest.py --migrate --db materials_mirror.sqlite
 python -m eval --report eval_report.json
 python -m eval --selfcheck            # offline check of the scorer, no API key needed
 python -m eval --gold-check           # offline: every gold value/alias is in its PDF text
+python -m eval --link-check           # offline: figure-linkage recall on gold figure_ref labels
 
 # 4. regression tests (offline, ~2 s)
 python -m pytest tests/

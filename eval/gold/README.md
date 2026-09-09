@@ -48,7 +48,11 @@ each PDF and scores:
           "value_min": 0.0,        // range low (optional)
           "value_max": 0.0,        // range high (optional)
           "unit": "MPa",           // unit of value_* as written here
-          "tolerance_pct": 5       // allowed deviation when value-matching
+          "tolerance_pct": 5,      // allowed deviation when value-matching
+          "figure_ref": "Fig. 6"   // linkage label (optional): the figure the paper's
+                                   // TEXT cites for this value; "" = the text states it
+                                   // without citing any figure; omit = unlabeled
+                                   // (scored by `python -m eval --link-check`)
         }
       ]
     }
@@ -71,6 +75,18 @@ Figure cases add `"kind": "figure"`, `"figure_page"` and
 (for material context) + `figures.run_figure_stage` and scores the mined rows
 with the same scorer. Keep their `tolerance_pct` wide (10–15) — reading a
 plot is approximate and the eval must not pretend otherwise.
+
+**Linkage labels** (`figure_ref` per property) feed the offline
+`python -m eval --link-check`: it locates each labeled value's sentence in
+the PDF text, harvests the PDF's figures locally (no API), runs
+`figure_links` on stub rows, and reports linkage recall (over labeled-cited
+values) and false links (over labeled-uncited values) — once with the
+citation tiers only and once with the `--figure-link-fallback` ablation.
+Label only what the paper actually does: a datasheet table value that cites
+nothing is `""`, and a value whose citing sentence precedes the quote is
+still labeled with its figure — measured recall is supposed to expose what
+the linker cannot reach. Citation-rich journal papers are the cases that
+grow this metric's denominator (see FOLLOWUPS A1 on growing gold).
 
 ## Adding a case
 

@@ -7,6 +7,7 @@ Usage:
     python -m eval --baseline prev.json  # also print delta vs a prior report
     python -m eval --selfcheck           # offline: prove the scoring logic (no API)
     python -m eval --gold-check          # offline: every gold value/alias is in its PDF text
+    python -m eval --link-check          # offline: figure-linkage recall on labeled gold values
 
 For each gold PDF it runs extraction.extract_from_pdf + verify_against_text, then
 scores material/property presence and value-within-tolerance. Writes a JSON
@@ -243,6 +244,121 @@ def gold_check() -> int:
     return 0 if problems == 0 else 1
 
 
+def link_check() -> int:
+    """Offline figure-linkage metric (no API). For each gold property carrying
+    a ``figure_ref`` label (the figure the paper's TEXT cites for that value;
+    '' = stated without citing any figure), build a stub row at the value's
+    own sentence in the PDF text, harvest the PDF's figures locally, run
+    ``figure_links`` on the stubs, and compare. Measures the LINKER in
+    isolation — extraction quality does not enter. Reported twice: citation
+    tiers only (the pipeline default) and with the low-precision fallback
+    tier on (the ``--figure-link-fallback`` ablation)."""
+    import hashlib
+    import re as _re
+
+    import figure_links as L
+    import figures as F
+    from extraction import PropertyRow
+
+    def value_sentence(pages: list[str], gp: dict[str, Any]):
+        """(page, sentence) of the first digit-boundary hit of the gold value."""
+        forms: list[str] = []
+        if gp.get("value_num") is not None:
+            v = gp["value_num"]
+            forms += [f"{v:g}", f"{v:.1f}"]
+        lo, hi = gp.get("value_min"), gp.get("value_max")
+        if lo is not None and hi is not None:
+            forms += [f"{lo:g}-{hi:g}", f"{lo:g}"]
+        for form in dict.fromkeys(forms):
+            pat = _re.compile(rf"(?<![\d.]){_re.escape(form)}(?!\d)")
+            for pi, t in enumerate(pages, 1):
+                m = pat.search(t)
+                if m is None:
+                    continue
+                # Trim to the sentence, the shape a grounded source_quote has:
+                # a wider window would smuggle in neighbouring citations and
+                # measure the window, not the linker.
+                a = t.rfind(". ", max(0, m.start() - 300), m.start())
+                a = a + 2 if a != -1 else max(0, m.start() - 120)
+                b = t.find(". ", m.end(), m.end() + 300)
+                b = b + 1 if b != -1 else min(len(t), m.end() + 120)
+                return pi, t[a:b]
+        return None, None
+
+    def ref_num(s: str):
+        refs = L.parse_figure_refs(s or "")
+        return refs[0][0] if refs else None
+
+    per_case: list[dict[str, Any]] = []
+    problems = 0
+    for gold in _load_gold():
+        pdf_path = GOLD_DIR / gold["pdf"]
+        if not pdf_path.exists():
+            print(f"  {gold['pdf']}: MISSING PDF")
+            problems += 1
+            continue
+        pdf_bytes = pdf_path.read_bytes()
+        pages = E.pdf_page_texts(pdf_bytes)
+        labeled: list[tuple[dict, dict, int, str]] = []
+        skipped = 0
+        for gm in gold.get("materials", []):
+            for gp in gm.get("properties", []):
+                if "figure_ref" not in gp:
+                    continue
+                page, quote = value_sentence(pages, gp)
+                if page is None:
+                    skipped += 1
+                    print(f"  {gold['pdf']}: note: labeled property "
+                          f"{gp.get('property_name')!r} not locatable in text — skipped")
+                    continue
+                labeled.append((gm, gp, page, quote))
+        if not labeled:
+            continue
+        figs = F.harvest_figures(pdf_bytes, gold["pdf"],
+                                 hashlib.sha1(pdf_bytes).hexdigest(),
+                                 out_dir=LAST_RUN_DIR / "link_check",
+                                 max_figures=40, stats=F.HarvestStats())
+        case: dict[str, Any] = {"pdf": gold["pdf"], "labeled": len(labeled),
+                                "skipped_unlocatable": skipped,
+                                "figures_harvested": len(figs)}
+        for mode, fallback in (("citation_tiers", False), ("with_fallback", True)):
+            rows = [PropertyRow(material_name=gm.get("material_name", ""),
+                                material_abbreviation="", material_key="",
+                                material_class=gm.get("material_class", ""),
+                                section="", property_name=gp.get("property_name", ""),
+                                value="", unit=gp.get("unit", ""), english="",
+                                test_condition="", comments="", value_raw="",
+                                page=page, source_quote=quote)
+                    for gm, gp, page, quote in labeled]
+            L.link_rows_to_figures(rows, figs, pages, allow_fallback=fallback)
+            hits = misses = false_links = 0
+            for row, (gm, gp, _pg, _q) in zip(rows, labeled):
+                want = ref_num(gp["figure_ref"])
+                if want is None:
+                    false_links += 1 if row.figure_id else 0
+                elif ref_num(row.figure_ref) == want:
+                    hits += 1
+                else:
+                    misses += 1
+            cited = hits + misses
+            case[mode] = {"cited": cited, "linked_correct": hits,
+                          "recall": round(hits / cited, 4) if cited else None,
+                          "uncited": len(labeled) - cited, "false_links": false_links}
+        per_case.append(case)
+
+    overall: dict[str, Any] = {}
+    for mode in ("citation_tiers", "with_fallback"):
+        cited = sum(c[mode]["cited"] for c in per_case)
+        hits = sum(c[mode]["linked_correct"] for c in per_case)
+        overall[mode] = {"cited": cited, "linked_correct": hits,
+                         "recall": round(hits / cited, 4) if cited else None,
+                         "uncited": sum(c[mode]["uncited"] for c in per_case),
+                         "false_links": sum(c[mode]["false_links"] for c in per_case)}
+    print(json.dumps({"per_pdf": per_case, "overall": overall}, indent=2))
+    print("LINK-CHECK", "OK" if problems == 0 else f"PROBLEMS ({problems})")
+    return 0 if problems == 0 else 1
+
+
 def selfcheck() -> int:
     """Offline proof that the scoring logic is correct (no API needed)."""
     gold_list = _load_gold()
@@ -339,12 +455,16 @@ def main() -> int:
                     help="Validate the scoring logic offline (no API)")
     ap.add_argument("--gold-check", action="store_true",
                     help="Offline: verify every gold value/alias is present in its PDF text")
+    ap.add_argument("--link-check", action="store_true",
+                    help="Offline: figure-linkage recall/false-links on gold figure_ref labels")
     args = ap.parse_args()
 
     if args.selfcheck:
         return selfcheck()
     if args.gold_check:
         return gold_check()
+    if args.link_check:
+        return link_check()
 
     out = run_live(args.report)
     if not out:

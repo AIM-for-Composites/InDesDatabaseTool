@@ -7,12 +7,12 @@
       "aliases": ["fiberglass", "glass fiber pc/abs", "fiberglass pc/abs"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile Strength", "aliases": ["tensile strength"], "value_num": 610, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Tensile Modulus", "aliases": ["tensile modulus"], "value_num": 33.8, "unit": "GPa", "tolerance_pct": 5},
-        {"property_name": "Flexural Strength", "aliases": ["flexural strength"], "value_num": 985, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Flexural Modulus", "aliases": ["flexural modulus"], "value_num": 34.4, "unit": "GPa", "tolerance_pct": 5},
-        {"property_name": "Compressive Strength", "aliases": ["compressive strength"], "value_num": 212, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Composite Density", "aliases": ["density"], "value_num": 1.73, "unit": "g/cm3", "tolerance_pct": 5}
+        {"property_name": "Tensile Strength", "aliases": ["tensile strength"], "value_num": 610, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Tensile Modulus", "aliases": ["tensile modulus"], "value_num": 33.8, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Flexural Strength", "aliases": ["flexural strength"], "value_num": 985, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Flexural Modulus", "aliases": ["flexural modulus"], "value_num": 34.4, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Compressive Strength", "aliases": ["compressive strength"], "value_num": 212, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Composite Density", "aliases": ["density"], "value_num": 1.73, "unit": "g/cm3", "tolerance_pct": 5, "figure_ref": ""}
       ]
     },
     {
@@ -20,12 +20,12 @@
       "aliases": ["carbon fiber pc/abs", "carbon pc/abs", "cf pc/abs"],
       "material_class": "Composite",
       "properties": [
-        {"property_name": "Tensile Strength", "aliases": ["tensile strength"], "value_num": 1351, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Tensile Modulus", "aliases": ["tensile modulus"], "value_num": 99.4, "unit": "GPa", "tolerance_pct": 5},
-        {"property_name": "Flexural Strength", "aliases": ["flexural strength"], "value_num": 1088, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Flexural Modulus", "aliases": ["flexural modulus"], "value_num": 87.9, "unit": "GPa", "tolerance_pct": 5},
-        {"property_name": "Compressive Strength", "aliases": ["compressive strength"], "value_num": 268, "unit": "MPa", "tolerance_pct": 5},
-        {"property_name": "Composite Density", "aliases": ["density"], "value_num": 1.46, "unit": "g/cm3", "tolerance_pct": 5}
+        {"property_name": "Tensile Strength", "aliases": ["tensile strength"], "value_num": 1351, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Tensile Modulus", "aliases": ["tensile modulus"], "value_num": 99.4, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Flexural Strength", "aliases": ["flexural strength"], "value_num": 1088, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Flexural Modulus", "aliases": ["flexural modulus"], "value_num": 87.9, "unit": "GPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Compressive Strength", "aliases": ["compressive strength"], "value_num": 268, "unit": "MPa", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Composite Density", "aliases": ["density"], "value_num": 1.46, "unit": "g/cm3", "tolerance_pct": 5, "figure_ref": ""}
       ]
     },
     {
@@ -33,9 +33,9 @@
       "aliases": ["neat resin", "pc/abs"],
       "material_class": "Polymer",
       "properties": [
-        {"property_name": "Density", "aliases": ["density", "specific gravity"], "value_num": 1.2, "unit": "g/cm3", "tolerance_pct": 5},
-        {"property_name": "Glass transition temperature", "aliases": ["glass transition", "tg"], "value_min": 70, "value_max": 75, "unit": "degC", "tolerance_pct": 5},
-        {"property_name": "Melt temperature", "aliases": ["melt", "tm", "melting"], "value_num": 250, "unit": "degC", "tolerance_pct": 5}
+        {"property_name": "Density", "aliases": ["density", "specific gravity"], "value_num": 1.2, "unit": "g/cm3", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Glass transition temperature", "aliases": ["glass transition", "tg"], "value_min": 70, "value_max": 75, "unit": "degC", "tolerance_pct": 5, "figure_ref": ""},
+        {"property_name": "Melt temperature", "aliases": ["melt", "tm", "melting"], "value_num": 250, "unit": "degC", "tolerance_pct": 5, "figure_ref": ""}
       ]
     }
   ]
