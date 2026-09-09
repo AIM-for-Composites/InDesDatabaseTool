@@ -309,7 +309,9 @@ figure_id            the cited figure (same column figure rows use for the figur
 figure_ref           citation as parsed, e.g. "Fig. 3(b)"
 figure_link_score    citation 0.90, same sentence 0.80, next sentence 0.70 — each +0.05 when the
                      figure sits on the row's own page (0.95 / 0.85 / 0.75); fallback capped at 0.89
-figure_link_signals  "figure_citation, page_confirm" | "citation_near_quote" | "citation_next_sentence" | "page, tokens"
+figure_link_signals  "figure_citation, page_confirm" | "citation_near_quote" | "citation_next_sentence" | "page, tokens";
+                     "panel_order" joins in when a cited panel letter picked one of several
+                     rasters sharing a caption number (reading order -> a, b, c)
 image_url            S3 ref when S3_BUCKET is configured (mapper5 convention), else NULL
 image                PNG bytes when --embed-figure-images, else NULL
 ```

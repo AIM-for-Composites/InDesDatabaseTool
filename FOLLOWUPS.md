@@ -152,10 +152,11 @@ Still open:
 - Recall needs the gold set: for each gold row, whether the paper cites a
   figure for it (add a `figure_ref` field to the gold JSON) — then
   `python -m eval` can score linkage recall.
-- Sub-figure panels: several journals embed (a)/(b)/(c) as separate rasters
-  under one caption; all get the same caption number and the first wins.
-  `figure_ref` keeps the letter. A panel-order heuristic (left-to-right,
-  top-to-bottom → a, b, c) would resolve most of these.
+- ~~Sub-figure panels~~ landed 2026-09-08: a cited panel letter now picks the
+  raster in reading order (top-edge bands then left edge → a, b, c;
+  `panel_order` in `figure_link_signals`). Remaining edge: panels whose
+  caption sits between rows can band oddly — check `panel_order` links when
+  labelling `figure_links.csv`.
 - Postgres `figures` table (also A5): until it exists, `--link-figures --pg`
   stores no PNG in `figures.png_bytes` there; the row-level `image` /
   `image_url` is the durable copy on the Space.

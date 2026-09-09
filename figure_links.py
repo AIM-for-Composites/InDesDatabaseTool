@@ -82,6 +82,7 @@ MAP_MIN_SCORE = 0.45            # fallback links below this are dropped
 
 MAX_FIGURE_NUMBER = 60          # sanity cap when the PDF's own figure numbers are unknown
 MAX_REFS_PER_ANCHOR = 8         # "Figs. 1, 2, 3 ... " — mapper5 walked 8 items too
+PANEL_ROW_BAND_PT = 40          # top-edge band (pt) treated as one row of panels
 
 # ---------------------------------------------------------------------------
 # Figure-reference parsing (mapper5 regexes; separator without the '^' bug)
@@ -189,6 +190,14 @@ def _token_overlap(a: str, b: str) -> float:
     if not sa or not sb:
         return 0.0
     return len(sa & sb) / len(sa | sb)
+
+
+def _reading_order(fig: Any) -> tuple:
+    """Row-major panel order: page, then ~PANEL_ROW_BAND_PT top-edge bands,
+    then left edge — journals letter (a)/(b)/(c) panels in exactly this order."""
+    bbox = getattr(fig, "bbox", None) or (0.0, 0.0, 0.0, 0.0)
+    return (getattr(fig, "page", None) or 0,
+            int(float(bbox[1]) // PANEL_ROW_BAND_PT), float(bbox[0]))
 
 
 def _page_score(pp: Optional[int], pg: Optional[int]) -> float:
@@ -299,6 +308,10 @@ def link_rows_to_figures(rows: list[Any], figures: list[Any],
         if n is not None:
             num_index.setdefault(n, []).append(fig)
     st.figures_indexed = sum(len(v) for v in num_index.values())
+    for panel_figs in num_index.values():
+        # (a)/(b)/(c) rasters share one caption number; reading order lets a
+        # cited panel letter pick its own raster below
+        panel_figs.sort(key=_reading_order)
     known = set(num_index)
     linked_ids: list[str] = []
 
@@ -328,9 +341,15 @@ def link_rows_to_figures(rows: list[Any], figures: list[Any],
                 figs = num_index.get(num, [])
                 if figs:
                     hit_any = True
+                panel = False
+                if letter and len(figs) > 1:
+                    idx = ord(letter) - ord("a")
+                    if 0 <= idx < len(figs):
+                        figs = [figs[idx]]
+                        panel = True
                 for fig in figs:
                     score = base
-                    signals = [signal]
+                    signals = [signal] + (["panel_order"] if panel else [])
                     if page is not None and getattr(fig, "page", None) == page:
                         score += CITATION_PAGE_BONUS
                         signals.append("page_confirm")

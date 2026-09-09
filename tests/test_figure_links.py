@@ -81,9 +81,9 @@ def test_caption_number_is_anchored_to_the_label():
 # link_rows_to_figures on stub objects
 # ---------------------------------------------------------------------------
 
-def _fig(fid, page, caption, png=b"\x89PNG-" + b"x" * 8):
+def _fig(fid, page, caption, png=b"\x89PNG-" + b"x" * 8, bbox=(0, 0, 10, 10)):
     return F.Figure(figure_id=fid, source_pdf="p.pdf", source_sha1="s" * 40, page=page,
-                    bbox=(0, 0, 10, 10), caption=caption, image_path=f"/nope/{fid}.png",
+                    bbox=bbox, caption=caption, image_path=f"/nope/{fid}.png",
                     image_sha256="a" * 64, width_px=100, height_px=100, route="raster",
                     png_bytes=png)
 
@@ -119,6 +119,28 @@ def test_multi_citation_prefers_first_cited_then_same_page():
     r2 = _row("Figs. 1 and 2 show it", page=9)
     L.link_rows_to_figures([r2], figs)
     assert r2.figure_id == "f1"                                    # tie on score -> first cited
+
+
+def test_panel_letter_picks_the_raster_in_reading_order():
+    # three rasters share the "Figure 3" caption: (a)/(b) side by side on the
+    # top row, (c) below — reading order maps a, b, c regardless of harvest order
+    cap = "Figure 3. Stress-strain of (a) PPS, (b) PEKK, (c) PEEK"
+    f_a = _fig("fa", 2, cap, bbox=(72, 100, 260, 240))
+    f_b = _fig("fb", 2, cap, bbox=(300, 105, 490, 240))     # same row: y within a band
+    f_c = _fig("fc", 2, cap, bbox=(72, 300, 260, 440))
+    harvested = [f_c, f_b, f_a]                             # scrambled on purpose
+    r = _row("see Fig. 3(b)", page=2)
+    L.link_rows_to_figures([r], harvested)
+    assert (r.figure_id, r.figure_ref) == ("fb", "Fig. 3(b)")
+    assert r.figure_link_signals == "figure_citation, panel_order, page_confirm"
+    # no letter: all panels stay candidates, no panel signal
+    r2 = _row("see Fig. 3", page=2)
+    L.link_rows_to_figures([r2], harvested)
+    assert r2.figure_id in {"fa", "fb", "fc"} and "panel_order" not in r2.figure_link_signals
+    # letter beyond the harvested panels: fall back to every panel
+    r3 = _row("see Fig. 3(h)", page=2)
+    L.link_rows_to_figures([r3], harvested)
+    assert r3.figure_id != "" and "panel_order" not in r3.figure_link_signals
 
 
 def test_near_quote_citation_uses_page_text():
