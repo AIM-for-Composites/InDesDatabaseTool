@@ -514,6 +514,24 @@ def test_migrate_adds_origin_figure_id_and_figures_table(tmp_path):
     assert res2["Polymers"] == [] and res2["figures"] == []               # idempotent
 
 
+def test_cli_migrate_alias_backs_up_like_migrate_py(tmp_path):
+    # `batch_ingest --migrate` used to route through init_db and skip the .bak
+    db = tmp_path / "legacy.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(bi.SCHEMA_DDL)
+    conn.commit(); conn.close()
+    bi.run_migrate(db)
+    assert (tmp_path / "legacy.sqlite.bak").exists()
+    conn = sqlite3.connect(str(db))
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(Polymers)")}
+    assert {"origin", "figure_id", "figure_ref"} <= cols
+    conn.close()
+    # no pre-existing DB: created fresh, nothing to back up
+    fresh = tmp_path / "fresh.sqlite"
+    bi.run_migrate(fresh)
+    assert fresh.exists() and not (tmp_path / "fresh.sqlite.bak").exists()
+
+
 def test_summarize_reports_figures_and_vision_calls():
     r = bi.PdfResult(pdf="a", elapsed_s=1, materials=1, extracted=1, inserted=3, flagged=2,
                      duplicates=0, material_classes=["Composite"], figures_found=4, figures_mined=2,

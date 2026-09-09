@@ -67,6 +67,7 @@ from typing import Any, Optional
 import requests
 
 import extraction
+import migrate as migrate_mod
 from extraction import Extraction, PropertyRow, extract_from_pdf, to_rows, verify_against_text
 from migrate import (
     EXTRA_COLUMNS,
@@ -176,6 +177,15 @@ def init_db(path: Path) -> sqlite3.Connection:
     ensure_figures_table(conn)
     conn.commit()
     return conn
+
+
+def run_migrate(db_path: Path) -> None:
+    """`--migrate`: the same migration as `python migrate.py --db`, including
+    the .bak backup of an existing DB; a missing DB is simply created fresh."""
+    if db_path.exists():
+        migrate_mod.migrate(db_path)
+    else:
+        init_db(db_path).close()
 
 
 # Column order used for inserts: legacy columns first (positional compat), then
@@ -978,8 +988,7 @@ def main() -> int:
                       "kept in one place: run `python pg_migrate.py` (dry-run) "
                       "then `python pg_migrate.py --apply`.")
             return 2
-        conn = init_db(args.db)
-        conn.close()
+        run_migrate(args.db)
         log.info("Migration complete: %s", args.db)
         return 0
 
