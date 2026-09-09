@@ -6,10 +6,13 @@ What --apply does (all additive, nothing dropped or rewritten):
   1. CSV backup of Polymers / Fibers / Composites_materials (default on)
   2. ALTER TABLE ADD COLUMN IF NOT EXISTS for each hardening column
      (migrate.EXTRA_COLUMNS: provenance, structured values, status, ...)
-  3. Partial unique dedup index per table (ignores legacy rows)
+  3. Partial unique dedup index per table (ignores legacy rows) — v2, with
+     origin in the grain; an origin-less v1 index is dropped in the same step
   4. CREATE TABLE IF NOT EXISTS sources (doc-level bookkeeping), keyed on
      pdf_sha1; a legacy sources table keyed on pdf_filename is re-keyed in
      place (drop the filename UNIQUE, add a unique index on pdf_sha1)
+  5. CREATE TABLE IF NOT EXISTS figures (crop provenance + image_bytes) —
+     what allows --figures / --link-figures to run with --pg
 
 Legacy note: `status text DEFAULT 'ok'` backfills existing rows with 'ok'
 (instant in Postgres ≥ 11) — so the ~30k pre-existing InDeS rows read
@@ -69,6 +72,8 @@ def main() -> int:
                   f"{'pdf_sha1' if keyed else 'pdf_filename — legacy'})")
         else:
             print("  sources table: missing")
+        print(f"  figures table: "
+              f"{'present' if pg_mirror.figures_table_exists(conn) else 'missing'}")
 
         # ---------- plan ----------
         print("\n=== Plan ===")
@@ -86,7 +91,8 @@ def main() -> int:
             if not pg_mirror.dedup_index_exists(conn, table):
                 any_change = True
                 print(f"  {table}: CREATE UNIQUE INDEX {pg_mirror.dedup_index_name(table)} "
-                      f"(partial, legacy rows unaffected)")
+                      f"(origin-aware v2, partial, legacy rows unaffected; "
+                      f"drops the origin-less v1 index if present)")
         if not pg_mirror.sources_table_exists(conn):
             any_change = True
             print("  CREATE TABLE sources (keyed on pdf_sha1)")
@@ -96,6 +102,10 @@ def main() -> int:
                   f"{pg_mirror.SOURCES_SHA1_INDEX} ON (pdf_sha1) — content hash is "
                   "the doc identity; same-basename PDFs no longer collide "
                   "(batch_ingest --pg refuses to run until this is applied)")
+        if not pg_mirror.figures_table_exists(conn):
+            any_change = True
+            print("  CREATE TABLE figures (crop provenance + image_bytes; "
+                  "--figures/--link-figures with --pg refuse to run until this exists)")
         if not any_change:
             print("  Nothing to do — schema already migrated.")
 
@@ -120,6 +130,8 @@ def main() -> int:
         for table, cols in added.items():
             print(f"  {table}: added {len(cols)} columns"
                   + (f" ({', '.join(cols)})" if cols else " (already up to date)"))
+        pg_mirror.ensure_figures_table(conn)
+        print("  figures table: ensured (crop provenance + image_bytes)")
         pg_mirror.check_schema(conn)
         print("Migration complete and verified. batch_ingest.py --pg is now allowed.")
         return 0

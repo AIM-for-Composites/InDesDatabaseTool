@@ -13,8 +13,10 @@ Behavior mirrors the SQLite path in batch_ingest.py exactly:
     ``python pg_migrate.py --apply`` (with CSV backup); this module never
     alters the schema — ``check_schema()`` refuses to ingest until migrated
   * dedup grain = (source_sha1, material_key, section, property_name,
-    test_condition, value_raw): SELECT-then-INSERT like SQLite, plus a partial
-    unique index as a safety net against double-writers
+    test_condition, value_raw, origin): SELECT-then-INSERT like SQLite, plus a
+    partial unique index as a safety net against double-writers (origin joined
+    the grain in the figure-mining port: a text row and a figure row reporting
+    the same number must BOTH survive — that agreement is signal)
   * review_queue.csv export and --promote work identically
 
 Config — same env names the Space already uses, read from the environment only:
@@ -32,6 +34,7 @@ Usage:
 from __future__ import annotations
 
 import csv
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +48,7 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 import batch_ingest as _bi  # single source of truth: columns, row mapping, tables
+import extraction
 from extraction import PropertyRow
 from migrate import EXTRA_COLUMNS
 
@@ -152,6 +156,13 @@ def sources_table_exists(conn) -> bool:
 
 
 def dedup_index_name(table: str) -> str:
+    # v2: includes origin in the grain (figure-mining port). The v1 index
+    # (ix_<t>_pipeline_dedup, no origin) is dropped by ensure_schema — it
+    # would reject a figure row that matches a text row on the old grain.
+    return f"ix_{table.lower()}_pipeline_dedup2"
+
+
+def _legacy_dedup_index_name(table: str) -> str:
     return f"ix_{table.lower()}_pipeline_dedup"
 
 
@@ -189,10 +200,13 @@ def ensure_schema(conn) -> dict[str, list[str]]:
             # Partial unique index = dedup safety net. Ignores legacy rows
             # (source_sha1 IS NULL), so it can't conflict with InDeS data.
             exprs = ", ".join(f"(COALESCE({c}, ''))" for c in _DEDUP_COLS)
+            exprs += ", (COALESCE(origin, 'text'))"
             cur.execute(
                 f"CREATE UNIQUE INDEX IF NOT EXISTS {dedup_index_name(table)} "
                 f"ON {_q(table)} ({exprs}) WHERE source_sha1 IS NOT NULL"
             )
+            # Retire the origin-less v1 index (kept rows untouched).
+            cur.execute(f"DROP INDEX IF EXISTS {_legacy_dedup_index_name(table)}")
             # Re-key rows written before trade_grade joined material_key
             # ('<name>' -> '<name>|<grade>', same rule as
             # extraction.material_key / migrate.backfill_material_key_grade),
@@ -307,9 +321,9 @@ def record_source(conn, pdf_path: Path, sha1: str,
 
 
 def already_inserted(conn, table: str, row: PropertyRow) -> bool:
-    """Same dedup grain and NULL semantics as the SQLite version (incl. origin;
-    note the partial unique index does not include origin yet, which is why
-    `--figures --pg` is refused — see FIGURES.md)."""
+    """Same dedup grain and NULL semantics as the SQLite version (incl.
+    origin — the v2 unique index carries it too, so `--figures --pg` and the
+    agent Space's in-cycle figure stage are fully supported)."""
     conds = " AND ".join(f"COALESCE({c}, '') = COALESCE(%s, '')" for c in _DEDUP_COLS)
     conds += " AND COALESCE(origin, 'text') = COALESCE(%s, 'text')"
     with conn.cursor() as cur:
@@ -332,11 +346,206 @@ def insert_row(conn, table: str, row: PropertyRow) -> None:
         )
 
 
-# --- figure-linking phase ------------------------------------------------------
-# Postgres has no `figures` table yet, so a link there is the row-level part
-# only: figure_id/figure_ref/score/signals plus image_url / image, which is
-# exactly what the InDeS Space reads to show a plot. (No store_linked_figure
-# here on purpose — batch_ingest skips it via hasattr.)
+# ---------------------------------------------------------------------------
+# Figure-mining backend (Postgres port of the SQLite figures path)
+#
+# Mirrors batch_ingest's figure helpers 1:1 so batch_ingest._run_figure_stage
+# can use this module as its `db` seam unchanged. One deliberate difference,
+# kept in lockstep with the agent Space's vendored copy (which shares this
+# database): the crop PNG is stored in the row as `image_bytes` — the Space's
+# disk is wiped on every restart, so an on-disk PNG cannot serve its Review
+# Queue the way it does locally. (SQLite's `figures` table calls the same
+# column `png_bytes`.) image_path is still recorded for parity/debugging.
+# ---------------------------------------------------------------------------
+
+# A crop bigger than this is stored without bytes (row + provenance kept;
+# image_path only). Rendered crops are capped at 1600 px on the longest side,
+# so almost everything lands well under this.
+MAX_FIGURE_IMAGE_BYTES = 1_500_000
+
+FIGURES_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS figures (
+    figure_id text PRIMARY KEY,
+    source_pdf text,
+    source_sha1 text,
+    page integer,
+    bbox text,
+    caption text,
+    figure_kind text,
+    material_key text,
+    image_path text,
+    image_sha256 text,
+    width_px integer,
+    height_px integer,
+    route text,
+    mining_status text,
+    n_values integer,
+    model text,
+    figure_prompt_version text,
+    extracted_at text,
+    image_bytes bytea
+);
+CREATE INDEX IF NOT EXISTS ix_figures_source_sha1 ON figures (source_sha1);
+"""
+
+_FIGURE_COLS = list(_bi._FIGURE_COLS) + ["image_bytes"]
+_FIGURE_DONE_STATES = _bi._FIGURE_DONE_STATES
+
+
+def figures_table_exists(conn) -> bool:
+    return bool(existing_columns(conn, "figures"))
+
+
+def ensure_figures_table(conn) -> None:
+    """Create the figures provenance table (idempotent). Also upgrades a
+    figures table created by an earlier schema clone with the image_bytes
+    column, so re-pointing DB_NAME never strands the figure stage."""
+    with conn.cursor() as cur:
+        cur.execute(FIGURES_TABLE_DDL)
+        cur.execute("ALTER TABLE figures ADD COLUMN IF NOT EXISTS image_bytes bytea")
+    conn.commit()
+
+
+def figures_ready_problems(conn) -> list[str]:
+    """Why figure work (--figures / --link-figures) cannot run on this DB yet.
+    Empty list = ready. Both pieces come from `python pg_migrate.py --apply`:
+    the figures table, and the origin-aware v2 dedup index (the v1 index
+    would reject a figure row matching a text row on the origin-less grain)."""
+    problems: list[str] = []
+    if not figures_table_exists(conn):
+        problems.append("figures table is missing")
+    unindexed = [t for t in TARGET_TABLES if not dedup_index_exists(conn, t)]
+    if unindexed:
+        problems.append("origin-aware dedup index (v2) missing on: " + ", ".join(unindexed))
+    return problems
+
+
+def _figure_image_bytes(fig: Any) -> Optional[bytes]:
+    """The crop PNG for DB storage: in-memory bytes when the harvest kept
+    them, else read from image_path; None when unavailable or oversized."""
+    data = getattr(fig, "png_bytes", b"") or b""
+    if not data:
+        try:
+            path = getattr(fig, "image_path", "") or ""
+            if path:
+                data = Path(path).read_bytes()
+        except OSError:
+            return None
+    if not data or len(data) > MAX_FIGURE_IMAGE_BYTES:
+        return None
+    return data
+
+
+def upsert_figure(conn, fig: Any) -> None:
+    """Insert or refresh one harvested figure's provenance row (keyed on
+    figure_id, so a re-harvest is idempotent while a later classify/mine pass
+    can update kind/status). Same semantics as the SQLite version, plus the
+    crop bytes (see the block comment above)."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    vals = {
+        "figure_id": fig.figure_id, "source_pdf": fig.source_pdf,
+        "source_sha1": fig.source_sha1, "page": fig.page,
+        "bbox": json.dumps(list(fig.bbox)), "caption": fig.caption,
+        "figure_kind": fig.figure_kind, "material_key": fig.material_key,
+        "image_path": fig.image_path, "image_sha256": fig.image_sha256,
+        "width_px": fig.width_px, "height_px": fig.height_px,
+        "route": fig.route, "mining_status": fig.mining_status,
+        "n_values": fig.n_values, "model": fig.model,
+        "figure_prompt_version": fig.figure_prompt_version,
+        "extracted_at": now, "image_bytes": _figure_image_bytes(fig),
+    }
+    cols = ", ".join(_FIGURE_COLS)
+    ph = ", ".join("%s" for _ in _FIGURE_COLS)
+    # image_bytes only ever moves forward: never overwrite stored bytes with
+    # NULL on a rerun that no longer has the PNG in memory.
+    upd = ", ".join(
+        f"{c} = COALESCE(EXCLUDED.{c}, figures.{c})" if c == "image_bytes"
+        else f"{c} = EXCLUDED.{c}"
+        for c in _FIGURE_COLS if c != "figure_id")
+    with conn.cursor() as cur:
+        cur.execute(
+            f"INSERT INTO figures ({cols}) VALUES ({ph}) "
+            f"ON CONFLICT (figure_id) DO UPDATE SET {upd}",
+            tuple(vals[c] for c in _FIGURE_COLS),
+        )
+
+
+def figures_recorded_for(conn, sha1: str) -> int:
+    """How many figures the `figures` table already holds for this PDF."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM figures WHERE source_sha1 = %s", (sha1,))
+        return int(cur.fetchone()[0])
+
+
+def figures_done_for(conn, sha1: str, mine: bool) -> set:
+    """figure_ids of this PDF that need no further vision calls."""
+    states = _FIGURE_DONE_STATES if mine else _FIGURE_DONE_STATES + ("not_mined",)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT figure_id FROM figures WHERE source_sha1 = %s "
+            "AND mining_status = ANY(%s)",
+            (sha1, list(states)),
+        )
+        return {r[0] for r in cur.fetchall()}
+
+
+def figures_pending_for(conn, sha1: str, mine: bool) -> int:
+    """Figures recorded for this PDF that are NOT done (a rerun retries them)."""
+    return figures_recorded_for(conn, sha1) - len(figures_done_for(conn, sha1, mine))
+
+
+def source_status(conn, sha1: str) -> Optional[str]:
+    """material_class recorded in `sources` for this PDF ('scanned_no_text'
+    marks an image-only PDF the text pass refused — never backfilled)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT material_class FROM sources WHERE pdf_sha1 = %s LIMIT 1",
+                    (sha1,))
+        r = cur.fetchone()
+        return r[0] if r else None
+
+
+def materials_for_source(conn, sha1: str) -> list:
+    """Rebuild the text-pass material list of an already-ingested PDF from its
+    rows, so the figure stage can run on a PDF whose text pass happened in an
+    earlier run (backfill mode). Mirrors the SQLite version."""
+    seen: dict = {}
+    with conn.cursor() as cur:
+        for table in TARGET_TABLES:
+            cur.execute(
+                f"SELECT DISTINCT material_name, material_abbreviation, material_class, "
+                f"trade_grade, manufacturer, matrix, fiber, fiber_volume_fraction "
+                f"FROM {_q(table)} WHERE source_sha1 = %s "
+                f"AND COALESCE(origin, 'text') = 'text'",
+                (sha1,),
+            )
+            for r in cur.fetchall():
+                m = extraction.Material(
+                    material_name=r[0] or "", material_abbreviation=r[1] or "",
+                    material_class=r[2] or "", trade_grade=r[3] or "",
+                    manufacturer=r[4] or "", matrix=r[5] or "", fiber=r[6] or "",
+                    fiber_volume_fraction=r[7] or "",
+                )
+                seen.setdefault(extraction.material_key(m), m)
+    return list(seen.values())
+
+
+def store_linked_figure(conn, fig: Any) -> None:
+    """Figure-linking phase: make sure a figure some text row links to has a
+    `figures` row and its crop bytes, without disturbing the kind/status a
+    --figures run may already have written for it."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM figures WHERE figure_id = %s", (fig.figure_id,))
+        if cur.fetchone():
+            cur.execute(
+                "UPDATE figures SET image_bytes = COALESCE(image_bytes, %s) "
+                "WHERE figure_id = %s",
+                (_figure_image_bytes(fig), fig.figure_id),
+            )
+        else:
+            upsert_figure(conn, fig)
+
+
+# --- figure-linking phase: row-level link columns -----------------------------
 
 def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
     cols = ", ".join(_bi._LINK_BACKFILL_COLS)

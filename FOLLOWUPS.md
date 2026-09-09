@@ -94,14 +94,15 @@ never `ok`" is the export guard. Human steps:
   `series` blob; would need its own status/origin (`figure_trace`).
 - **OCR route** for `scanned_no_text` PDFs (still A2) — whole-page scans are
   not figures and stay skipped by both passes.
-- **Postgres port**: `pg_migrate.py --apply` will add `origin`/`figure_id`
-  columns automatically (they are in `EXTRA_COLUMNS`), but there is no
-  `figures` table on Postgres and the partial unique dedup index
-  (`ix_<table>_pipeline_dedup`) does not include `origin`, so `--figures
-  --pg` refuses to run. To lift: add `origin` to the index (new index name,
-  drop the old), create `figures`, port `upsert_figure` /
-  `figures_recorded_for` / `materials_for_source` to `pg_mirror.py`,
-  and mirror the export-guard downgrade (already in `_row_values`, shared).
+- ~~Postgres port~~ landed 2026-09-08, synced back from the agent-Space
+  vendored copy (`hf_agent_deploy/agent_space_figure_stage.patch`):
+  `pg_mirror` now has the `figures` table (crop column `image_bytes`, in
+  lockstep with the Space, which shares this database), the origin-aware v2
+  dedup index (`ix_<t>_pipeline_dedup2`; v1 dropped on `--apply`), the full
+  figure done-state backend, and `store_linked_figure`. `--figures --pg` /
+  `--link-figures --pg` run once `python pg_migrate.py --apply` has been
+  re-run (they refuse with instructions until then —
+  `pg_mirror.figures_ready_problems`). **Human step: that re-run.**
 - **HF Space port**: the review queue page should show the PNG behind
   `figure_id`; the agent Space's per-PDF blanket promote must exclude
   `origin='figure'` (figure rows are promoted one at a time, on inspection).
@@ -157,9 +158,10 @@ Still open:
   `panel_order` in `figure_link_signals`). Remaining edge: panels whose
   caption sits between rows can band oddly — check `panel_order` links when
   labelling `figure_links.csv`.
-- Postgres `figures` table (also A5): until it exists, `--link-figures --pg`
-  stores no PNG in `figures.png_bytes` there; the row-level `image` /
-  `image_url` is the durable copy on the Space.
+- ~~Postgres `figures` table~~ landed with the A5 port 2026-09-08:
+  `pg_migrate.py --apply` creates it (crop column `image_bytes` on pg,
+  `png_bytes` on SQLite) and `--link-figures --pg` now requires it, storing
+  full figure provenance + crop bytes on top of the row-level link.
 - `mapper5.py` on the live MaterialsDatabase Space still has the `^`
   separator bug (`materialsdb_cleanup.patch` was never applied) — InDeS-side
   links of "Figs. 3 and 4" citations still only get figure 3.

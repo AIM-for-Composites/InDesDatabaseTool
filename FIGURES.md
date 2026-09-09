@@ -195,15 +195,17 @@ mining_status, n_values, model, figure_prompt_version, extracted_at
 the PNG behind `figure_id`, and `python batch_ingest.py --promote review.csv`
 is how a reading gets blessed.
 
-**Postgres (`--pg`)**: `--figures --pg` exits with a clear "not yet supported"
-error. **New gate on the live DB**: `origin` / `figure_id` are now in
-`migrate.EXTRA_COLUMNS`, and `pg_mirror.check_schema()` requires every
-column in that list — so *any* `batch_ingest --pg` (with or without
-`--figures`, and `--promote --pg`) refuses to run until `python pg_migrate.py`
-(dry-run) then `--apply` has added the two columns. Additive and idempotent.
-Postgres still has no `figures` table and its partial unique dedup index does
-not include `origin` (a figure row equal to a text row on the old grain would
-violate it) — hence the refusal. Tracked in FOLLOWUPS A5.
+**Postgres (`--pg`)**: supported, behind the migration (A5 port, landed
+2026-09-08). `pg_migrate.py --apply` now also creates a `figures` twin table
+(same columns; the crop column is `image_bytes` there, matching the agent
+Space's vendored copy that shares this database — crops must live in the DB
+because the Space's disk is wiped on restart) and replaces the partial unique
+dedup index with an **origin-aware v2** (`ix_<t>_pipeline_dedup2`; the
+origin-less v1 is dropped — it would reject a figure row equal to a text row
+on the old grain). Gates: `pg_mirror.check_schema()` still requires every
+`EXTRA_COLUMNS` column for *any* `--pg` run, and `--figures`/`--link-figures`
+with `--pg` additionally refuse to run until the figures table and the v2
+index exist (`pg_mirror.figures_ready_problems`). Additive and idempotent.
 
 ## Wiring (`batch_ingest.py`)
 
@@ -269,8 +271,8 @@ verifies the figure page/caption exist.
 
 - Full curve digitization / point-by-point tracing (WebPlotDigitizer territory).
 - OCR for `scanned_no_text` PDFs (still A2).
-- Postgres: `figures` table + `origin` in the dedup index; then lift the
-  `--figures --pg` guard.
+- ~~Postgres~~ landed 2026-09-08: `figures` table + origin-aware v2 dedup
+  index; the `--figures --pg` guard is now a migration check, not a refusal.
 - HF Space port: figure PNGs behind the review queue, per-row promote that is
   origin-aware (the agent Space's per-PDF blanket promote must exclude figure rows).
 
@@ -323,10 +325,11 @@ figures are stored.
 **Postgres gate**: the three link columns are new on the category tables
 (`image_url` / `image` already exist there — InDeS schema), so as with every
 `EXTRA_COLUMNS` change, `batch_ingest --pg` refuses to run until
-`python pg_migrate.py` (dry-run) then `--apply` has added them. `--link-figures
---pg` itself is supported: Postgres has no `figures` table, so the link there
-is the row-level part (figure_id / ref / score / signals + image_url / image),
-which is all the Space needs.
+`python pg_migrate.py` (dry-run) then `--apply` has added them. Since the A5
+port (2026-09-08) the migration also creates the `figures` table, and
+`--link-figures --pg` requires it (same readiness check as `--figures --pg`):
+linked figures then get a full provenance row there, crop bytes included
+(`image_bytes`), on top of the row-level link the Space reads.
 
 ### Wiring
 

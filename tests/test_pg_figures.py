@@ -1,0 +1,221 @@
+"""Postgres figures port (FOLLOWUPS A5): origin-aware v2 dedup index, the
+`figures` table backend, store_linked_figure, and the --pg readiness gate —
+exercised offline on a fake psycopg connection that records SQL and serves
+canned lookups. Lockstep with the SQLite path is asserted structurally."""
+from __future__ import annotations
+
+import dataclasses
+import re
+
+import pytest
+
+import batch_ingest as bi
+import migrate
+import pg_mirror
+
+
+# ---------------------------------------------------------------------------
+# Fake psycopg connection: records executed SQL, answers the lookups the
+# module makes (information_schema, pg_indexes, figures probes)
+# ---------------------------------------------------------------------------
+
+_ALL_COLS = [("id", "bigint")] + [(c, "text") for c in bi._LEGACY_COLS] \
+    + [(name, "text") for name, _t in migrate.EXTRA_COLUMNS]
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self._sql = ""
+        self._params = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        self._sql, self._params = sql, params
+        self.conn.executed.append((" ".join(sql.split()), params))
+
+    def fetchone(self):
+        sql, p = self._sql, self._params
+        if "pg_indexes" in sql:
+            return (1,) if p[0] in self.conn.indexes else None
+        if "SELECT 1 FROM figures WHERE figure_id" in sql:
+            return (1,) if p[0] in self.conn.known_figures else None
+        if "count(*) FROM figures" in sql:
+            return (self.conn.figure_count,)
+        if "FROM sources" in sql:
+            return None
+        raise AssertionError(f"unexpected fetchone for: {sql}")
+
+    def fetchall(self):
+        sql, p = self._sql, self._params
+        if "information_schema.columns" in sql:
+            return self.conn.tables.get(p[0], [])
+        if "SELECT figure_id FROM figures" in sql:
+            return self.conn.done_figures
+        if "SELECT DISTINCT material_name" in sql:
+            return self.conn.material_rows
+        return []
+
+
+class FakeConn:
+    """tables: {name: [(col, type), ...]}; indexes: index names that exist."""
+
+    def __init__(self, tables=None, indexes=(), known_figures=(), figure_count=0,
+                 done_figures=(), material_rows=()):
+        self.tables = tables if tables is not None else {
+            t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES}
+        self.indexes = set(indexes)
+        self.known_figures = set(known_figures)
+        self.figure_count = figure_count
+        self.done_figures = [(f,) for f in done_figures]
+        self.material_rows = list(material_rows)
+        self.executed = []
+        self.commits = 0
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def sql(self, needle):
+        return [s for s, _ in self.executed if needle in s]
+
+
+@dataclasses.dataclass
+class FigStub:
+    figure_id: str = "f1" * 8
+    source_pdf: str = "p.pdf"
+    source_sha1: str = "s" * 40
+    page: int = 2
+    bbox: tuple = (0, 0, 10, 10)
+    caption: str = "Fig. 1 x"
+    figure_kind: str = ""
+    material_key: str = ""
+    image_path: str = ""
+    image_sha256: str = "a" * 64
+    width_px: int = 100
+    height_px: int = 100
+    route: str = "raster"
+    mining_status: str = "harvested"
+    n_values: int = 0
+    model: str = ""
+    figure_prompt_version: str = "1.0"
+    png_bytes: bytes = b"\x89PNG-bytes"
+
+
+# ---------------------------------------------------------------------------
+# Lockstep with the SQLite path
+# ---------------------------------------------------------------------------
+
+def test_figure_backend_stays_in_lockstep_with_sqlite():
+    assert pg_mirror._FIGURE_COLS == list(bi._FIGURE_COLS) + ["image_bytes"]
+    assert pg_mirror._FIGURE_DONE_STATES == bi._FIGURE_DONE_STATES
+    # same columns as migrate.FIGURES_DDL, modulo the bytes column's name
+    def cols(ddl):
+        body = ddl[ddl.index("(") + 1:ddl.index(");")]
+        return {line.split()[0] for line in body.splitlines() if line.strip(", ")}
+    sqlite_cols = cols(migrate.FIGURES_DDL)
+    pg_cols = cols(pg_mirror.FIGURES_TABLE_DDL)
+    assert pg_cols - {"image_bytes"} == sqlite_cols - {"png_bytes"}
+
+
+def test_dedup_index_v2_is_origin_aware_and_drops_v1():
+    assert pg_mirror.dedup_index_name("Polymers") == "ix_polymers_pipeline_dedup2"
+    assert pg_mirror._legacy_dedup_index_name("Polymers") == "ix_polymers_pipeline_dedup"
+    conn = FakeConn()
+    pg_mirror.ensure_schema(conn)
+    creates = conn.sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_polymers_pipeline_dedup2")
+    assert len(creates) == 1 and "COALESCE(origin, 'text')" in creates[0]
+    assert conn.sql("DROP INDEX IF EXISTS ix_polymers_pipeline_dedup")
+    assert conn.commits == 1
+
+
+# ---------------------------------------------------------------------------
+# Figures backend
+# ---------------------------------------------------------------------------
+
+def test_upsert_figure_stores_bytes_forward_only():
+    conn = FakeConn()
+    pg_mirror.upsert_figure(conn, FigStub())
+    (sql, params), = [(s, p) for s, p in conn.executed if "INSERT INTO figures" in s]
+    assert "image_bytes = COALESCE(EXCLUDED.image_bytes, figures.image_bytes)" in sql
+    assert "figure_kind = EXCLUDED.figure_kind" in sql
+    assert len(params) == len(pg_mirror._FIGURE_COLS)
+    assert params[-1] == b"\x89PNG-bytes"          # image_bytes is the last column
+
+
+def test_figure_image_bytes_fallbacks(tmp_path):
+    assert pg_mirror._figure_image_bytes(FigStub()) == b"\x89PNG-bytes"
+    p = tmp_path / "f.png"
+    p.write_bytes(b"ondisk")
+    assert pg_mirror._figure_image_bytes(FigStub(png_bytes=b"", image_path=str(p))) == b"ondisk"
+    assert pg_mirror._figure_image_bytes(FigStub(png_bytes=b"", image_path="")) is None
+    assert pg_mirror._figure_image_bytes(FigStub(png_bytes=b"", image_path=str(tmp_path / "gone.png"))) is None
+    big = b"x" * (pg_mirror.MAX_FIGURE_IMAGE_BYTES + 1)
+    assert pg_mirror._figure_image_bytes(FigStub(png_bytes=big)) is None
+
+
+def test_store_linked_figure_updates_known_and_inserts_new():
+    fig = FigStub()
+    known = FakeConn(known_figures={fig.figure_id})
+    pg_mirror.store_linked_figure(known, fig)
+    upd, = known.sql("UPDATE figures SET image_bytes = COALESCE(image_bytes, %s)")
+    assert not known.sql("INSERT INTO figures")
+    fresh = FakeConn()
+    pg_mirror.store_linked_figure(fresh, fig)
+    assert fresh.sql("INSERT INTO figures")
+
+
+def test_figures_done_for_matches_sqlite_state_rule():
+    conn = FakeConn(done_figures=("a", "b"))
+    assert pg_mirror.figures_done_for(conn, "s" * 40, mine=True) == {"a", "b"}
+    (_, params), = [(s, p) for s, p in conn.executed if "SELECT figure_id" in s]
+    assert params[1] == list(bi._FIGURE_DONE_STATES)
+    conn2 = FakeConn()
+    pg_mirror.figures_done_for(conn2, "s" * 40, mine=False)
+    (_, params2), = [(s, p) for s, p in conn2.executed if "SELECT figure_id" in s]
+    assert params2[1] == list(bi._FIGURE_DONE_STATES) + ["not_mined"]
+
+
+def test_materials_for_source_dedups_by_material_key():
+    row = ("PEKK composite", "PEKK", "Composite", "", "", "PEKK", "carbon", "55%")
+    conn = FakeConn(material_rows=[row, row])
+    mats = pg_mirror.materials_for_source(conn, "s" * 40)
+    # the same material from all three tables collapses to one entry
+    assert len(mats) == 1 and mats[0].material_name == "PEKK composite"
+
+
+# ---------------------------------------------------------------------------
+# Readiness gate for --figures / --link-figures with --pg
+# ---------------------------------------------------------------------------
+
+def _v2_indexes():
+    return {pg_mirror.dedup_index_name(t) for t in pg_mirror.TARGET_TABLES}
+
+
+def test_figures_ready_problems():
+    bare = FakeConn(tables={t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES})
+    problems = pg_mirror.figures_ready_problems(bare)
+    assert any("figures table" in p for p in problems)
+    assert any("dedup index" in p for p in problems)
+
+    ready = FakeConn(
+        tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
+                "figures": [("figure_id", "text")]},
+        indexes=_v2_indexes(),
+    )
+    assert pg_mirror.figures_ready_problems(ready) == []
+
+    # v1-only index does not count as ready
+    v1_only = FakeConn(
+        tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
+                "figures": [("figure_id", "text")]},
+        indexes={pg_mirror._legacy_dedup_index_name(t) for t in pg_mirror.TARGET_TABLES},
+    )
+    assert pg_mirror.figures_ready_problems(v1_only) != []

@@ -962,14 +962,6 @@ def main() -> int:
 
     figure_opts: Optional[FigureOptions] = None
     if args.figures:
-        if args.pg:
-            # Not half-supported silently: the Postgres mirror has no figures
-            # table and its dedup index does not include `origin` yet, so a
-            # figure row equal to a text row on the old grain would violate
-            # it. See FIGURES.md / FOLLOWUPS.md.
-            log.error("--figures is not yet supported with --pg (SQLite mirror only). "
-                      "Run without --pg, or see FOLLOWUPS.md for the Postgres port.")
-            return 2
         figure_opts = FigureOptions(out_dir=args.figures_dir,
                                     max_figures=args.max_figures_per_pdf,
                                     mine=not args.no_figure_mining)
@@ -1022,6 +1014,18 @@ def main() -> int:
         log.info("Ingesting %d PDFs into Postgres (%s)", len(pdfs), db.config_summary())
         conn = db.connect_from_env()
         db.check_schema(conn)  # refuse to run against an unmigrated schema
+        if figure_opts is not None or link_opts is not None:
+            # Not half-supported silently: figure work needs the figures table
+            # and the origin-aware v2 dedup index (the v1 index would reject a
+            # figure row matching a text row on the origin-less grain).
+            problems = db.figures_ready_problems(conn)
+            if problems:
+                log.error("--figures/--link-figures with --pg needs the figure "
+                          "migration first — run `python pg_migrate.py` (dry-run) "
+                          "then `python pg_migrate.py --apply`. Problems: %s",
+                          "; ".join(problems))
+                conn.close()
+                return 2
     else:
         log.info("Ingesting %d PDFs into %s", len(pdfs), args.db)
         conn = init_db(args.db)
@@ -1065,7 +1069,10 @@ def main() -> int:
     log.info("Review queue (%d flagged rows) written to %s", n_flagged, args.review)
     if args.links_csv is not None:
         import figure_links as L
-        n_links = L.export_figure_links(conn, args.links_csv, with_figures_table=not args.pg)
+        # A migrated Postgres has the figures table too; only skip the caption
+        # join on a pg DB from before the figure migration.
+        n_links = L.export_figure_links(conn, args.links_csv,
+                                        with_figures_table=not args.pg or db.figures_table_exists(conn))
         log.info("Figure-link labelling sheet (%d linked rows) written to %s", n_links, args.links_csv)
 
     conn.close()

@@ -74,8 +74,8 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
 TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")
 
 # Provenance of harvested figures (figure-mining phase). One row per PNG on
-# disk; property rows point at it through figure_id. Additive; SQLite only for
-# now (see FIGURES.md for the --pg status).
+# disk; property rows point at it through figure_id. Additive. The Postgres
+# twin lives in pg_mirror.FIGURES_TABLE_DDL (its bytes column is image_bytes).
 FIGURES_DDL = """
 CREATE TABLE IF NOT EXISTS figures (
     figure_id TEXT PRIMARY KEY,

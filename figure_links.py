@@ -509,10 +509,10 @@ def export_figure_links(conn: Any, path: Any,
     """Write every linked TEXT row with its figure's caption + PNG path to a CSV
     a reviewer can label (figure-linkage precision). Returns the row count.
 
-    Works on the SQLite mirror and (``with_figures_table=False``, since
-    Postgres has no ``figures`` table yet) on a psycopg connection: the query
-    has no parameters, so the placeholder style does not matter, and only
-    COALESCE / double-quoted identifiers are used.
+    Works on the SQLite mirror and on a psycopg connection (pass
+    ``with_figures_table=False`` only for a pg DB from before the figure
+    migration): the query has no parameters, so the placeholder style does not
+    matter, and only COALESCE / double-quoted identifiers are used.
     """
     import csv
     from pathlib import Path
