@@ -29,7 +29,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import extraction as E
 from eval import scoring
@@ -244,6 +244,76 @@ def gold_check() -> int:
     return 0 if problems == 0 else 1
 
 
+def _link_ref_num(s: str) -> Optional[int]:
+    """Figure NUMBER a figure_ref label or link cites (letters ignored)."""
+    import figure_links as L
+
+    refs = L.parse_figure_refs(s or "")
+    return refs[0][0] if refs else None
+
+
+def _link_value_sentence(pages: list[str], gp: dict[str, Any]):
+    """(page, sentence) of the first hit of the gold value in the page texts.
+
+    The boundary guards mirror extraction._grounded (extraction.py) — no
+    digit/dot/minus/thousands-comma on the left, no digit/'.d'/',d' on the
+    right — so '58' cannot anchor inside '58.9', '18' inside '-18.0', or
+    '200' inside '1,200'. The exact decimal form is tried before the loose
+    one so '58.0' wins over a stray bare '58'."""
+    import re as _re
+
+    forms: list[str] = []
+    if gp.get("value_num") is not None:
+        v = gp["value_num"]
+        forms += [f"{v:.1f}", f"{v:g}"]
+    lo, hi = gp.get("value_min"), gp.get("value_max")
+    if lo is not None and hi is not None:
+        forms += [f"{lo:g}-{hi:g}", f"{lo:g}"]
+    for form in dict.fromkeys(forms):
+        left = r"(?<![\d.\-])(?<!\d,)" if form[0] not in "+-" else r"(?<![\d.])(?<!\d,)"
+        pat = _re.compile(left + _re.escape(form) + r"(?!\d|\.\d|,\d)")
+        for pi, t in enumerate(pages, 1):
+            m = pat.search(t)
+            if m is None:
+                continue
+            # Trim to the sentence, the shape a grounded source_quote has:
+            # a wider window would smuggle in neighbouring citations and
+            # measure the window, not the linker.
+            a = t.rfind(". ", max(0, m.start() - 300), m.start())
+            a = a + 2 if a != -1 else max(0, m.start() - 120)
+            b = t.find(". ", m.end(), m.end() + 300)
+            b = b + 1 if b != -1 else min(len(t), m.end() + 120)
+            return pi, t[a:b]
+    return None, None
+
+
+def _score_linked_rows(rows, labeled, figs_by_id) -> tuple[int, int, int]:
+    """(hits, misses, false_links) of linked stub rows vs their gold labels.
+
+    A hit compares figure NUMBERS; when the link carries no parseable ref
+    (uncaptioned or unnumbered figure), the linked figure's own caption
+    number decides, so the two lenses cannot disagree about the same link."""
+    import figure_links as L
+
+    hits = misses = false_links = 0
+    for row, (_gm, gp, _pg, _q) in zip(rows, labeled):
+        want = _link_ref_num(gp["figure_ref"])
+        linked = bool(row.figure_id)
+        got = None
+        if linked:
+            got = _link_ref_num(row.figure_ref)
+            if got is None:
+                fig = figs_by_id.get(row.figure_id)
+                got = L.caption_figure_number(getattr(fig, "caption", "") or "") if fig else None
+        if want is None:
+            false_links += 1 if linked else 0
+        elif got == want:
+            hits += 1
+        else:
+            misses += 1
+    return hits, misses, false_links
+
+
 def link_check() -> int:
     """Offline figure-linkage metric (no API). For each gold property carrying
     a ``figure_ref`` label (the figure the paper's TEXT cites for that value;
@@ -254,40 +324,10 @@ def link_check() -> int:
     tiers only (the pipeline default) and with the low-precision fallback
     tier on (the ``--figure-link-fallback`` ablation)."""
     import hashlib
-    import re as _re
 
     import figure_links as L
     import figures as F
     from extraction import PropertyRow
-
-    def value_sentence(pages: list[str], gp: dict[str, Any]):
-        """(page, sentence) of the first digit-boundary hit of the gold value."""
-        forms: list[str] = []
-        if gp.get("value_num") is not None:
-            v = gp["value_num"]
-            forms += [f"{v:g}", f"{v:.1f}"]
-        lo, hi = gp.get("value_min"), gp.get("value_max")
-        if lo is not None and hi is not None:
-            forms += [f"{lo:g}-{hi:g}", f"{lo:g}"]
-        for form in dict.fromkeys(forms):
-            pat = _re.compile(rf"(?<![\d.]){_re.escape(form)}(?!\d)")
-            for pi, t in enumerate(pages, 1):
-                m = pat.search(t)
-                if m is None:
-                    continue
-                # Trim to the sentence, the shape a grounded source_quote has:
-                # a wider window would smuggle in neighbouring citations and
-                # measure the window, not the linker.
-                a = t.rfind(". ", max(0, m.start() - 300), m.start())
-                a = a + 2 if a != -1 else max(0, m.start() - 120)
-                b = t.find(". ", m.end(), m.end() + 300)
-                b = b + 1 if b != -1 else min(len(t), m.end() + 120)
-                return pi, t[a:b]
-        return None, None
-
-    def ref_num(s: str):
-        refs = L.parse_figure_refs(s or "")
-        return refs[0][0] if refs else None
 
     per_case: list[dict[str, Any]] = []
     problems = 0
@@ -305,7 +345,14 @@ def link_check() -> int:
             for gp in gm.get("properties", []):
                 if "figure_ref" not in gp:
                     continue
-                page, quote = value_sentence(pages, gp)
+                if gp["figure_ref"] and _link_ref_num(gp["figure_ref"]) is None:
+                    # A label the ref parser cannot read would silently count
+                    # as 'uncited' — that is gold-authoring breakage, not data.
+                    print(f"  {gold['pdf']}: unparseable figure_ref label "
+                          f"{gp['figure_ref']!r} on {gp.get('property_name')!r}")
+                    problems += 1
+                    continue
+                page, quote = _link_value_sentence(pages, gp)
                 if page is None:
                     skipped += 1
                     print(f"  {gold['pdf']}: note: labeled property "
@@ -318,6 +365,7 @@ def link_check() -> int:
                                  hashlib.sha1(pdf_bytes).hexdigest(),
                                  out_dir=LAST_RUN_DIR / "link_check",
                                  max_figures=40, stats=F.HarvestStats())
+        figs_by_id = {f.figure_id: f for f in figs}
         case: dict[str, Any] = {"pdf": gold["pdf"], "labeled": len(labeled),
                                 "skipped_unlocatable": skipped,
                                 "figures_harvested": len(figs)}
@@ -331,15 +379,7 @@ def link_check() -> int:
                                 page=page, source_quote=quote)
                     for gm, gp, page, quote in labeled]
             L.link_rows_to_figures(rows, figs, pages, allow_fallback=fallback)
-            hits = misses = false_links = 0
-            for row, (gm, gp, _pg, _q) in zip(rows, labeled):
-                want = ref_num(gp["figure_ref"])
-                if want is None:
-                    false_links += 1 if row.figure_id else 0
-                elif ref_num(row.figure_ref) == want:
-                    hits += 1
-                else:
-                    misses += 1
+            hits, misses, false_links = _score_linked_rows(rows, labeled, figs_by_id)
             cited = hits + misses
             case[mode] = {"cited": cited, "linked_correct": hits,
                           "recall": round(hits / cited, 4) if cited else None,

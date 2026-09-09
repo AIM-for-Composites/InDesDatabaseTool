@@ -143,6 +143,32 @@ def test_panel_letter_picks_the_raster_in_reading_order():
     assert r3.figure_id != "" and "panel_order" not in r3.figure_link_signals
 
 
+def test_panel_rows_cluster_by_gap_not_grid():
+    # tops 119.5 / 120.5 straddle the 120pt (3x40) grid line yet are ONE
+    # visual row: (a) is the left panel even though its top is the lower one
+    cap = "Figure 3. (a) left, (b) right"
+    f_a = _fig("fa", 2, cap, bbox=(72, 120.5, 260, 240))
+    f_b = _fig("fb", 2, cap, bbox=(300, 119.5, 490, 240))
+    r = _row("see Fig. 3(a)", page=2)
+    L.link_rows_to_figures([r], [f_b, f_a])
+    assert r.figure_id == "fa" and "panel_order" in r.figure_link_signals
+
+
+def test_panel_letter_indexes_within_one_page_only():
+    # 'Figure 3 (continued)' on an earlier page joins the number-3 bucket but
+    # must not shift the letter index of the real panels
+    stray = _fig("fs", 1, "Figure 3. (continued)")
+    f_a = _fig("fa", 2, "Figure 3. panels", bbox=(72, 100, 260, 240))
+    f_b = _fig("fb", 2, "Figure 3. panels", bbox=(300, 100, 490, 240))
+    r = _row("see Fig. 3(a)", page=2)
+    L.link_rows_to_figures([r], [stray, f_a, f_b])
+    assert r.figure_id == "fa"
+    # a row far from every panel: no cross-page indexing, no panel signal
+    r2 = _row("see Fig. 3(b)", page=9)
+    L.link_rows_to_figures([r2], [stray, f_a, f_b])
+    assert "panel_order" not in r2.figure_link_signals
+
+
 def test_near_quote_citation_uses_page_text():
     figs = [_fig("f1", 2, "Fig. 1. Stress-strain")]
     r = _row("The PEKK composite (824 MPa) is stronger", page=1)

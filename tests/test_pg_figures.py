@@ -28,6 +28,7 @@ class FakeCursor:
         self.conn = conn
         self._sql = ""
         self._params = None
+        self.rowcount = 0
 
     def __enter__(self):
         return self
@@ -199,6 +200,10 @@ def _v2_indexes():
     return {pg_mirror.dedup_index_name(t) for t in pg_mirror.TARGET_TABLES}
 
 
+def _figures_cols():
+    return [("figure_id", "text"), ("image_bytes", "bytea")]
+
+
 def test_figures_ready_problems():
     bare = FakeConn(tables={t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES})
     problems = pg_mirror.figures_ready_problems(bare)
@@ -207,7 +212,7 @@ def test_figures_ready_problems():
 
     ready = FakeConn(
         tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
-                "figures": [("figure_id", "text")]},
+                "figures": _figures_cols()},
         indexes=_v2_indexes(),
     )
     assert pg_mirror.figures_ready_problems(ready) == []
@@ -215,7 +220,57 @@ def test_figures_ready_problems():
     # v1-only index does not count as ready
     v1_only = FakeConn(
         tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
-                "figures": [("figure_id", "text")]},
+                "figures": _figures_cols()},
         indexes={pg_mirror._legacy_dedup_index_name(t) for t in pg_mirror.TARGET_TABLES},
     )
-    assert pg_mirror.figures_ready_problems(v1_only) != []
+    assert any("v1" in p for p in pg_mirror.figures_ready_problems(v1_only))
+
+    # a resurrected v1 ALONGSIDE v2 still breaks figure inserts -> flagged
+    both = FakeConn(
+        tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
+                "figures": _figures_cols()},
+        indexes=_v2_indexes() | {pg_mirror._legacy_dedup_index_name(t)
+                                 for t in pg_mirror.TARGET_TABLES},
+    )
+    assert any("still present" in p for p in pg_mirror.figures_ready_problems(both))
+
+    # a figures table from an earlier schema clone without image_bytes
+    old_clone = FakeConn(
+        tables={**{t: list(_ALL_COLS) for t in pg_mirror.TARGET_TABLES},
+                "figures": [("figure_id", "text")]},
+        indexes=_v2_indexes(),
+    )
+    assert any("image_bytes" in p for p in pg_mirror.figures_ready_problems(old_clone))
+
+
+def test_promote_guards_on_origin(tmp_path):
+    """A pg promote must never bless the figure twin of an approved text row
+    (or vice versa) — same origin guard as the SQLite promote."""
+    import csv
+    p = tmp_path / "review.csv"
+    fields = ["table_name", "source_pdf", "material_key", "section",
+              "property_name", "test_condition", "value_raw", "origin"]
+    with p.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        w.writerow({"table_name": "Polymers", "source_pdf": "a.pdf",
+                    "material_key": "m", "section": "Mechanical",
+                    "property_name": "Tensile strength", "test_condition": "",
+                    "value_raw": "610", "origin": "figure"})
+    conn = FakeConn()
+    pg_mirror.promote_review_queue(conn, p)
+    (sql, params), = [(s, pr) for s, pr in conn.executed if "SET status='ok'" in s]
+    assert "COALESCE(origin,'text')=%s" in sql
+    assert params[-1] == "figure"
+    # a pre-figure-phase CSV without an origin column promotes text rows only
+    with p.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields[:-1])
+        w.writeheader()
+        w.writerow({"table_name": "Polymers", "source_pdf": "a.pdf",
+                    "material_key": "m", "section": "Mechanical",
+                    "property_name": "Tensile strength", "test_condition": "",
+                    "value_raw": "610"})
+    conn2 = FakeConn()
+    pg_mirror.promote_review_queue(conn2, p)
+    (_, params2), = [(s, pr) for s, pr in conn2.executed if "SET status='ok'" in s]
+    assert params2[-1] == "text"

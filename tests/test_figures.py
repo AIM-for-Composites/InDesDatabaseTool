@@ -530,6 +530,15 @@ def test_cli_migrate_alias_backs_up_like_migrate_py(tmp_path):
     fresh = tmp_path / "fresh.sqlite"
     bi.run_migrate(fresh)
     assert fresh.exists() and not (tmp_path / "fresh.sqlite.bak").exists()
+    # an existing but table-less file (a touch / sync stub / aborted run)
+    # still ends up with the FULL schema, as the old init_db path guaranteed
+    stub = tmp_path / "stub.sqlite"
+    stub.touch()
+    bi.run_migrate(stub)
+    conn = sqlite3.connect(str(stub))
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    conn.close()
+    assert {"Polymers", "Fibers", "Composites_materials", "sources", "figures"} <= names
 
 
 def test_summarize_reports_figures_and_vision_calls():

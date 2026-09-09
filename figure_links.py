@@ -192,12 +192,28 @@ def _token_overlap(a: str, b: str) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
-def _reading_order(fig: Any) -> tuple:
-    """Row-major panel order: page, then ~PANEL_ROW_BAND_PT top-edge bands,
-    then left edge — journals letter (a)/(b)/(c) panels in exactly this order."""
-    bbox = getattr(fig, "bbox", None) or (0.0, 0.0, 0.0, 0.0)
-    return (getattr(fig, "page", None) or 0,
-            int(float(bbox[1]) // PANEL_ROW_BAND_PT), float(bbox[0]))
+def _sort_reading_order(panel_figs: list) -> None:
+    """Sort figures into row-major reading order in place: page, then rows of
+    panels (tops within PANEL_ROW_BAND_PT of the row's first panel), then left
+    edge — journals letter (a)/(b)/(c) panels in exactly this order. Rows are
+    clustered by relative gap, not an absolute grid: panels in one visual row
+    jitter by a few points and must never straddle a grid line apart."""
+    def key(f: Any) -> tuple:
+        bbox = getattr(f, "bbox", None) or (0.0, 0.0, 0.0, 0.0)
+        return (getattr(f, "page", None) or 0, float(bbox[1]), float(bbox[0]))
+
+    panel_figs.sort(key=key)
+    order: dict[int, tuple] = {}
+    row = -1
+    row_page: Any = object()
+    row_top = 0.0
+    for f in panel_figs:
+        page, top, left = key(f)
+        if page != row_page or top - row_top > PANEL_ROW_BAND_PT:
+            row += 1
+            row_page, row_top = page, top
+        order[id(f)] = (page, row, left)
+    panel_figs.sort(key=lambda f: order[id(f)])
 
 
 def _page_score(pp: Optional[int], pg: Optional[int]) -> float:
@@ -311,7 +327,7 @@ def link_rows_to_figures(rows: list[Any], figures: list[Any],
     for panel_figs in num_index.values():
         # (a)/(b)/(c) rasters share one caption number; reading order lets a
         # cited panel letter pick its own raster below
-        panel_figs.sort(key=_reading_order)
+        _sort_reading_order(panel_figs)
     known = set(num_index)
     linked_ids: list[str] = []
 
@@ -343,9 +359,19 @@ def link_rows_to_figures(rows: list[Any], figures: list[Any],
                     hit_any = True
                 panel = False
                 if letter and len(figs) > 1:
+                    # Panels of one figure share a page; a multi-page bucket is
+                    # contaminated ("Figure N (continued)" captions, weak
+                    # page's-only-caption pairing). Index within the row's own
+                    # page when it has panels, else within the bucket's first
+                    # page — never across pages.
+                    same_page = [f for f in figs
+                                 if page is not None and getattr(f, "page", None) == page]
+                    group = same_page if len(same_page) > 1 else \
+                        [f for f in figs
+                         if getattr(f, "page", None) == getattr(figs[0], "page", None)]
                     idx = ord(letter) - ord("a")
-                    if 0 <= idx < len(figs):
-                        figs = [figs[idx]]
+                    if 0 <= idx < len(group):
+                        figs = [group[idx]]
                         panel = True
                 for fig in figs:
                     score = base

@@ -181,11 +181,12 @@ def init_db(path: Path) -> sqlite3.Connection:
 
 def run_migrate(db_path: Path) -> None:
     """`--migrate`: the same migration as `python migrate.py --db`, including
-    the .bak backup of an existing DB; a missing DB is simply created fresh."""
+    the .bak backup of an existing DB. init_db afterwards creates any base
+    tables the file does not have (an empty/stub file — a touch, an aborted
+    run — must still end up with the full schema, as the old path guaranteed)."""
     if db_path.exists():
         migrate_mod.migrate(db_path)
-    else:
-        init_db(db_path).close()
+    init_db(db_path).close()
 
 
 # Column order used for inserts: legacy columns first (positional compat), then
@@ -928,7 +929,8 @@ def main() -> int:
                         help="Link each text row to the harvested figure its evidence "
                              "cites ('see Fig. 3'): figure_id/figure_ref/score/signals on "
                              "the row. Also backfills links onto rows of already-ingested "
-                             "PDFs. Works with --pg (no figures table needed).")
+                             "PDFs. With --pg, requires the figure migration "
+                             "(pg_migrate.py --apply: figures table + v2 dedup index).")
     parser.add_argument("--figure-link-fallback", action="store_true",
                         help="With --link-figures: also accept the InDeS mapper's "
                              "page+caption-token fallback links (score < 0.9, lower "

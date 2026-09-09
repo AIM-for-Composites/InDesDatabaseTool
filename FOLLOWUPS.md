@@ -128,6 +128,17 @@ the live DB / Space:
   `figure_link_signals` are new `EXTRA_COLUMNS` and `check_schema()` refuses
   to ingest until they exist (`image_url` / `image` already exist there from
   the InDeS schema). Additive, idempotent, same procedure as A3.
+- **Agent Space gate sync** (found in the 2026-09-08 adversarial review):
+  the Space's vendored `node_ingest` gates its figure stage on
+  `figures_table_exists` only (`agent_space_figure_stage.patch` records the
+  2026-09-01 deploy as-is — don't rewrite the artifact), while the repo CLI
+  now requires the full `figures_ready_problems` check (table + image_bytes
+  + v2 index present + v1 index absent). On a DB where only the table
+  exists, the Space's cycle can hit a v1 UniqueViolation on a figure row.
+  On the next Space deploy, switch its gate to
+  `pg_mirror.figures_ready_problems` (the vendored pg_mirror already has
+  it once synced) — until then, running `pg_migrate.py --apply` makes the
+  divergence moot.
 - **Agent Space wiring** (`hf_agent_deploy`, `agent/orchestrator.py`
   `node_ingest`): add a `link_figures` knob to `agent/config.py` DEFAULTS
   (default `True` — the pass is local and free) and pass

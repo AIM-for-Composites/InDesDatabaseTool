@@ -406,17 +406,31 @@ def ensure_figures_table(conn) -> None:
     conn.commit()
 
 
+def _legacy_dedup_index_exists(conn, table: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=%s",
+                    (_legacy_dedup_index_name(table),))
+        return cur.fetchone() is not None
+
+
 def figures_ready_problems(conn) -> list[str]:
     """Why figure work (--figures / --link-figures) cannot run on this DB yet.
-    Empty list = ready. Both pieces come from `python pg_migrate.py --apply`:
-    the figures table, and the origin-aware v2 dedup index (the v1 index
-    would reject a figure row matching a text row on the origin-less grain)."""
+    Empty list = ready. Every piece comes from `python pg_migrate.py --apply`
+    (idempotent — re-running it heals all of these): the figures table with
+    its image_bytes column, the origin-aware v2 dedup index, and the ABSENCE
+    of the origin-less v1 index (v1 would reject a figure row matching a text
+    row on the old grain, so a resurrected v1 breaks inserts even with v2)."""
     problems: list[str] = []
     if not figures_table_exists(conn):
         problems.append("figures table is missing")
+    elif "image_bytes" not in existing_columns(conn, "figures"):
+        problems.append("figures table lacks the image_bytes column")
     unindexed = [t for t in TARGET_TABLES if not dedup_index_exists(conn, t)]
     if unindexed:
         problems.append("origin-aware dedup index (v2) missing on: " + ", ".join(unindexed))
+    resurrected = [t for t in TARGET_TABLES if _legacy_dedup_index_exists(conn, t)]
+    if resurrected:
+        problems.append("origin-less v1 dedup index still present on: " + ", ".join(resurrected))
     return problems
 
 
@@ -608,11 +622,13 @@ def promote_review_queue(conn, path: Path) -> int:
                 f"  AND COALESCE(section,'')=%s "
                 f"  AND COALESCE(property_name,'')=%s AND COALESCE(test_condition,'')=%s "
                 f"  AND COALESCE(value_raw,'')=%s "
+                f"  AND COALESCE(origin,'text')=%s "
                 f"  AND COALESCE(status,'ok') <> 'ok'",
                 (r.get("source_pdf") or "", r.get("material_key") or "",
                  r.get("section") or "",
                  r.get("property_name") or "", r.get("test_condition") or "",
-                 r.get("value_raw") or ""),
+                 r.get("value_raw") or "",
+                 (r.get("origin") or "text").strip() or "text"),
             )
             promoted += cur.rowcount
     conn.commit()
