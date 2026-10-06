@@ -152,7 +152,7 @@ class Figure:
     material_key: str = ""
     mining_status: str = ""     # "" | not_mined | skipped_kind | mined | mining_failed | classify_failed
     n_values: int = 0
-    model: str = GEMINI_MODEL
+    model: str = dataclasses.field(default_factory=extraction.vision_model)
     figure_prompt_version: str = FIGURE_PROMPT_VERSION
     # not persisted: raw PNG bytes (on-disk artifact) + the JPEG copy sent to Gemini
     png_bytes: bytes = dataclasses.field(default=b"", repr=False, compare=False)
@@ -198,6 +198,10 @@ class VisionStats:
     mining_calls: int = 0
     failed_calls: int = 0
     incomplete_calls: int = 0     # classify responses that skipped some indices
+    tokens_in: int = 0            # Gemini usageMetadata over all vision calls
+    tokens_out: int = 0           # (candidates + thinking tokens)
+    tokens_thinking: int = 0      # the thinking share of tokens_out
+    model: str = ""               # the model the calls went to (for pricing)
 
     @property
     def total(self) -> int:
@@ -208,6 +212,19 @@ class VisionStats:
         self.mining_calls += other.mining_calls
         self.failed_calls += other.failed_calls
         self.incomplete_calls += other.incomplete_calls
+        self.tokens_in += other.tokens_in
+        self.tokens_out += other.tokens_out
+        self.tokens_thinking += other.tokens_thinking
+        self.model = self.model or other.model
+
+    def record_usage(self, resp: Any) -> None:
+        """Add a response's usageMetadata (no-op for None / unparseable)."""
+        if resp is None:
+            return
+        tin, tout, think = extraction.usage_detail(resp)
+        self.tokens_in += tin
+        self.tokens_out += tout
+        self.tokens_thinking += think
 
 
 @dataclasses.dataclass
@@ -712,7 +729,7 @@ def classify_figures(
     text_materials: list[str],
     api_key: str,
     *,
-    model: str = GEMINI_MODEL,
+    model: Optional[str] = None,
     stats: Optional[VisionStats] = None,
 ) -> list[Figure]:
     """One Gemini vision call classifies all of a PDF's figures.
@@ -722,6 +739,7 @@ def classify_figures(
     and ``figure_kind='other'`` (nothing raises; the caller counts it).
     """
     vs = stats if stats is not None else VisionStats()
+    model = model or extraction.vision_model()
     if not figures:
         return figures
     for batch in _batches_by_size(figures, CLASSIFY_MAX_BYTES):
@@ -751,6 +769,7 @@ def _classify_batch(figures: list[Figure], text_materials: list[str], api_key: s
     vs.classify_calls += 1
     try:
         resp = gemini_request(url, payload)
+        vs.record_usage(resp)
         raw = _parse_json_response(resp) if resp is not None else None
     except Exception as exc:
         log.warning("figure classification failed: %s", exc)
@@ -870,7 +889,7 @@ def mine_figure(
     text_materials: list[str],
     api_key: str,
     *,
-    model: str = GEMINI_MODEL,
+    model: Optional[str] = None,
     stats: Optional[VisionStats] = None,
 ) -> Optional[MinedFigure]:
     """One vision call: structured readout of a property_plot / table_image.
@@ -879,6 +898,7 @@ def mine_figure(
     sets ``'mined'`` and ``fig.n_values`` on success.
     """
     vs = stats if stats is not None else VisionStats()
+    model = model or extraction.vision_model()
     mats = ", ".join(f"'{m}'" for m in dict.fromkeys(text_materials) if m) or "(none)"
     prompt = MINING_PROMPT.format(
         caption=fig.caption or "(no caption)", materials=mats,
@@ -896,6 +916,7 @@ def mine_figure(
     vs.mining_calls += 1
     try:
         resp = gemini_request(url, payload)
+        vs.record_usage(resp)
         raw = _parse_json_response(resp) if resp is not None else None
     except Exception as exc:
         log.warning("figure mining failed for %s p%d: %s", fig.source_pdf, fig.page, exc)
@@ -1081,7 +1102,7 @@ def figure_properties_to_rows(
             mat.properties.append(prop)
             fig_of_prop[id(prop)] = fig
 
-    ext = Extraction(materials=list(buckets.values()), model=GEMINI_MODEL,
+    ext = Extraction(materials=list(buckets.values()), model=extraction.vision_model(),
                      prompt_version=FIGURE_PROMPT_VERSION)
     rows = to_rows(ext, source_pdf, source_sha1)
     # to_rows iterates materials x properties in order; walk the same order to
@@ -1092,7 +1113,7 @@ def figure_properties_to_rows(
         fig = fig_of_prop[id(prop)]
         row.origin = "figure"
         row.figure_id = fig.figure_id
-        row.model = fig.model or GEMINI_MODEL
+        row.model = fig.model or extraction.vision_model()
         row.prompt_version = fig.figure_prompt_version
         row.source_quote = fig.caption or f"[{fig.label}, no caption]"
         row.page = fig.page
@@ -1125,7 +1146,7 @@ def run_figure_stage(
     out_dir: Path | str = DEFAULT_FIGURES_DIR,
     max_figures: int = DEFAULT_MAX_FIGURES,
     mine: bool = True,
-    model: str = GEMINI_MODEL,
+    model: Optional[str] = None,
     done_figure_ids: Optional[set[str]] = None,
 ) -> FigureStageResult:
     """harvest -> classify -> mine -> rows. Never raises; errors are recorded
@@ -1140,6 +1161,8 @@ def run_figure_stage(
     to overwrite their stored status.
     """
     hs, vs = HarvestStats(), VisionStats()
+    model = model or extraction.vision_model()
+    vs.model = model
     res = FigureStageResult(figures=[], rows=[], harvest=hs, vision=vs)
     done = done_figure_ids or set()
     try:
@@ -1169,7 +1192,7 @@ def run_figure_stage(
             f.material_key = keyed.get(f.figure_id, "")
     except Exception as exc:  # belt and braces: the caller must survive this
         log.exception("figure stage failed for %s", source_pdf)
-        res.error = f"figure_stage_error:{type(exc).__name__}:{exc}"
+        res.error = f"figure_stage_error:{type(exc).__name__}:{extraction.redact_secrets(exc)}"
         # Nothing after the exception produced rows: any figure stamped 'mined'
         # in this run must go back to pending or its readout is lost for good.
         if not res.rows:

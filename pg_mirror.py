@@ -75,12 +75,33 @@ def config_summary() -> str:
             f"{os.environ.get('DB_PORT', '5432')}/{os.environ.get('DB_NAME', '?')}")
 
 
+# Anti-hang hardening: TCP keepalives detect silently dropped connections
+# (e.g. NAT idle timeouts between the Space and RDS during long Gemini calls)
+# within ~1 minute instead of blocking a cycle forever, and a statement
+# timeout bounds any single query. A killed connection raises — run_cycle's
+# except-path then marks the run 'crashed' and releases the cycle lock.
+_KEEPALIVE_KW = dict(
+    keepalives=1,
+    keepalives_idle=30,
+    keepalives_interval=10,
+    keepalives_count=3,
+    options="-c statement_timeout=180000",  # 3 min per statement
+)
+
+
 def connect_from_env() -> "psycopg.Connection":
     """Connect using DATABASE_URL or the Space's DB_* env vars. SSL on by default."""
     sslmode = os.environ.get("DB_SSLMODE", "require")
+    # PGOPTIONS (Space update "i": the staging cycle sets a search_path this
+    # way) is merged into the explicit options: libpq ignores the variable
+    # whenever `options` is passed, as it is for the statement timeout.
+    extra = {}
+    if os.environ.get("PGOPTIONS"):
+        extra["options"] = f'{_KEEPALIVE_KW["options"]} {os.environ["PGOPTIONS"]}'
+    kw = {**_KEEPALIVE_KW, **extra}
     url = os.environ.get("DATABASE_URL")
     if url:
-        return psycopg.connect(url, sslmode=sslmode, connect_timeout=15)
+        return psycopg.connect(url, sslmode=sslmode, connect_timeout=15, **kw)
 
     missing = [k for k in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD")
                if not os.environ.get(k)]
@@ -97,6 +118,7 @@ def connect_from_env() -> "psycopg.Connection":
         password=os.environ["DB_PASSWORD"],
         sslmode=sslmode,
         connect_timeout=15,
+        **kw,
     )
 
 
@@ -132,7 +154,7 @@ def existing_columns(conn, table: str) -> dict[str, str]:
     with conn.cursor() as cur:
         cur.execute(
             "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema='public' AND table_name=%s "
+            "WHERE table_schema=current_schema() AND table_name=%s "
             "ORDER BY ordinal_position",
             (table,),
         )
@@ -168,7 +190,7 @@ def _legacy_dedup_index_name(table: str) -> str:
 
 def dedup_index_exists(conn, table: str) -> bool:
     with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=%s",
+        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname=%s",
                     (dedup_index_name(table),))
         return cur.fetchone() is not None
 
@@ -178,7 +200,7 @@ SOURCES_SHA1_INDEX = "ux_sources_pdf_sha1"
 
 def sources_sha1_index_exists(conn) -> bool:
     with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=%s",
+        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname=%s",
                     (SOURCES_SHA1_INDEX,))
         return cur.fetchone() is not None
 
@@ -212,14 +234,18 @@ def ensure_schema(conn) -> dict[str, list[str]]:
             # extraction.material_key / migrate.backfill_material_key_grade),
             # so a re-ingest dedups against them. Idempotent (skips keys that
             # already contain '|').
+            #
+            # Row-local expression on purpose: the team's material tables
+            # have no `id` column (9 legacy InDeS columns + image/image_url +
+            # the hardening columns), and the earlier self-join on id raised
+            # UndefinedColumn, which rolled back this whole transaction --
+            # ADD COLUMNs included -- at every boot from 15 to 22 Sep 2026.
+            grade = "regexp_replace(lower(trim(trade_grade)), '\\s+', ' ', 'g')"
             cur.execute(
-                f"UPDATE {_q(table)} SET material_key = material_key || '|' || s.g "
-                f"FROM (SELECT id AS _id, regexp_replace(lower(trim(trade_grade)), '\\s+', ' ', 'g') AS g "
-                f"      FROM {_q(table)}) s "
-                f"WHERE {_q(table)}.id = s._id "
-                f"  AND source_sha1 IS NOT NULL AND COALESCE(trade_grade,'') <> '' "
+                f"UPDATE {_q(table)} SET material_key = material_key || '|' || {grade} "
+                f"WHERE source_sha1 IS NOT NULL AND COALESCE(trade_grade,'') <> '' "
                 f"  AND COALESCE(material_key,'') <> '' AND material_key NOT LIKE '%|%' "
-                f"  AND s.g <> material_key AND position(s.g IN material_key) = 0"
+                f"  AND {grade} <> material_key AND position({grade} IN material_key) = 0"
             )
 
         # Doc-level bookkeeping table (mirrors the SQLite `sources` table).
@@ -375,6 +401,12 @@ def already_inserted(conn, table: str, row: PropertyRow) -> bool:
     agent Space's in-cycle figure stage are fully supported)."""
     conds = " AND ".join(f"COALESCE({c}, '') = COALESCE(%s, '')" for c in _DEDUP_COLS)
     conds += " AND COALESCE(origin, 'text') = COALESCE(%s, 'text')"
+    # The dedup index is partial (WHERE source_sha1 IS NOT NULL): the planner
+    # only uses it when the query repeats that predicate. Without it every
+    # insert's check was a sequential scan (17 ms at 229k rows vs 0.02 ms).
+    # Same result: a non-empty sha1 can only match a non-NULL source_sha1.
+    if row.source_sha1:
+        conds = "source_sha1 IS NOT NULL AND " + conds
     with conn.cursor() as cur:
         cur.execute(
             f"SELECT 1 FROM {_q(table)} WHERE {conds} LIMIT 1",
@@ -441,6 +473,11 @@ _FIGURE_COLS = list(_bi._FIGURE_COLS) + ["image_bytes"]
 _FIGURE_DONE_STATES = _bi._FIGURE_DONE_STATES
 
 
+def has_material_tables(conn) -> bool:
+    """True when all three material tables exist (bootstrap has run)."""
+    return all(existing_columns(conn, t) for t in TARGET_TABLES)
+
+
 def figures_table_exists(conn) -> bool:
     return bool(existing_columns(conn, "figures"))
 
@@ -457,7 +494,7 @@ def ensure_figures_table(conn) -> None:
 
 def _legacy_dedup_index_exists(conn, table: str) -> bool:
     with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=%s",
+        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() AND indexname=%s",
                     (_legacy_dedup_index_name(table),))
         return cur.fetchone() is not None
 
@@ -610,34 +647,10 @@ def store_linked_figure(conn, fig: Any) -> None:
 
 # --- figure-linking phase: row-level link columns -----------------------------
 
-def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
-    cols = ", ".join(_bi._LINK_BACKFILL_COLS)
-    with conn.cursor() as cur:
-        cur.execute(
-            f"SELECT {cols} FROM {_q(table)} WHERE source_sha1 = %s "
-            f"AND COALESCE(origin, 'text') = 'text' AND figure_id IS NULL",
-            (sha1,),
-        )
-        recs = cur.fetchall()
-    return [_bi._stub_row(dict(zip(_bi._LINK_BACKFILL_COLS, rec))) for rec in recs]
-
-
-def update_row_link(conn, table: str, row_id: int, row: PropertyRow) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            f"UPDATE {_q(table)} SET figure_id = %s, figure_ref = %s, figure_link_score = %s, "
-            f"figure_link_signals = %s, image_url = COALESCE(%s, image_url), "
-            f"image = COALESCE(%s, image) WHERE id = %s",
-            (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
-             row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
-        )
-
-
 def _has_id_column(conn, table: str) -> bool:
     """The team's material tables have no `id` column (9 legacy InDeS columns
     + image/image_url + the hardening columns); the pipeline's own SQLite
-    tables do. Rows are addressed by ctid where id is absent (ported from
-    the Space's copy, 6 Oct 2026)."""
+    tables do. Rows are addressed by ctid where id is absent."""
     with conn.cursor() as cur:
         cur.execute(
             "SELECT 1 FROM information_schema.columns "
@@ -645,6 +658,42 @@ def _has_id_column(conn, table: str) -> bool:
             (table,),
         )
         return cur.fetchone() is not None
+
+
+def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[Any, PropertyRow]]:
+    """(row_id, stub) pairs for the link backfill. row_id is the integer `id`
+    where the table has one, else the row's ctid as text (valid until the
+    row is updated, which is exactly what update_row_link does next, in the
+    same transaction)."""
+    data_cols = [c for c in _bi._LINK_BACKFILL_COLS if c != "id"]
+    id_expr = "id" if _has_id_column(conn, table) else "ctid::text"
+    cols = ", ".join([id_expr] + data_cols)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {cols} FROM {_q(table)} WHERE source_sha1 = %s "
+            f"AND COALESCE(origin, 'text') = 'text' AND figure_id IS NULL",
+            (sha1,),
+        )
+        recs = cur.fetchall()
+    out: list[tuple[Any, PropertyRow]] = []
+    for rec in recs:
+        d = dict(zip(["id"] + data_cols, rec))
+        row_id = d["id"]
+        d["id"] = 0                                   # _stub_row wants an int here
+        out.append((row_id, _bi._stub_row(d)[1]))
+    return out
+
+
+def update_row_link(conn, table: str, row_id: Any, row: PropertyRow) -> None:
+    where = "id = %s" if isinstance(row_id, int) else "ctid = %s::tid"
+    with conn.cursor() as cur:
+        cur.execute(
+            f"UPDATE {_q(table)} SET figure_id = %s, figure_ref = %s, figure_link_score = %s, "
+            f"figure_link_signals = %s, image_url = COALESCE(%s, image_url), "
+            f"image = COALESCE(%s, image) WHERE {where}",
+            (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
+             row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
+        )
 
 
 def export_review_queue(conn, path: Path) -> int:

@@ -65,6 +65,12 @@ log = logging.getLogger("extraction")
 # extraction call. Previews get retired with ~2 weeks notice; stable models
 # don't. Overridable via env so a future swap needs no code change.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+# Model for the figure (vision) calls: classify + mining. Empty = same as
+# GEMINI_MODEL. Classification is an easy task (one call per PDF picking a
+# figure kind), so a cheaper model here costs little quality. The agent sets
+# both from Run Control each cycle; read them at call time via text_model() /
+# vision_model(), never through a name imported at module load.
+GEMINI_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "").strip()
 PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
 # Version of the validation rules (verify_against_text and the checks it
 # calls). Stamped on every row; bump on ANY change to how a status or an
@@ -74,6 +80,28 @@ VERIFIER_VERSION = "6"   # 3: numbers matched as numbers, whole quote, short val
                          # 4: shields + new checked families, bare-unit and conflict notes
                          # 5: decimal-comma pages read '1,601' as 1.601 too
                          # 6: review fixes (value_num = parsed value, line-bound joins, short 3.00, ...)
+
+
+def text_model() -> str:
+    """The model the text extraction call uses right now."""
+    return (GEMINI_MODEL or "gemini-3.5-flash").strip()
+
+
+def vision_model() -> str:
+    """The model the figure classify / mining calls use right now."""
+    return (GEMINI_VISION_MODEL or "").strip() or text_model()
+
+# How much the model may "think" per call. Thinking tokens are billed as
+# output (6x the input price on gemini-3.5-flash): on 28 Sep 2026 a 25-paper
+# cycle cost ~$7.50, $6.69 of it output tokens, ~30k per PDF where the extraction JSON itself
+# is ~4k. Values: "dynamic" (the API default: unbounded), "low" / "minimal" /
+# "high" (Gemini 3 thinking levels), "off" (budget 0), or an integer token
+# budget (Gemini 2.x style). The agent sets this from its config each cycle
+# (Run Control); GEMINI_THINKING is the first-boot default and what
+# batch_ingest.py uses. If the model rejects the option (400), the call is
+# repeated without it and the option is dropped for the rest of the process.
+THINKING = os.environ.get("GEMINI_THINKING", "low").strip().lower() or "dynamic"
+_THINKING_UNSUPPORTED = False
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -340,9 +368,7 @@ class Material:
 @dataclasses.dataclass
 class Extraction:
     materials: list[Material] = dataclasses.field(default_factory=list)
-    # default read at construction, not at import (a runtime model swap
-    # must not leave rows stamped with the old model)
-    model: str = dataclasses.field(default_factory=lambda: GEMINI_MODEL)
+    model: str = dataclasses.field(default_factory=text_model)
     prompt_version: str = PROMPT_VERSION
     # "ok" | "scanned_no_text" | "empty_extraction" | "truncated" | "request_failed"
     # truncated: the reply was cut at the output limit (finishReason MAX_TOKENS);
@@ -351,10 +377,48 @@ class Extraction:
     doc_status: str = "ok"
     # processing routes the document reports (prompt 2.1); see ProcessRoute
     processes: list["ProcessRoute"] = dataclasses.field(default_factory=list)
+    # Gemini usage for the text call (0 when no call was made). tokens_out
+    # includes the model's thinking tokens, which are billed as output;
+    # tokens_thinking is that thinking share on its own (for cost analysis).
+    tokens_in: int = 0
+    tokens_out: int = 0
+    tokens_thinking: int = 0
     # from the Gemini reply (reply_info); empty when no reply was received
     finish_reason: str = ""
     prompt_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+
+
+def usage_detail(resp: Any) -> tuple[int, int, int]:
+    """(tokens_in, tokens_out, tokens_thinking) from a generateContent
+    response's ``usageMetadata``. tokens_out is billed output (candidates +
+    thinking); tokens_thinking is the thinking part alone. (0, 0, 0) when
+    absent or unparseable; never raises."""
+    try:
+        data = resp.json() if hasattr(resp, "json") else (resp or {})
+        u = (data or {}).get("usageMetadata") or {}
+        tin = int(u.get("promptTokenCount") or 0)
+        think = int(u.get("thoughtsTokenCount") or 0)
+        tout = int(u.get("candidatesTokenCount") or 0) + think
+        return max(0, tin), max(0, tout), max(0, think)
+    except Exception:
+        return 0, 0, 0
+
+
+def usage_from_response(resp: Any) -> tuple[int, int]:
+    """(tokens_in, tokens_out) from a generateContent response's
+    ``usageMetadata``; (0, 0) when absent or unparseable. Output counts
+    thinking tokens (``thoughtsTokenCount``) with the candidate tokens, which
+    is how they are billed. Never raises: cost accounting must not be able
+    to fail an extraction."""
+    try:
+        data = resp.json() if hasattr(resp, "json") else (resp or {})
+        u = (data or {}).get("usageMetadata") or {}
+        tin = int(u.get("promptTokenCount") or 0)
+        tout = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
+        return max(0, tin), max(0, tout)
+    except Exception:
+        return 0, 0
 
 
 @dataclasses.dataclass
@@ -402,7 +466,7 @@ class PropertyRow:
     status: str = "ok"
     flag_reason: str = ""
     # bookkeeping
-    model: str = dataclasses.field(default_factory=lambda: GEMINI_MODEL)
+    model: str = dataclasses.field(default_factory=text_model)
     prompt_version: str = PROMPT_VERSION
     # provenance kind (figure-mining phase): 'text' (grounded in the PDF
     # text) or 'figure' (read off a plot/table image — an estimate; see
@@ -439,12 +503,57 @@ class PropertyRow:
 # ---------------------------------------------------------------------------
 
 
+_KEY_PARAM_RE = re.compile(r"([?&](?:key|api_key|apikey|token|access_token)=)[^&\s'\")\]]+", re.I)
+
+
+def redact_secrets(text: Any) -> str:
+    """Strip credential query parameters from error text. requests' HTTPError
+    and urllib3's connection errors quote the full request URL — for Gemini
+    that URL carries `?key=<API key>` — so any error message that is logged
+    or stored has to pass through here first."""
+    return _KEY_PARAM_RE.sub(r"\1<redacted>", str(text))
+
+
+class GeminiHTTPError(requests.HTTPError):
+    """HTTPError for a Gemini endpoint whose message names the status and
+    the API's own error detail (e.g. RESOURCE_EXHAUSTED: "Your project has
+    exceeded its monthly spending cap") instead of the keyed URL."""
+
+    def __init__(self, message: str, response: requests.Response, status: str = "",
+                 detail: str = "") -> None:
+        super().__init__(message, response=response)
+        self.status = status        # Gemini "status" field, e.g. RESOURCE_EXHAUSTED
+        self.detail = detail        # Gemini "message" field, human-readable
+
+    @property
+    def quota(self) -> bool:
+        """True when the API refused for budget/quota reasons (spending cap,
+        daily quota): a condition that will not clear by retrying now."""
+        return (self.status == "RESOURCE_EXHAUSTED"
+                or "spending cap" in self.detail.lower()
+                or "quota" in self.detail.lower())
+
+
+def _gemini_error_fields(resp: requests.Response) -> tuple[str, str]:
+    """(status, message) from a Gemini error body, or ('', '') if not JSON."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return "", ""
+    err = (body or {}).get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        return "", ""
+    return str(err.get("status") or ""), str(err.get("message") or "")[:300]
+
+
 def _retry_after(resp: requests.Response) -> Optional[float]:
     val = resp.headers.get("Retry-After")
     if not val:
         return None
     try:
-        return max(0.0, float(val))
+        # Cap: a hostile/buggy server sending Retry-After: 86400 must not
+        # stall a cycle for hours (Space anti-hang hardening, commit 3f67f54).
+        return max(0.0, min(float(val), 300.0))
     except ValueError:
         return None
 
@@ -502,12 +611,24 @@ def _request_with_retry(
             if attempt < MAX_RETRIES:
                 delay = BACKOFF_BASE * (2 ** attempt)
                 log.warning("%s request failed: %s; retry %d/%d in %.1fs",
-                            what, redact_key(exc), attempt + 1, MAX_RETRIES, delay)
+                            what, redact_secrets(exc), attempt + 1, MAX_RETRIES, delay)
                 _sleep(delay)
                 continue
-            raise
+            # Connection errors quote the URL (with the key) — re-raise clean.
+            raise requests.ConnectionError(
+                f"{what} request failed: {redact_secrets(exc)}") from None
         if resp.status_code == 200:
             return resp
+        status, detail = _gemini_error_fields(resp)
+        if resp.status_code == 429 and (status == "RESOURCE_EXHAUSTED"
+                                        or "spending cap" in detail.lower()):
+            # A spent budget (monthly spending cap, daily quota) is not a
+            # momentary rate limit: retrying it in 2/4/8 s only burns time,
+            # 14 s per PDF, and on 28 Sep 2026 the retries' error text put
+            # the API key into the public event stream. Fail at once.
+            log.error("%s -> 429 %s: %s", what, status, detail)
+            raise GeminiHTTPError(f"429 {status or 'RESOURCE_EXHAUSTED'} from {what}: {detail}",
+                                  resp, status, detail)
         if resp.status_code in RETRY_STATUS and attempt < MAX_RETRIES:
             delay = _retry_after(resp) or BACKOFF_BASE * (2 ** attempt)
             log.warning(
@@ -521,10 +642,44 @@ def _request_with_retry(
         # RequestException, and raising it inside used to be caught by the
         # connection-error branch and retried, so a 400/401/403 (bad key,
         # invalid schema) burned MAX_RETRIES backoffs before surfacing.
+        # The message names the endpoint and the API's detail, never the
+        # keyed URL (requests' own raise_for_status() message does).
         log.error("%s -> %s: %s", what, resp.status_code, resp.text[:300])
-        resp.raise_for_status()
-        return None
+        raise GeminiHTTPError(f"{resp.status_code} {getattr(resp, 'reason', '') or 'error'} from {what}"
+                              + (f": {status} {detail}".rstrip() if (status or detail) else ""),
+                              resp, status, detail)
     return None
+
+
+def thinking_config(setting: Optional[str] = None) -> Optional[dict]:
+    """The generationConfig.thinkingConfig for the current THINKING setting,
+    or None for "dynamic" (send nothing: the API default) and after the
+    model rejected the option once."""
+    if _THINKING_UNSUPPORTED:
+        return None
+    v = (setting if setting is not None else THINKING or "").strip().lower()
+    if not v or v == "dynamic":
+        return None
+    if v == "off":
+        return {"thinkingBudget": 0}
+    if v in ("minimal", "low", "medium", "high"):
+        return {"thinkingLevel": v}
+    try:
+        return {"thinkingBudget": max(0, int(v))}
+    except ValueError:
+        log.warning("GEMINI_THINKING=%r not understood; using the API default", v)
+        return None
+
+
+def apply_thinking(payload: dict) -> dict:
+    """Add the thinking option to a generateContent payload (in place)."""
+    tc = thinking_config()
+    gc = payload.setdefault("generationConfig", {})
+    if tc is None:
+        gc.pop("thinkingConfig", None)
+    else:
+        gc["thinkingConfig"] = tc
+    return payload
 
 
 def gemini_request(
@@ -539,8 +694,28 @@ def gemini_request(
     Mirrors pdf_crawler.http_get()'s policy: bounded retries with exponential
     backoff, honoring a Retry-After header. Returns the 200 Response, or None
     if retries are exhausted / the status is non-retryable.
+
+    The thinking option (THINKING) is applied here, so every Gemini call in
+    extraction.py and figures.py gets it. A 400 that names the option
+    (a model without that field, an out-of-range value) is retried once
+    without it and disables it for the process: cost tuning must never stop
+    an extraction.
     """
-    return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
+    global _THINKING_UNSUPPORTED
+    apply_thinking(payload)
+    try:
+        return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
+    except GeminiHTTPError as exc:
+        gc = payload.get("generationConfig") or {}
+        if (exc.response is not None and exc.response.status_code == 400
+                and "thinkingConfig" in gc and "think" in (exc.detail or "").lower()):
+            log.warning("model rejected thinkingConfig=%s (%s); retrying without it and "
+                        "leaving thinking at the API default from now on",
+                        gc.get("thinkingConfig"), exc.detail[:120])
+            _THINKING_UNSUPPORTED = True
+            gc.pop("thinkingConfig", None)
+            return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
+        raise
 
 
 # File API processing wait: exponential poll (1, 2, 4, 8, ... capped at 15 s)
@@ -625,18 +800,19 @@ def _upload_pdf_file(
         uri = info.get("uri", uri)
 
 
-def reply_info(resp: requests.Response) -> dict[str, Any]:
-    """finishReason and token counts of a generateContent reply.
+def reply_info(resp: Any) -> dict[str, Any]:
+    """finishReason and token counts of a generateContent reply (a response
+    object or its parsed dict).
 
     A reply cut at the output limit (finishReason MAX_TOKENS) is invalid
     JSON; without this it looked exactly like an empty extraction.
     """
     try:
-        data = resp.json()
+        data = resp.json() if hasattr(resp, "json") else (resp or {})
     except ValueError:
         return {"finish_reason": "", "prompt_tokens": None, "output_tokens": None}
-    cands = data.get("candidates") or []
-    usage = data.get("usageMetadata") or {}
+    cands = (data or {}).get("candidates") or []
+    usage = (data or {}).get("usageMetadata") or {}
     return {
         "finish_reason": str((cands[0].get("finishReason") if cands else "") or ""),
         "prompt_tokens": usage.get("promptTokenCount"),
@@ -644,8 +820,8 @@ def reply_info(resp: requests.Response) -> dict[str, Any]:
     }
 
 
-def _parse_extraction_json(resp: requests.Response) -> Optional[dict[str, Any]]:
-    data = resp.json()
+def _parse_extraction_json(resp: Any) -> Optional[dict[str, Any]]:
+    data = resp.json() if hasattr(resp, "json") else (resp or {})
     candidates = data.get("candidates", [])
     if not candidates:
         return None
@@ -793,30 +969,55 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
             "responseSchema": EXTRACTION_SCHEMA,
         },
     }
-    # Read the module variable once, here: the model in the request URL is the
-    # model stamped on the rows, even if a caller swaps GEMINI_MODEL at runtime.
-    model = GEMINI_MODEL
+    model = text_model()
     url = GEMINI_URL_TEMPLATE.format(model=model, key=api_key)
     resp = gemini_request(url, payload)
     if resp is None:
         # transient (retries exhausted / non-retryable status): no reply to blame
         return Extraction(doc_status="request_failed", model=model)
+    return extraction_from_response(resp, model, filename)
+
+
+# Raw-reply hook (Space update "i", fix plan 6.13): when set, called with
+# {"model", "prompt_version", "reply"} for every text-call reply, before it
+# is parsed, so the caller can keep it and a later rule change re-runs
+# without a new extraction. A failing hook never affects the extraction.
+REPLY_HOOK = None
+
+
+def extraction_from_response(resp: Any, model: Optional[str] = None,
+                             filename: str = "") -> Extraction:
+    """Extraction (with usage and finishReason) from a generateContent
+    response object or its parsed JSON dict (the Batch API hands back
+    dicts). A reply cut at the output limit is 'truncated', one without
+    usable JSON 'empty_extraction' — both keep the billed usage."""
+    model = model or text_model()
+    if REPLY_HOOK is not None:
+        try:
+            REPLY_HOOK({"model": model, "prompt_version": PROMPT_VERSION,
+                        "reply": resp.json() if hasattr(resp, "json") else resp})
+        except Exception as exc:
+            log.warning("reply hook failed: %s", redact_secrets(exc))
+    tokens_in, tokens_out, tokens_thinking = usage_detail(resp)
+    usage = {"tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_thinking": tokens_thinking}
     info = reply_info(resp)
     if info["finish_reason"] == "MAX_TOKENS":
         log.warning("%s: Gemini reply cut at the output limit (prompt %s, output %s tokens)",
                     filename, info["prompt_tokens"], info["output_tokens"])
-        return Extraction(doc_status="truncated", model=model, **info)
+        return Extraction(doc_status="truncated", model=model, **usage, **info)
     raw = _parse_extraction_json(resp)
     if not raw:
+        # The call was made and billed even though nothing usable came back.
         log.warning("%s: no usable JSON in the Gemini reply (finishReason=%s, output %s tokens)",
                     filename, info["finish_reason"] or "?", info["output_tokens"])
-        return Extraction(doc_status="empty_extraction", model=model, **info)
-    ext = _extraction_from_json(raw)
-    ext.model = model
-    ext.finish_reason = info["finish_reason"]
-    ext.prompt_tokens = info["prompt_tokens"]
-    ext.output_tokens = info["output_tokens"]
-    return ext
+        return Extraction(doc_status="empty_extraction", model=model, **usage, **info)
+    out = _extraction_from_json(raw)
+    out.model = model
+    out.tokens_in, out.tokens_out, out.tokens_thinking = tokens_in, tokens_out, tokens_thinking
+    out.finish_reason = info["finish_reason"]
+    out.prompt_tokens = info["prompt_tokens"]
+    out.output_tokens = info["output_tokens"]
+    return out
 
 
 def _extraction_from_json(raw: dict[str, Any]) -> Extraction:

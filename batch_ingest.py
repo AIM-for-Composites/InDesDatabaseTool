@@ -150,7 +150,24 @@ class PdfResult:
     figure_duplicates: int = 0    # figure rows skipped by the dedup grain
     vision_calls: int = 0         # classify + mining Gemini calls
     figure_error: Optional[str] = None   # non-fatal: text rows still inserted
+    # Gemini refused for budget reasons (spending cap / quota): the PDF was
+    # not processed and will be once the budget is back; nothing to retry now.
+    quota: bool = False
     figure_filters: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Gemini usage for this PDF: text call + every vision call (0 when no
+    # call was made; tokens_out includes thinking tokens, billed as output)
+    tokens_in: int = 0
+    tokens_out: int = 0
+    # Breakdown for cost analysis (all included in tokens_in / tokens_out):
+    # thinking tokens of every call, and the vision calls' share.
+    tokens_thinking: int = 0
+    vision_tokens_in: int = 0
+    vision_tokens_out: int = 0
+    text_model: str = ""          # model of the text call ("" = no call made)
+    vision_model: str = ""        # model of the vision calls ("" = none made)
+    # near-duplicate gate: sha1 of the already-ingested document this one
+    # repeats (then nothing was sent to Gemini)
+    duplicate_of: Optional[str] = None
     # figure-linking phase (all zero when --link-figures is off)
     rows_linked: int = 0          # text rows that got a figure link (new or backfilled)
     link_figures_found: int = 0   # figures harvested for the link pass (local, no API call)
@@ -573,6 +590,13 @@ def _run_figure_stage(
         result.figures_found = len(stage.figures)
         result.figures_mined = stage.mined_figures
         result.vision_calls = stage.vision.total
+        result.tokens_in += getattr(stage.vision, "tokens_in", 0)
+        result.tokens_out += getattr(stage.vision, "tokens_out", 0)
+        result.tokens_thinking += getattr(stage.vision, "tokens_thinking", 0)
+        result.vision_tokens_in += getattr(stage.vision, "tokens_in", 0)
+        result.vision_tokens_out += getattr(stage.vision, "tokens_out", 0)
+        if stage.vision.total:
+            result.vision_model = getattr(stage.vision, "model", "") or extraction.vision_model()
         result.figure_filters = {
             k: v for k, v in dataclasses.asdict(stage.harvest).items() if v
         }
@@ -603,7 +627,7 @@ def _run_figure_stage(
     except Exception as exc:  # pragma: no cover - defensive; run_figure_stage already guards
         log = logging.getLogger("batch_ingest")
         log.exception("figure stage crashed for %s", pdf_path.name)
-        result.figure_error = f"figure_stage_error:{type(exc).__name__}:{exc}"
+        result.figure_error = f"figure_stage_error:{type(exc).__name__}:{extraction.redact_secrets(exc)}"
         try:
             conn.rollback()
         except Exception:
@@ -650,7 +674,7 @@ def _run_link_stage(
         info["link_stats"] = st.as_dict()
     except Exception as exc:
         logging.getLogger("batch_ingest").exception("link stage failed for %s", pdf_path.name)
-        info["link_error"] = f"link_stage_error:{type(exc).__name__}:{exc}"
+        info["link_error"] = f"link_stage_error:{type(exc).__name__}:{extraction.redact_secrets(exc)}"
         for row in rows:      # never insert a half-written link
             row.figure_id = row.figure_id if (row.origin or "text") == "figure" else ""
             row.figure_ref = ""; row.figure_link_score = None
@@ -698,10 +722,15 @@ def process_pdf(
     figure_opts: Optional[FigureOptions] = None,
     link_opts: Optional[LinkOptions] = None,
     retry_failed: bool = False,
+    *,
+    pre_extracted: Optional[Extraction] = None,
 ) -> PdfResult:
     # `db` = backend module providing seen_sha1 / record_source /
     # already_inserted / insert_row. Defaults to this module (SQLite);
     # main() passes pg_mirror for --pg. Same logic either way.
+    #
+    # pre_extracted: the text call's result obtained elsewhere (the Gemini
+    # Batch API); no text call is made here then.
     # retry_failed: re-send a PDF whose extraction already failed
     # MAX_EXTRACTION_ATTEMPTS times (--retry-failed).
     db = db or sys.modules[__name__]
@@ -740,10 +769,18 @@ def process_pdf(
             return _empty_result(pdf_path, started, f"skipped_failed:{reason}:{attempts}x")
 
     try:
-        extracted = extract_from_pdf(pdf_bytes, pdf_path.name, api_key)
+        extracted = (pre_extracted if pre_extracted is not None
+                     else extract_from_pdf(pdf_bytes, pdf_path.name, api_key))
     except requests.RequestException as exc:
-        # requests puts the URL in the message; never let a key reach a log/DB
-        return _empty_result(pdf_path, started, f"gemini_error:{extraction.redact_key(exc)}")
+        # requests quotes the keyed URL in HTTPError/ConnectionError messages.
+        err = _empty_result(pdf_path, started,
+                            f"gemini_error:{extraction.redact_secrets(exc)}"[:400])
+        err.quota = bool(getattr(exc, "quota", False))
+        return err
+    tokens_in = int(getattr(extracted, "tokens_in", 0) or 0)
+    tokens_out = int(getattr(extracted, "tokens_out", 0) or 0)
+    tokens_thinking = int(getattr(extracted, "tokens_thinking", 0) or 0)
+    text_model_used = (getattr(extracted, "model", "") or "") if (tokens_in or tokens_out) else ""
 
     if extracted.doc_status == "scanned_no_text":
         # Don't fabricate rows from an image-only PDF (Task 10). Whole-page
@@ -752,12 +789,16 @@ def process_pdf(
         conn.commit()
         return _empty_result(pdf_path, started, "scanned_no_text")
     if extracted.doc_status != "ok" or not extracted.materials:
+        # Billed even though nothing came back: keep the usage on the result.
         status = extracted.doc_status if extracted.doc_status != "ok" else "empty_extraction"
         if track_failures and status in _RECORDED_FAILURES:
             db.record_failure(conn, pdf_path, sha1, status, extracted.finish_reason,
                               extracted.output_tokens)
             conn.commit()
-        return _empty_result(pdf_path, started, status)
+        empty = _empty_result(pdf_path, started, status)
+        empty.tokens_in, empty.tokens_out = tokens_in, tokens_out
+        empty.tokens_thinking, empty.text_model = tokens_thinking, text_model_used
+        return empty
     if track_failures:
         db.clear_failure(conn, sha1)
 
@@ -804,6 +845,10 @@ def process_pdf(
         flagged=flagged,
         duplicates=duplicates,
         material_classes=sorted(set(classes)),
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        tokens_thinking=tokens_thinking,
+        text_model=text_model_used,
     )
     for k, v in link_info.items():
         setattr(result, k, v)
@@ -1066,6 +1111,13 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
         "duplicate_rate": duplicates / extracted if extracted else 0.0,
         "avg_seconds_per_pdf": round(avg_elapsed, 2),
         "total_seconds": round(total_elapsed, 2),
+        "tokens": {
+            "tokens_in": sum(r.tokens_in for r in results),
+            "tokens_out": sum(r.tokens_out for r in results),
+            "tokens_thinking": sum(r.tokens_thinking for r in results),
+            "vision_tokens_in": sum(r.vision_tokens_in for r in results),
+            "vision_tokens_out": sum(r.vision_tokens_out for r in results),
+        },
         "figures": {
             "figures_found": sum(r.figures_found for r in results),
             "figures_mined": sum(r.figures_mined for r in results),
