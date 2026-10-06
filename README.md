@@ -10,6 +10,10 @@
 > Two things are deliberately absent: the `eval/gold/*.pdf` source documents
 > (third-party papers and datasheets we cannot redistribute — the hand-written
 > `.json` labels are here) and the `paper/` manuscript drafts.
+>
+> Also absent: the 10-paper gold set that `cost_ab/` reads (`Papers/`, `GT/`)
+> and the knowledge-graph data files listed in `knowledge_graph/README.md`.
+> The code that uses or builds them is here.
 
 Tooling for an autonomous materials-database pipeline: discover materials
 literature/datasheets on the web, extract structured property data from the

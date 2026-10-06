@@ -2,6 +2,12 @@
 
 Built 1 Oct 2026 from a snapshot of the AutonomousAgent Space's database (taken 20:15–21:15 UTC through the Space's read-only Database page).
 
+> **The data files are not in this branch.** `snapshot_rows_20261001.csv`,
+> the files `build_kg.py` writes from it (`nodes.csv`, `relationships.csv`,
+> `graph.graphml`, `kg-data.json`) and the offline explorer page are database
+> content and are kept out of the repository. `stats.json` has the counts of
+> the 1 Oct build. Ask Mathias for the snapshot.
+
 ## What is in it
 
 | | Count |
