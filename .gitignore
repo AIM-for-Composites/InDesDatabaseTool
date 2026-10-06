@@ -45,3 +45,8 @@ cleanup_*.sh
 hf_agent_deploy/agent_local_env.txt
 # local repo-cleanup audit (documents live credential status)
 REPO_CLEANUP.md
+
+# --- editor lock / temp files (Office "~$" owner files, LibreOffice) ---
+~$*
+.~lock.*#
+lu*.tmp
