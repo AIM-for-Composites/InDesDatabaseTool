@@ -178,16 +178,17 @@ Every check runs on every row and **every** reason is kept in `flag_reason`
 (`; `-joined); the status is the first one raised in this precedence
 (`extraction.STATUS_PRECEDENCE`, validation fixes of 6 Oct 2026):
 `empty_value` → `value_mismatch` → `unverified` → `unchecked` → `quote_only`
-→ `off_page` → `unit_review` → `out_of_range` → `ok`.
+→ `off_page` → `short_value` → `unit_review` → `out_of_range` → `ok`.
 
 | status | meaning |
 |--------|---------|
 | `ok` | value grounded **on the cited page**, `value_num` agrees with `value_raw`, unit sane, value in range |
 | `value_mismatch` | `value_num` / `value_min` / `value_max` are not the number printed in `value_raw` (a model that prints `2410` and returns 2140) |
 | `unverified` | value (and `source_quote`) not locatable in the PDF text (Task 1) — **never** silently trusted |
-| `unchecked` | no PDF text to check against (PyMuPDF missing, PDF would not open) — never `ok` without a check |
-| `quote_only` | value not found as printed; only a `source_quote` of ≥ 20 characters that contains the value was (`grounded_via_quote`) |
+| `unchecked` | no PDF text to check against (PyMuPDF missing, PDF would not open), or the cited page has almost no text while other pages are full (`text_poor_page`: a scanned page in a digital PDF) and the value is not on it — never `ok` without a check |
+| `quote_only` | value not found as a number on any page; only a `source_quote` of ≥ 20 characters that holds the value starts on a page (`grounded_via_quote`) |
 | `off_page` | value found, but not on the cited page — or the cited page does not exist or is missing (`grounded_off_page`) |
+| `short_value` | value printed with fewer than 3 digits (`5`, `43`, `2.4`), on the cited page but with neither its unit nor a word of its property name inside the quote or within 60 characters (`short_value_without_context`): `2` next to "Table 2" is no evidence |
 | `unit_review` | unit missing or dimensionally wrong for the property family (a bare temperature is assumed °C, converted, and still sent here as `missing_unit`) |
 | `out_of_range` | value implausible **after** unit conversion |
 | `empty_value` | value is blank / `n/a` / `-` / placeholder |
@@ -198,18 +199,48 @@ Figure rows use the precedence `empty_value` → `unit_review` → `out_of_range
 text) and carry `origin='figure'` + `figure_id`; text rows carry
 `origin='text'`.
 
-Grounding matches purely numeric values on **digit boundaries** — a value of
-`3` is not "verified" by the `3` inside `ISO 527-3` or `23 °C`, `200` not by
-`1,200`, `1.2` not by `11.25` (2026-08 fix). Range/minus dashes may be spaced
-on the page (`70 – 75`, `– 2250`, `2818 -0.46`) — the needle tolerates that;
-superscript footnote digits (`776¹`) and a sentence-ending `.` are boundaries;
-a needle with no digit (`–`, `.`, `e`) never grounds, and a lone typographic
-dash in `value_raw` is an `empty_value`. A unit printed inside `value_raw`
-(`2410 MPa`) is split off first, so the number still grounds on digit
-boundaries (it used to be a plain substring and matched `12410 MPa`). Until
-6 Oct 2026 the two weak paths (`grounded_off_page`, `grounded_via_quote`)
-left the row `ok` with a soft note; they are now the review statuses
-`off_page` and `quote_only`.
+**Grounding matches numbers, not strings** (verifier 3, 6 Oct 2026). Every
+page is tokenized once into numbers with their positions (`_PageIndex`);
+every number printed in `value_raw` must occur on the page **as a number**:
+
+- `1,200` = `1200` = `1 200`; `3.50` = `3.5`; `.5` = `0.5`; `0,496` (decimal
+  comma) = `0.496`; `3.1e-8` = `3.1 × 10^-8` = `3.1 × 10⁻⁸`; `71. 7` (a text
+  layer's stray space) = `71.7`; a model-flattened exponent `7.53 × 1013`
+  matches the page's `7.53 × 10¹³`;
+- digit boundaries hold: `200` ≠ `1,200`, `1.2` ≠ `11.25`, `2410` ≠ `12410`,
+  `-18` ≠ `18`;
+- a range end is a number of its own (`60` in `10-60`); `-` after a digit is a
+  range dash, after a letter a hyphen (`Ti-6Al`), elsewhere a minus;
+- `5.0 ± 0.2` grounds base and deviation separately (`5.0 (0.2)` and a
+  deviation in its own column both count);
+- a unit inside `value_raw` (`2410 MPa`) and unit powers (`kJ/m2`) are not
+  part of the value.
+
+Page text comes from PyMuPDF **spans** (`pdf_page_texts`): a raised, smaller
+span is split off the number before it, so a footnote mark no longer glues
+onto its value (`776` + raised `1` read as `7761` by `get_text()`) and an
+exponent becomes `^-8`.
+
+The **whole** `source_quote` is then looked up on the cited page, tolerant of
+whitespace, line breaks and line-break hyphens (`compo- site`), with `...`
+allowed to skip text. When the value lies inside the matched quote the row's
+evidence is `cited_page_in_quote`; on the cited page but outside (or with a
+quote that is not on the page — an invented one) it is `cited_page`. Both are
+`ok`: on the 565 rows of the 15 Sep export whose PDFs are on disk, 97.5 % of
+the rows the old rule accepted stay `ok`, but only 79.6 % reach
+`cited_page_in_quote` (plan threshold for making it the `ok` rule: 90 %), so
+the strict level is reported through `evidence_level`, not enforced. In the
+planted-error preview (`paper/differentiation_20261006/planted_errors.py`)
+the live check now catches a transposed digit 98 % (was 13 %), a decimal
+shift 97 % (23 %), a last digit ±1 93 % (9 %) and the right value on a wrong
+page 99 % (0 %). Binding errors (another number from the same quote, the
+neighbouring table cell, another property's row) and unit swaps are still
+mostly missed: no string rule can see them (plan phase 8).
+
+Until 6 Oct 2026 the two weak paths (`grounded_off_page`,
+`grounded_via_quote`) left the row `ok` with a soft note; they are now the
+review statuses `off_page` and `quote_only`. Values without a number
+(`Excellent`, `V-0`) keep text grounding, with the same tolerant matching.
 
 Every row also carries `evidence_level` — how its value grounded, strongest
 first: `cited_page_in_quote`, `cited_page`, `off_page`, `quote_only`,

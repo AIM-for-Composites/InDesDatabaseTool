@@ -70,7 +70,7 @@ PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
 # calls). Stamped on every row; bump on ANY change to how a status or an
 # evidence_level is decided, so rows checked under an older rule can be found
 # and re-verified. NULL on rows from before versioning.
-VERIFIER_VERSION = "2"
+VERIFIER_VERSION = "3"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -663,8 +663,59 @@ def _parse_extraction_json(resp: requests.Response) -> Optional[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+_EXPONENT_BASE_RE = re.compile(r"[x×*·]\s*10\s*$")
+
+
+def _raised(span: dict, base_size: float, base_y: float) -> bool:
+    """A span set smaller and higher than its line: a footnote mark, an
+    exponent or a unit power."""
+    if not span.get("text", "").strip():
+        return False
+    if span.get("flags", 0) & 1:          # PyMuPDF's superscript flag
+        return True
+    size = span.get("size", base_size)
+    return size < 0.8 * base_size and span["origin"][1] < base_y - 0.15 * base_size
+
+
+def _page_text_from_spans(page: Any) -> str:
+    """Page text rebuilt from spans so raised characters stay apart from the
+    number before them: get_text() glues a footnote mark onto its value
+    ('776' + raised '1' -> '7761') and an exponent onto its base
+    ('3.1 x 10' + raised '-8' -> '10-8'). An exponent becomes '^-8'; a
+    footnote mark after a number is dropped (a space); a raised character
+    after a letter (m², a unit power) becomes '^2'."""
+    lines_out: list[str] = []
+    for block in page.get_text("dict").get("blocks", []):
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            if not spans:
+                continue
+            main = max(spans, key=lambda s: (s.get("size", 0), len(s.get("text", ""))))
+            base_size, base_y = main.get("size", 0) or 1.0, main["origin"][1]
+            buf = ""
+            for sp in spans:
+                t = sp.get("text", "")
+                if _raised(sp, base_size, base_y):
+                    t = t.strip()
+                    if _EXPONENT_BASE_RE.search(buf):
+                        buf += "^" + t
+                    elif buf[-1:].isdigit():
+                        buf += " "
+                    else:
+                        buf += "^" + t
+                else:
+                    buf += t
+            lines_out.append(buf)
+        lines_out.append("")
+    return "\n".join(lines_out)
+
+
 def pdf_page_texts(pdf_bytes: bytes) -> list[str]:
-    """Return per-page extractable text. Empty list if PyMuPDF is unavailable."""
+    """Return per-page extractable text. Empty list if PyMuPDF is unavailable.
+
+    Built from text spans (see _page_text_from_spans) so raised footnote marks
+    and exponents are not glued onto numbers; plain get_text() if that fails.
+    """
     if fitz is None:
         return []
     try:
@@ -673,7 +724,14 @@ def pdf_page_texts(pdf_bytes: bytes) -> list[str]:
         log.warning("Could not open PDF for text extraction: %s", exc)
         return []
     try:
-        return [p.get_text() for p in doc]
+        out = []
+        for p in doc:
+            try:
+                out.append(_page_text_from_spans(p))
+            except Exception as exc:  # pragma: no cover - defensive
+                log.warning("span text failed on page %d (%s); plain text used", p.number + 1, exc)
+                out.append(p.get_text())
+        return out
     finally:
         doc.close()
 
@@ -1519,10 +1577,15 @@ def _empty_value(prop: Property) -> bool:
 _SUPERSCRIPT_CHARS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉]+")
 
 
+_SUP_EXPONENT_RE = re.compile(r"([x×*·]\s*10)([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+
+
 def _normalize_text(s: str) -> str:
-    # Superscript/subscript digits are footnote markers or degree signs glued
-    # to a value ('776¹', '0⁰/45⁰/90⁰'); NFKC would fold them into the number
-    # ('7761'). Replace them with a space BEFORE normalizing.
+    # A superscript after 'x 10' is an exponent ('3.1 × 10⁻⁸' -> '× 10^-8').
+    s = _SUP_EXPONENT_RE.sub(lambda m: m.group(1) + "^" + m.group(2).translate(_SUP_TRANS), s)
+    # Other superscript/subscript digits are footnote markers or degree signs
+    # glued to a value ('776¹', '0⁰/45⁰/90⁰'); NFKC would fold them into the
+    # number ('7761'). Replace them with a space BEFORE normalizing.
     s = _SUPERSCRIPT_CHARS_RE.sub(" ", s)
     s = unicodedata.normalize("NFKC", s)
     s = s.replace("–", "-").replace("—", "-").replace("−", "-")
@@ -1578,7 +1641,7 @@ EVIDENCE_LEVELS = (
     "cited_page",           # on the cited page
     "off_page",             # in the PDF, not on the cited page
     "quote_only",           # only the quote (holding the value) was found
-    "unchecked",            # no PDF text
+    "unchecked",            # no PDF text, or the cited page has almost none
     "none",                 # not found / empty value
 )
 
@@ -1594,6 +1657,7 @@ STATUS_PRECEDENCE = (
     "unchecked",        # no PDF text to check against (never 'ok' unchecked)
     "quote_only",       # value not found; only the quote (>= 20 chars, holding the value) was
     "off_page",         # value found, but not on the cited page
+    "short_value",      # < 3 significant digits, on the page but no unit / property word near it
     "unit_review",      # unit missing / wrong dimension for the family
     "out_of_range",     # outside the family's plausible band after conversion
 )
@@ -1606,10 +1670,23 @@ def _status_from(raised: list[str]) -> str:
     return "ok"
 
 
-# The quote fallback: a quote shorter than this ('Tg', 'Table 2') says nothing.
+# The quote fallback: a quote shorter than this ('Tg', 'Table 2') says nothing;
+# a longer one must start on a page (its first _QUOTE_FALLBACK_PREFIX chars).
 MIN_QUOTE_FALLBACK_CHARS = 20
+_QUOTE_FALLBACK_PREFIX = 40
 # Leading number of a value printed with its unit ('2410 MPa', '≤ -18.0 °C').
 _VALUE_PREFIX_RE = re.compile(r"^[-+~<>=≤≥≈±.,\d\s/]*\d[-+~<>=≤≥≈±.,\d\s/eE]*")
+# A value printed with fewer digits than this ('3', '45', '2.5') occurs on
+# almost any page ('Table 2', a [0/45/90] layup): it also needs its unit or a
+# word of its property name next to it (validation fix A3 / plan 3.6). Every
+# printed digit counts (see _sig_digits); a value with several numbers is
+# short only when all of them are.
+SHORT_VALUE_DIGITS = 3
+# How far from the number the unit / property word may stand (characters).
+SHORT_VALUE_WINDOW = 60
+# A page with fewer than SCANNED_TEXT_PER_PAGE characters is "text-poor" only
+# when the same PDF has a page with at least this many (a mixed PDF).
+TEXT_RICH_PAGE_CHARS = 4 * SCANNED_TEXT_PER_PAGE
 
 
 def _value_needle(value_raw: str) -> str:
@@ -1624,31 +1701,285 @@ def _value_needle(value_raw: str) -> str:
     return v
 
 
-def _ground_value(prop: Property, norm_pages: list[str], reasons: list[str]) -> str:
-    """Value grounding: cited page, then any page, then the quote fallback.
+# --- numbers on a page --------------------------------------------------------
+#
+# Grounding compares NUMBERS, not strings (plan 3.2): '1,200', '1200' and
+# '1 200' are one number, '3.50' is '3.5', '.5' is '0.5', '3.1e-8' is
+# '3.1 × 10^-8', and a range end ('60' in '10-60') is a number of its own.
+# Text is _normalize_text output (lowercase, dashes folded to '-').
 
-    Returns the path that grounded the value — 'cited_page', 'off_page',
-    'quote_only' — or '' when nothing did; the two weak paths also leave
-    their note in `reasons` (and set the row status: off_page / quote_only).
-    """
-    needle = _value_needle(prop.value_raw)
-    page_idx = (prop.page - 1) if prop.page else None
-    if page_idx is not None and 0 <= page_idx < len(norm_pages):
-        if _grounded(needle, [norm_pages[page_idx]]):
-            return "cited_page"
-    if _grounded(needle, norm_pages):
-        # The number IS in the PDF, but not where the row says. A missing or
-        # non-existent cited page is a wrong page too.
-        reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
-        return "off_page"
+_TOKEN_RE = re.compile(
+    r"(?P<sci>(?<![\d.])\d*\.?\d+ ?[x×*·] ?10 ?(?:\^ ?[-+]?\d+|[-+]\d+)(?!\d))"
+    r"|(?P<e>(?<![\d.])\d*\.?\d+e[-+]?\d+(?![\d.]))"
+    r"|(?P<thou>(?<![\d.,])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,]|\.\d))"
+    r"|(?P<dc>(?<![\d.,])\d+,\d+(?![\d,]|\.\d))"
+    r"|(?P<num>(?<![\d])\d*\.?\d+)"
+)
+# '1 200' / '12 500.5' (a thin-space thousands group) read as one number too.
+_SPACE_THOUSANDS_RE = re.compile(r"(?<![\d.,])\d{1,3}(?: \d{3})+(?:\.\d+)?(?![\d])")
+_SCI_PARTS_RE = re.compile(r"(\d*\.?\d+) ?[x×*·] ?10 ?\^? ?([-+]?\d+)")
+_SPACED_DECIMAL_RE = re.compile(r"(?<![\d.])(\d+)\. (\d+)(?![\d.])")
+_SCI_ALT_RE = re.compile(r"(?<![\d.])(\d*\.?\d+) ?[x×*·] ?10 ?\^ ?\+?(\d{1,3})(?!\d)")
+
+
+@dataclasses.dataclass
+class _NumTok:
+    values: tuple[float, ...]   # readings; values[0] is the primary one
+    start: int
+    end: int
+    digits: int                 # significant digits as printed
+    glued: bool                 # glued to a letter / '^' on its left (a unit power)
+    alt: bool = False           # an extra reading of the same digits ('3,5' as 3 and 5; '1 200')
+
+
+def _num_key(v: float) -> float:
+    return float(f"{v:.9g}")
+
+
+def _sig_digits(text: str) -> int:
+    """Digits as PRINTED (leading zeros included: '0.064' -> 4, '2.4' -> 2,
+    '60e-6' -> 3). What makes a number match by chance is how few
+    characters it has, so '0.064' is as distinctive as '6.40'."""
+    return len(re.sub(r"\D", "", text))
+
+
+def _sign_readings(text: str, start: int, v: float) -> tuple[float, ...]:
+    """Readings of an unsigned number given the character before it.
+
+    '-' glued to a letter is a hyphen ('Ti-6Al'); after a digit it is a range
+    dash ('10-60' -> 60), unless spaced only on its left ('2818 -0.46', both
+    readings kept); anywhere else ('Tg: -18', 'between -50 and') a minus."""
+    if start == 0 or text[start - 1] != "-":
+        return (v,)
+    j = start - 1
+    if j > 0 and text[j - 1].isalpha():
+        return (v,)
+    k = j - 1
+    while k >= 0 and text[k] == " ":
+        k -= 1
+    if k >= 0 and text[k].isdigit():
+        return (v, -v) if k < j - 1 else (v,)
+    return (-v,)
+
+
+def _tokenize_numbers(text: str) -> list[_NumTok]:
+    toks: list[_NumTok] = []
+    for m in _TOKEN_RE.finditer(text):
+        kind, s = m.lastgroup, m.group(0)
+        if kind == "sci":
+            p = _SCI_PARTS_RE.match(s)
+            vals = [float(p.group(1)) * 10 ** int(p.group(2))]
+        elif kind == "thou":
+            # '0,496' is a decimal comma, not thousands
+            vals = [float(s.replace(",", "."))] if s.startswith("0") else [float(s.replace(",", ""))]
+        elif kind == "dc":
+            whole, frac = s.split(",")
+            vals = [float(f"{whole}.{frac}")]
+        else:
+            try:
+                vals = [float(s)]
+            except ValueError:
+                continue
+        start = m.start()
+        readings = tuple(r for v in vals for r in _sign_readings(text, start, v))
+        glued = start > 0 and (text[start - 1].isalpha() or text[start - 1] == "^")
+        if kind == "e" and glued:
+            glued = False
+        toks.append(_NumTok(readings, start, m.end(), _sig_digits(s), glued))
+        if kind == "dc":
+            # '3,5' may also be the list 3, 5
+            for part in re.finditer(r"\d+", s):
+                toks.append(_NumTok((float(part.group(0)),), start + part.start(),
+                                    start + part.end(), _sig_digits(part.group(0)), False, alt=True))
+    for m in _SPACE_THOUSANDS_RE.finditer(text):
+        toks.append(_NumTok((float(m.group(0).replace(" ", "")),), m.start(), m.end(),
+                            _sig_digits(m.group(0).replace(" ", "")), False, alt=True))
+    for m in _SPACED_DECIMAL_RE.finditer(text):
+        # '71. 7' — a text layer that put a space after the decimal point
+        v = float(m.group(1) + "." + m.group(2))
+        toks.append(_NumTok((v,), m.start(), m.end(), _sig_digits(m.group(0)), False, alt=True))
+    for m in _SCI_ALT_RE.finditer(text):
+        # 'm × 10^e' also as the model tends to copy it: the mantissa, and the
+        # exponent flattened by NFKC ('7.53 × 10¹³' -> '7.53 × 1013').
+        mant, exp = m.group(1), m.group(2)
+        toks.append(_NumTok((float(mant),), m.start(1), m.end(1), _sig_digits(mant), False, alt=True))
+        p10 = text.rfind("10", m.end(1), m.start(2))
+        toks.append(_NumTok((float("10" + exp),), p10, m.end(2),
+                            _sig_digits("10" + exp), False, alt=True))
+    return toks
+
+
+def _value_tokens(value_raw: str) -> list[_NumTok]:
+    """The numbers of a printed value (unit powers like the 2 of 'kJ/m2' left out)."""
+    toks = _tokenize_numbers(_normalize_text(value_raw))
+    # A thin-space thousands group in the value ('1 200') is ONE number: keep
+    # it and drop the pieces it covers; other extra readings are page-side only.
+    groups = [t for t in toks if t.alt and " " in _normalize_text(value_raw)[t.start:t.end]]
+    out = [t for t in toks if not t.alt and not t.glued
+           and not any(g.start <= t.start and t.end <= g.end for g in groups)]
+    return sorted(out + groups, key=lambda t: t.start)
+
+
+_HYPHEN_BREAK_RE = re.compile(r"(?<=[a-z])- (?=[a-z])")
+
+
+def _compact(text: str) -> tuple[str, list[int]]:
+    """Text without whitespace and line-break hyphens ('compo- site'), with the
+    index in `text` of every kept character — so a quote broken across lines,
+    columns or table cells still matches, and the match maps back."""
+    drop = set()
+    for m in _HYPHEN_BREAK_RE.finditer(text):
+        drop.update((m.start(), m.start() + 1))
+    keep = [i for i, ch in enumerate(text) if not ch.isspace() and i not in drop]
+    return "".join(text[i] for i in keep), keep
+
+
+class _PageIndex:
+    """One page: normalized text, its numbers by value, a compacted copy for
+    quote search."""
+
+    def __init__(self, raw: str):
+        self.text = _normalize_text(raw)
+        self.chars = len(raw.strip())
+        self.by_value: dict[float, list[_NumTok]] = {}
+        for t in _tokenize_numbers(self.text):
+            for v in t.values:
+                self.by_value.setdefault(_num_key(v), []).append(t)
+        self._compact: Optional[tuple[str, list[int]]] = None
+
+    def find(self, v: float) -> list[_NumTok]:
+        return self.by_value.get(_num_key(v), [])
+
+    def quote_span(self, quote: str) -> Optional[tuple[int, int]]:
+        """(start, end) of the whole quote in self.text, whitespace and
+        line-break-hyphen tolerant; an ellipsis in the quote may skip text."""
+        if self._compact is None:
+            self._compact = _compact(self.text)
+        ctext, cmap = self._compact
+        parts = [_compact(_normalize_text(p))[0]
+                 for p in re.split(r"\.\.\.|…", quote or "")]
+        parts = [p for p in parts if p]
+        if not parts or not ctext:
+            return None
+        pos, first = 0, None
+        for p in parts:
+            i = ctext.find(p, pos)
+            if i < 0:
+                return None
+            if first is None:
+                first = i
+            pos = i + len(p)
+        return cmap[first], cmap[pos - 1] + 1
+
+
+def _property_words(prop: Property) -> list[str]:
+    name = _normalize_text(prop.property_name)
+    words = [w for w in re.findall(r"[a-z]+", name) if len(w) >= 4 or w in _SHORT_TOKENS]
+    return words
+
+
+def _has_context(prop: Property, text: str, start: int, end: int, window: int) -> bool:
+    """Unit or a property-name word within `window` characters of [start, end)."""
+    seg = text[max(0, start - window):end + window]
+    unit = _normalize_text(prop.unit)
+    if unit and unit in seg:
+        return True
+    return any(re.search(r"(?<![a-z])" + re.escape(w), seg) for w in _property_words(prop))
+
+
+@dataclasses.dataclass
+class _Grounding:
+    level: str = ""          # an EVIDENCE_LEVELS entry, '' = not found
+    short: bool = False      # short value without unit / property word nearby
+
+
+def _ground_numbers(prop: Property, toks: list[_NumTok], pages: list[_PageIndex],
+                    reasons: list[str]) -> _Grounding:
+    wanted = [t.values[0] for t in toks]
+    short = max(t.digits for t in toks) < SHORT_VALUE_DIGITS
     quote = prop.source_quote or ""
-    if len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS and _grounded(needle, [_normalize_text(quote)]):
-        # Value not found as printed (text-layer quirk), but a real-length quote
-        # that contains it is: weak evidence, sent to review.
-        if _grounded(quote[:40], norm_pages):
+    idx = (prop.page - 1) if prop.page else None
+    cited = pages[idx] if idx is not None and 0 <= idx < len(pages) else None
+
+    if cited is not None:
+        hits = [cited.find(v) for v in wanted]
+        if all(hits):
+            span = cited.quote_span(quote) if quote.strip() else None
+            in_quote = span is not None and all(
+                any(span[0] <= h.start and h.end <= span[1] for h in hs) for hs in hits)
+            level = "cited_page_in_quote" if in_quote else "cited_page"
+            if short:
+                ctx = (in_quote and _has_context(prop, cited.text, span[0], span[1], 0)) or any(
+                    _has_context(prop, cited.text, h.start, h.end, SHORT_VALUE_WINDOW)
+                    for hs in hits for h in hs)
+                if not ctx:
+                    reasons.append("short_value_without_context")
+                    return _Grounding(level, short=True)
+            return _Grounding(level)
+    for p in pages:
+        if p is cited:
+            continue
+        hits = [p.find(v) for v in wanted]
+        if all(hits) and (not short or any(
+                _has_context(prop, p.text, h.start, h.end, SHORT_VALUE_WINDOW)
+                for hs in hits for h in hs)):
+            # The number IS in the PDF, but not where the row says. A missing
+            # or non-existent cited page is a wrong page too. (A short number
+            # counts only next to its unit / property word: '3' in 'ISO
+            # 527-3' on another page is no evidence at all.)
+            reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
+            return _Grounding("off_page")
+    if len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS:
+        qvals = {_num_key(v) for t in _tokenize_numbers(_normalize_text(quote)) for v in t.values}
+        if all(_num_key(v) in qvals for v in wanted) and any(
+                p.quote_span(quote[:_QUOTE_FALLBACK_PREFIX]) for p in pages):
+            # Value not found as a number on any page (a text-layer quirk the
+            # span reading did not undo), but a real-length quote that holds
+            # it starts on a page: weak evidence -> review.
             reasons.append("grounded_via_quote")
-            return "quote_only"
-    return ""
+            return _Grounding("quote_only")
+    return _Grounding()
+
+
+def _ground_value(prop: Property, pages: list[_PageIndex], reasons: list[str]) -> _Grounding:
+    """Value grounding: cited page (inside the quote or not), then any page,
+    then the quote fallback. See EVIDENCE_LEVELS; the weak paths leave their
+    note in `reasons`."""
+    idx = (prop.page - 1) if prop.page else None
+    toks = _value_tokens(prop.value_raw)
+    if toks:
+        found: list[str] = []
+        g = _ground_numbers(prop, toks, pages, found)
+        if (g.level not in ("cited_page_in_quote", "cited_page")
+                and idx is not None and 0 <= idx < len(pages)
+                and pages[idx].chars < SCANNED_TEXT_PER_PAGE
+                and max(p.chars for p in pages) >= TEXT_RICH_PAGE_CHARS):
+            # Plan 3.7: the cited page has almost no text while others are
+            # full (a scanned appendix in a digital PDF), so not finding the
+            # value there proves nothing either way.
+            reasons.append("text_poor_page")
+            return _Grounding("unchecked")
+        reasons.extend(found)
+        return g
+    # A value without a number ('Excellent', 'Yes', 'V-0'): text grounding,
+    # tolerant of line breaks and hyphenation like the quote search.
+    needle = _value_needle(prop.value_raw)
+    quote = prop.source_quote or ""
+    if idx is not None and 0 <= idx < len(pages):
+        at = pages[idx].quote_span(needle)
+        if at:
+            span = pages[idx].quote_span(quote) if quote.strip() else None
+            in_quote = span is not None and span[0] <= at[0] and at[1] <= span[1]
+            return _Grounding("cited_page_in_quote" if in_quote else "cited_page")
+    if any(p.quote_span(needle) for p in pages):
+        reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
+        return _Grounding("off_page")
+    if (len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS
+            and _compact(_normalize_text(needle))[0] in _compact(_normalize_text(quote))[0]
+            and any(p.quote_span(quote[:_QUOTE_FALLBACK_PREFIX]) for p in pages)):
+        reasons.append("grounded_via_quote")
+        return _Grounding("quote_only")
+    return _Grounding()
 
 
 def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extraction:
@@ -1659,10 +1990,8 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
     value_raw, value grounded in the text (cited page first), unit, range.
     With no PDF text the row is 'unchecked', never 'ok'.
     """
-    if not page_texts:
-        norm_pages: list[str] = []
-    else:
-        norm_pages = [_normalize_text(t) for t in page_texts]
+    pages = [_PageIndex(t) for t in page_texts or []]
+    norm_pages = [p.text for p in pages]
 
     for material in extraction.materials:
         for prop in material.properties:
@@ -1690,12 +2019,15 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
                     raised.append("unchecked")
                     reasons.append("no_pdf_text")
                 else:
-                    level = _ground_value(prop, norm_pages, reasons) or "none"
+                    g = _ground_value(prop, pages, reasons)
+                    level = g.level or "none"
                     if level == "none":
                         raised.append("unverified")
                         reasons.append("value_not_in_pdf_text")
-                    elif level in ("off_page", "quote_only"):
+                    elif level in ("off_page", "quote_only", "unchecked"):
                         raised.append(level)
+                    if g.short:
+                        raised.append("short_value")
                 if unit_problem:
                     raised.append("unit_review")
                     reasons.append(unit_problem)
