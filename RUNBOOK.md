@@ -133,8 +133,10 @@ Pipeline side (in this order, before `batch_ingest.py --pg` will write again):
    `reject` (status `rejected`, out of the queue). The original `flag_reason` is kept.
 3. `python batch_ingest.py --retry-failed` re-sends PDFs skipped after two unusable Gemini replies
    (truncated / empty), recorded in `extraction_failures`.
-4. Canary (6.5): once, on the version that is live, `python -m eval --canary-record` and commit
-   `eval/canary_expected.json`. From then on `python -m eval --canary` before every deploy and every model or
+4. Canary (6.5): once, on this branch with the validation fixes (verifier version 6 or later),
+   `python -m eval --canary-record` and commit `eval/canary_expected.json`. Not on the older code: verifiers
+   1–6 deliberately move the `ok` share (stricter `value_mismatch`, new families and shields, short-value
+   and decimal-comma rules), so an expectation recorded before them fails for intended changes. From then on `python -m eval --canary` before every deploy and every model or
    prompt change; it fails when mean recall or value accuracy drops more than 0.05, the `ok` share moves more
    than 0.10 either way, or one document loses more than 0.10 recall. Needs the key.
 
