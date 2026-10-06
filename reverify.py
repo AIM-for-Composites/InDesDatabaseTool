@@ -22,7 +22,9 @@ cross-row notes (conflicting values) work as at ingest. Rows a person decided
 (review_action set), figure rows and rejected rows are never touched.
 
 --apply writes status, flag_reason, evidence_level, verifier_version and,
-where the columns exist, unit_canonical / value_si. A row is addressed by
+where the columns exist, unit_canonical / value_si; the previous values go
+to row_history first, so `python undo_changes.py undo --kind "reverify v6"
+--apply` puts them back. A row is addressed by
 id, or by ctid on the team's tables (no id column), and only while it still
 has the same source_sha1, property_name and value_raw. One transaction per
 document. Needs the validation columns (python pg_migrate.py --apply).
@@ -178,16 +180,28 @@ def pdfs_on_disk(dirs: Iterable[str]) -> dict[str, Path]:
     return out
 
 
-def write_verdict(conn, table: str, have: set, row: dict, new: dict) -> int:
+def write_verdict(conn, table: str, have: set, row: dict, new: dict, history: bool = False) -> int:
+    """Write one row's new verdict; with `history`, its previous values go to
+    row_history first (fix plan 6.14: undo_changes.py --kind 'reverify v<N>')."""
     sets = {k: new[k] for k in ("status", "flag_reason", "evidence_level", "verifier_version",
                                 "unit_canonical", "value_si") if k in have}
-    where = "id = %s" if "id" in have else "ctid = %s::tid"
-    sql = (f'UPDATE "{table}" SET ' + ", ".join(f"{k} = %s" for k in sets)
-           + f" WHERE {where} AND COALESCE(source_sha1,'') = %s AND COALESCE(property_name,'') = %s"
-             f" AND COALESCE(value_raw,'') = %s AND review_action IS NULL")
+    where = ("id = %s" if "id" in have else "ctid = %s::tid") + (
+        " AND COALESCE(source_sha1,'') = %s AND COALESCE(property_name,'') = %s"
+        " AND COALESCE(value_raw,'') = %s AND review_action IS NULL")
+    params = (row["_addr"], row.get("source_sha1") or "", row.get("property_name") or "",
+              row.get("value_raw") or "")
     with conn.cursor() as cur:
-        cur.execute(sql, (*sets.values(), row["_addr"], row.get("source_sha1") or "",
-                          row.get("property_name") or "", row.get("value_raw") or ""))
+        if history:
+            import batch_ingest
+
+            def execute(sql, p):
+                cur.execute(sql, p)
+                return cur.rowcount
+            batch_ingest.record_history(execute, "%s", lambda t: f'"{t}"', "jsonb_build_object", table,
+                                        where, params, f"reverify v{new['verifier_version']}",
+                                        "reverify.py")
+        cur.execute(f'UPDATE "{table}" SET ' + ", ".join(f"{k} = %s" for k in sets) + f" WHERE {where}",
+                    (*sets.values(), *params))
         return cur.rowcount
 
 
@@ -199,6 +213,8 @@ def run(conn, pdf_dirs, apply: bool = False, report: Optional[Path] = None,
     if apply and missing:
         raise SystemExit(f"--apply needs the validation columns ({', '.join(missing)}): "
                          f"run `python pg_migrate.py --apply` first")
+    import pg_mirror
+    history = bool(apply) and pg_mirror.history_table_exists(conn)
     rows_by_doc: dict[str, list[tuple[str, dict]]] = defaultdict(list)
     skipped: Counter = Counter()
     for t, have in tables.items():
@@ -245,7 +261,7 @@ def run(conn, pdf_dirs, apply: bool = False, report: Optional[Path] = None,
                                      "new_evidence": new["evidence_level"],
                                      "new_flag_reason": new["flag_reason"]})
                 if apply:
-                    written += write_verdict(conn, t, tables[t], r, new)
+                    written += write_verdict(conn, t, tables[t], r, new, history=history)
         if apply:
             conn.commit()
     out = summarize(changes, doc_counts)

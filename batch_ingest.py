@@ -929,11 +929,36 @@ def _recheck_corrected(section: str, property_name: str, unit: str,
     }
 
 
+# Columns whose previous values go to row_history before a row is changed
+# in place (fix plan 6.14).
+HISTORY_COLS = ("status", "flag_reason", "evidence_level", "verifier_version", "value",
+                "value_num", "value_min", "value_max", "value_si", "unit_canonical",
+                "review_action", "value_corrected", "reviewed_by", "reviewed_at")
+
+
+def record_history(execute, ph: str, quote, json_fn: str, table: str, where_sql: str,
+                   where_params: tuple, kind: str, by: str) -> int:
+    """Copy the current values of the rows `where_sql` selects into
+    row_history, in one INSERT ... SELECT, before the caller changes them.
+    `json_fn` = jsonb_build_object (Postgres) or json_object (SQLite)."""
+    pairs = ", ".join(f"'{c}', {c}" for c in HISTORY_COLS)
+    return execute(
+        "INSERT INTO row_history (table_name, source_sha1, material_key, property_name, "
+        "test_condition, value_raw, origin, change_kind, changed_by, old_values) "
+        f"SELECT {ph}, source_sha1, material_key, property_name, test_condition, value_raw, "
+        f"COALESCE(origin, 'text'), {ph}, {ph}, {json_fn}({pairs}) FROM {quote(table)} WHERE {where_sql}",
+        (table, kind, by, *where_params))
+
+
 def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: str,
-                      quote=lambda t: t, id_col=lambda t: "id") -> int:
+                      quote=lambda t: t, id_col=lambda t: "id",
+                      history_json: Optional[str] = None) -> int:
     """Backend-neutral --promote. `fetch(sql, params) -> list[tuple]`,
     `execute(sql, params) -> rowcount`, `ph` = the driver's placeholder,
     `quote(table)` = the table name as SQL (Postgres needs "Polymers").
+
+    `history_json` (jsonb_build_object / json_object): when given, each
+    row's previous values go to row_history first (6.14; undo_changes.py).
 
     `id_col(table)` names the row address: 'id', or 'ctid' for a Postgres
     table without an id column (the team's shared schema). A ctid is only
@@ -1033,6 +1058,9 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
             params = list(sets.values())
             if extra_sql:
                 params.append(f"; correction_failed:{problem}")
+            if history_json:
+                record_history(execute, ph, quote, history_json, table, where_id, (t_id,),
+                               sets["review_action"], who)
             applied += execute(f"UPDATE {qt} SET {assign} WHERE {where_id}",
                                (*params, t_id))
     return applied
@@ -1052,6 +1080,8 @@ def promote_review_queue(conn: sqlite3.Connection, path: Path, reviewer: str = "
             fetch=lambda sql, p: conn.execute(sql, p).fetchall(),
             execute=lambda sql, p: conn.execute(sql, p).rowcount,
             ph="?", reviewer=reviewer or _default_reviewer(),
+            history_json="json_object" if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_history'").fetchone() else None,
         )
     conn.commit()
     return n

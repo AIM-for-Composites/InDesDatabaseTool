@@ -76,6 +76,8 @@ def main() -> int:
               f"{'present' if pg_mirror.figures_table_exists(conn) else 'missing'}")
         print(f"  extraction_failures table: "
               f"{'present' if pg_mirror.failures_table_exists(conn) else 'missing'}")
+        print(f"  row_history table: "
+              f"{'present' if pg_mirror.history_table_exists(conn) else 'missing'}")
 
         # ---------- plan ----------
         print("\n=== Plan ===")
@@ -112,6 +114,10 @@ def main() -> int:
             any_change = True
             print("  CREATE TABLE extraction_failures (unusable Gemini replies per "
                   "pdf_sha1, so they are not re-sent every run)")
+        if not pg_mirror.history_table_exists(conn):
+            any_change = True
+            print("  CREATE TABLE row_history (previous values of rows a review decision or "
+                  "reverify.py changes; undo_changes.py restores them)")
         if not any_change:
             print("  Nothing to do — schema already migrated.")
 

@@ -153,6 +153,40 @@ CREATE TABLE IF NOT EXISTS extraction_failures (
 """
 
 
+# Row history (fix plan 6.14, 7 Oct 2026): the previous values of a material
+# row, written before a review decision or a re-verification changes it in
+# place, so any change set can be undone (undo_changes.py) by time, kind,
+# reviewer or verifier version. Rows are identified by the dedup grain, not
+# by an address (a ctid moves on update). Append-only; nothing reads it on
+# the ingest path. The Postgres twin is created by pg_migrate.py --apply.
+HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS row_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    changed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    table_name TEXT,
+    source_sha1 TEXT,
+    material_key TEXT,
+    property_name TEXT,
+    test_condition TEXT,
+    value_raw TEXT,
+    origin TEXT,
+    change_kind TEXT,
+    changed_by TEXT,
+    old_values TEXT,
+    undone_at TEXT
+);
+"""
+
+
+def ensure_history_table(conn: sqlite3.Connection) -> bool:
+    """Create `row_history` if missing. Idempotent; True if created."""
+    existed = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_history'"
+    ).fetchone() is not None
+    conn.executescript(HISTORY_DDL)
+    return not existed
+
+
 def ensure_failures_table(conn: sqlite3.Connection) -> bool:
     """Create `extraction_failures` if missing. Idempotent; True if created."""
     existed = conn.execute(
@@ -316,6 +350,7 @@ def migrate(db_path: Path, backup: bool = True) -> dict[str, list[str]]:
             result["sources"] = []
         result["figures"] = ["created"] if ensure_figures_table(conn) else []
         result["extraction_failures"] = ["created"] if ensure_failures_table(conn) else []
+        result["row_history"] = ["created"] if ensure_history_table(conn) else []
         conn.commit()
     finally:
         conn.close()
@@ -341,7 +376,7 @@ def main() -> int:
             print(f"{table}: already up to date")
         elif table == "sources":
             print(f"{table}: rebuilt -> {added[0]}")
-        elif table in ("figures", "extraction_failures"):
+        elif table in ("figures", "extraction_failures", "row_history"):
             print(f"{table}: table created")
         else:
             print(f"{table}: added {len(added)} columns: {', '.join(added)}")
