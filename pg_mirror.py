@@ -633,12 +633,30 @@ def update_row_link(conn, table: str, row_id: int, row: PropertyRow) -> None:
         )
 
 
+def _has_id_column(conn, table: str) -> bool:
+    """The team's material tables have no `id` column (9 legacy InDeS columns
+    + image/image_url + the hardening columns); the pipeline's own SQLite
+    tables do. Rows are addressed by ctid where id is absent (ported from
+    the Space's copy, 6 Oct 2026)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'id'",
+            (table,),
+        )
+        return cur.fetchone() is not None
+
+
 def export_review_queue(conn, path: Path) -> int:
     """review_queue.csv = SELECT ... WHERE status != 'ok' across the 3 tables."""
-    select_cols = [c for c in _bi._REVIEW_COLUMNS if c != "table_name"]
     rows: list[list[Any]] = []
     with conn.cursor() as cur:
         for table in TARGET_TABLES:
+            # The team's tables have no id column: the row address is the
+            # ctid then (promote checks the row's content before using it).
+            select_cols = [("id" if _has_id_column(conn, table) else "ctid::text AS id")
+                           if c == "id" else c
+                           for c in _bi._REVIEW_COLUMNS if c != "table_name"]
             cur.execute(
                 f"SELECT {', '.join(select_cols)} FROM {_q(table)} "
                 f"WHERE COALESCE(status, 'ok') NOT IN ('ok', '{_bi.REJECTED_STATUS}')"
@@ -668,7 +686,9 @@ def promote_review_queue(conn, path: Path, reviewer: str = "") -> int:
             cur.execute(sql, params)
             return cur.rowcount
 
+        ids = {t: ("id" if _has_id_column(conn, t) else "ctid") for t in TARGET_TABLES}
         n = _bi.apply_review_rows(rows, fetch, execute, ph="%s",
-                                  reviewer=reviewer or _bi._default_reviewer(), quote=_q)
+                                  reviewer=reviewer or _bi._default_reviewer(), quote=_q,
+                                  id_col=lambda t: ids.get(t, "id"))
     conn.commit()
     return n

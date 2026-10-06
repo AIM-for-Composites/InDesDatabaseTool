@@ -42,6 +42,8 @@ class FakeCursor:
 
     def fetchone(self):
         sql, p = self._sql, self._params
+        if "information_schema.columns" in sql and "column_name = 'id'" in sql:
+            return (1,) if any(c == "id" for c, _ in self.conn.tables.get(p[0], [])) else None
         if "pg_indexes" in sql:
             return (1,) if p[0] in self.conn.indexes else None
         if "SELECT 1 FROM figures WHERE figure_id" in sql:
@@ -60,7 +62,7 @@ class FakeCursor:
             return self.conn.done_figures
         if "SELECT DISTINCT material_name" in sql:
             return self.conn.material_rows
-        if "SELECT id, section, property_name, unit" in sql:
+        if "SELECT id, section, property_name, unit" in sql or                 "SELECT ctid::text, section, property_name, unit" in sql:
             return getattr(self.conn, "review_targets", [])
         return []
 
@@ -295,3 +297,28 @@ def test_promote_by_id_writes_review_trail(tmp_path):
     (upd, upd_p), = [(s, pr) for s, pr in conn.executed if s.startswith('UPDATE "Fibers"')]
     assert "flag_reason" not in upd
     assert upd_p[0] == "promote" and upd_p[1] == "pal" and upd_p[-2] == "ok" and upd_p[-1] == 42
+
+
+def test_promote_without_id_column_uses_a_guarded_ctid(tmp_path):
+    """The team's shared tables have no id column: the export addresses rows
+    by ctid, and --promote only uses a ctid whose row still has the CSV's
+    source_sha1 / property_name / value_raw (a ctid moves on update)."""
+    import csv
+    no_id = [c for c in _ALL_COLS if c[0] != "id"]
+    conn = FakeConn(tables={t: list(no_id) for t in pg_mirror.TARGET_TABLES})
+    pg_mirror.export_review_queue(conn, tmp_path / "out.csv")
+    assert all("ctid::text AS id" in s for s in conn.sql("SELECT ") if "NOT IN ('ok'" in s)
+    p = tmp_path / "review.csv"
+    with p.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["table_name", "id", "source_sha1", "property_name",
+                                           "value_raw", "review_action"])
+        w.writeheader()
+        w.writerow({"table_name": "Fibers", "id": "(3,7)", "source_sha1": "s" * 40,
+                    "property_name": "Tensile strength", "value_raw": "4900", "review_action": "reject"})
+    conn.review_targets = [("(3,7)", "Mechanical", "Tensile strength", "MPa")]
+    pg_mirror.promote_review_queue(conn, p, reviewer="mathias")
+    (sel, sel_p), = [(s, pr) for s, pr in conn.executed if "SELECT ctid::text, section" in s]
+    assert "WHERE ctid = %s::tid" in sel and "COALESCE(source_sha1,'')=%s" in sel
+    assert sel_p[:4] == ("(3,7)", "s" * 40, "Tensile strength", "4900")
+    (upd, upd_p), = [(s, pr) for s, pr in conn.executed if s.startswith('UPDATE "Fibers"')]
+    assert upd.endswith("WHERE ctid = %s::tid") and upd_p[-1] == "(3,7)" and "rejected" in upd_p

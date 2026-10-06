@@ -885,10 +885,16 @@ def _recheck_corrected(section: str, property_name: str, unit: str,
 
 
 def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: str,
-                      quote=lambda t: t) -> int:
+                      quote=lambda t: t, id_col=lambda t: "id") -> int:
     """Backend-neutral --promote. `fetch(sql, params) -> list[tuple]`,
     `execute(sql, params) -> rowcount`, `ph` = the driver's placeholder,
     `quote(table)` = the table name as SQL (Postgres needs "Polymers").
+
+    `id_col(table)` names the row address: 'id', or 'ctid' for a Postgres
+    table without an id column (the team's shared schema). A ctid is only
+    trusted when the row there still has the CSV's source_sha1,
+    property_name and value_raw (a ctid moves when a row is updated);
+    otherwise the dedup-grain match below is used.
 
     A row is found by (table_name, id) — a CSV from before the id column
     falls back to the dedup grain, by source_sha1 when present (two PDFs can
@@ -924,17 +930,28 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
                 "review row skipped: action %r (value_corrected=%r)", action, corrected)
             continue
         who = (r.get("reviewed_by") or "").strip() or reviewer
-        cols = "id, section, property_name, unit"
+        idc = id_col(table)
+        by_ctid = idc == "ctid"
+        cols = ("ctid::text" if by_ctid else "id") + ", section, property_name, unit"
+        where_id = f"ctid = {ph}::tid" if by_ctid else f"id = {ph}"
         qt = quote(table)
         rid = (r.get("id") or "").strip()
-        if rid:
+        targets = []
+        if rid and by_ctid:
+            targets = fetch(
+                f"SELECT {cols} FROM {qt} WHERE {where_id} "
+                f"  AND COALESCE(source_sha1,'')={ph} AND COALESCE(property_name,'')={ph} "
+                f"  AND COALESCE(value_raw,'')={ph} AND {open_rows}",
+                (rid, (r.get("source_sha1") or "").strip(), r.get("property_name") or "",
+                 r.get("value_raw") or ""))
+        elif rid:
             try:
                 rid_int = int(float(rid))
             except (ValueError, OverflowError):     # '', 'abc', 'inf'
                 continue
             targets = fetch(f"SELECT {cols} FROM {qt} WHERE id = {ph} AND {open_rows}",
                             (rid_int,))
-        else:
+        if not targets and (not rid or by_ctid):
             sha1 = (r.get("source_sha1") or "").strip()
             src_col, src_val = ("source_sha1", sha1) if sha1 else ("source_pdf", r.get("source_pdf") or "")
             targets = fetch(
@@ -971,7 +988,7 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
             params = list(sets.values())
             if extra_sql:
                 params.append(f"; correction_failed:{problem}")
-            applied += execute(f"UPDATE {qt} SET {assign} WHERE id = {ph}",
+            applied += execute(f"UPDATE {qt} SET {assign} WHERE {where_id}",
                                (*params, t_id))
     return applied
 
