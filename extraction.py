@@ -70,8 +70,9 @@ PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
 # calls). Stamped on every row; bump on ANY change to how a status or an
 # evidence_level is decided, so rows checked under an older rule can be found
 # and re-verified. NULL on rows from before versioning.
-VERIFIER_VERSION = "4"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
+VERIFIER_VERSION = "5"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
                          # 4: shields + new checked families, bare-unit and conflict notes
+                         # 5: decimal-comma pages read '1,601' as 1.601 too
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -1867,6 +1868,10 @@ _TOKEN_RE = re.compile(
 _SPACE_THOUSANDS_RE = re.compile(r"(?<![\d.,])\d{1,3}(?: \d{3})+(?:\.\d+)?(?![\d])")
 _SCI_PARTS_RE = re.compile(r"(\d*\.?\d+) ?[x×*·] ?10 ?\^? ?([-+]?\d+)")
 _SPACED_DECIMAL_RE = re.compile(r"(?<![\d.])(\d+)\. (\d+)(?![\d.])")
+# '0,58', '3,5', '12,75', '2,4567': a comma that cannot be thousands
+_UNAMBIGUOUS_DECIMAL_COMMA_RE = re.compile(
+    r"(?<![\d.,])(?:0,\d+|\d+,\d{1,2}|\d+,\d{4,})(?![\d,])")
+_ONE_GROUP_THOUSANDS_RE = re.compile(r"(?<![\d.,])[1-9]\d{0,2},\d{3}(?![\d,]|\.\d)")
 _SCI_ALT_RE = re.compile(r"(?<![\d.])(\d*\.?\d+) ?[x×*·] ?10 ?\^ ?\+?(\d{1,3})(?!\d)")
 
 
@@ -1992,6 +1997,13 @@ class _PageIndex:
         self.by_value: dict[float, list[_NumTok]] = {}
         for t in _tokenize_numbers(self.text):
             for v in t.values:
+                self.by_value.setdefault(_num_key(v), []).append(t)
+        if _UNAMBIGUOUS_DECIMAL_COMMA_RE.search(self.text):
+            # A page that writes '0,58' writes decimals with a comma, so its
+            # '1,601' may be 1.601 too (elsewhere it stays thousands only).
+            for m in _ONE_GROUP_THOUSANDS_RE.finditer(self.text):
+                v = float(m.group(0).replace(",", "."))
+                t = _NumTok((v,), m.start(), m.end(), _sig_digits(m.group(0)), False, alt=True)
                 self.by_value.setdefault(_num_key(v), []).append(t)
         self._compact: Optional[tuple[str, list[int]]] = None
 
