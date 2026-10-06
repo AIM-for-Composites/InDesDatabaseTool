@@ -116,6 +116,42 @@ Both repos are PUBLIC; assume the keys are already scraped.
   crawler blacklisting transient failures, `generate_queries.py` ImportError,
   and the Space `data_loader` publish gate. 176 regression tests in `tests/`.
 
+## Validation fix plan of 6 Oct 2026 (`docs/fix_plan_20261006.md`)
+
+Phases 1–4 are on branch `validation-fixes-20261006` (pipeline); phases 5–6 are Space update "i"
+(`hf_agent_deploy/space_update_20261006_i/`, built on the unpushed "h" and pushed together with it).
+Details: `EXTRACTION.md` (statuses, evidence levels, review trail) and, in the Space, `OPERATIONS.md`.
+
+Pipeline side (in this order, before `batch_ingest.py --pg` will write again):
+
+1. `python pg_migrate.py` (dry run), read the listed changes, then `python pg_migrate.py --apply`. It adds
+   `verifier_version`, `evidence_level`, `reviewed_by`, `reviewed_at`, `review_action`, `value_corrected` and
+   the `extraction_failures` table; `batch_ingest.py --pg` refuses to ingest until it has run (additive,
+   idempotent, like the earlier migrations).
+2. Review: `python batch_ingest.py --promote review.csv [--reviewer NAME]` applies the CSV per row, matched
+   by `table_name` + `id`; `review_action` is `promote` | `correct` (with `value_corrected`, re-checked) |
+   `reject` (status `rejected`, out of the queue). The original `flag_reason` is kept.
+3. `python batch_ingest.py --retry-failed` re-sends PDFs skipped after two unusable Gemini replies
+   (truncated / empty), recorded in `extraction_failures`.
+4. Canary (6.5): once, on the version that is live, `python -m eval --canary-record` and commit
+   `eval/canary_expected.json`. From then on `python -m eval --canary` before every deploy and every model or
+   prompt change; it fails when mean recall or value accuracy drops more than 0.05, the `ok` share moves more
+   than 0.10 either way, or one document loses more than 0.10 recall. Needs the key.
+
+Space side (update "i"):
+
+5. Push `hf_agent_deploy/space_update_20261006_i/push_space_update.ps1` ("h" + "i", tagged
+   `deploy-20261005-kg2` → `deploy-20261006-i`). The Space's vendored `extraction.py`, `batch_ingest.py`
+   and `pg_mirror.py` do not contain phases 1–4 yet; syncing them is a separate step after the migration.
+6. Health page after the rebuild; `python staging_cycle.py --max-pdfs 5` (in the Space checkout, against
+   the shared database) before autonomy goes back on.
+7. Secrets: `AGENT_ALERT_WEBHOOK_URL`; `AGENT_BACKUP_REPO` (private dataset) + `HF_TOKEN`. After the first
+   nightly backup, one restore check — `python -m agent.backup restore --from hf:<stamp>` — written into the
+   table in the Space's `OPERATIONS.md`.
+8. Rollback of a Space deploy (code only; the schema changes are additive):
+   `git clone <space> rb && cd rb`, `git read-tree -u --reset <previous tag>`,
+   `git commit -m "Roll back to <tag>" && git push origin HEAD:main`.
+
 ## What only you can do (needs consoles / the InDeS repo)
 
 P0.1–P0.2, P1.4–P1.8, P2.9–P2.11 are in the InDeS repo or provider consoles and
