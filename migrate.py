@@ -81,6 +81,19 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
     ("process_quote", "TEXT"),
     ("process_page", "INTEGER"),
     ("process_status", "TEXT"),
+    # Validation bookkeeping (6 Oct 2026, additive). verifier_version: the
+    # rule set the row's status came from (extraction.VERIFIER_VERSION; NULL
+    # = checked before versioning). evidence_level: how the value grounded
+    # (cited_page_in_quote | cited_page | off_page | quote_only | unchecked |
+    # none | figure). The review trail is written by --promote: who, when,
+    # promote / correct / correct_rejected / reject, and a corrected value;
+    # the original status reason in flag_reason is kept.
+    ("verifier_version", "TEXT"),
+    ("evidence_level", "TEXT"),
+    ("reviewed_by", "TEXT"),
+    ("reviewed_at", "TEXT"),
+    ("review_action", "TEXT"),
+    ("value_corrected", "TEXT"),
 ]
 
 TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")

@@ -264,6 +264,14 @@ def _row_values(row: PropertyRow) -> tuple:
         "process_quote": row.process_quote or None,
         "process_page": row.process_page,
         "process_status": row.process_status or None,
+        # validation bookkeeping (6 Oct 2026): which rule the row passed and
+        # how strong its evidence is; the review trail starts empty.
+        "verifier_version": row.verifier_version or None,
+        "evidence_level": row.evidence_level or None,
+        "reviewed_by": None,
+        "reviewed_at": None,
+        "review_action": None,
+        "value_corrected": None,
     }
     return tuple(mapping[c] for c in _INSERT_COLS)
 
@@ -804,7 +812,9 @@ def process_pdf(
 # ---------------------------------------------------------------------------
 
 _REVIEW_COLUMNS = [
-    "table_name", "source_pdf", "page", "status", "flag_reason",
+    # `table_name` + `id` identify the row: --promote matches on them (C3).
+    "table_name", "id", "source_pdf", "source_sha1", "page", "status", "flag_reason",
+    "evidence_level", "verifier_version",
     "material_name", "material_key", "material_class", "section",
     "property_name", "value_raw", "value_num", "unit", "unit_canonical",
     "value_si", "test_condition", "source_quote", "comments",
@@ -814,11 +824,20 @@ _REVIEW_COLUMNS = [
     "origin", "figure_id",
     # processing route of the specimen, so a reviewer sees how it was made
     "process_type", "process_conditions", "process_status",
+    # Filled in by the reviewer (see promote_review_queue): review_action is
+    # promote | correct | reject ('' = promote, or correct when
+    # value_corrected is set); reviewed_by overrides --reviewer.
+    "review_action", "value_corrected", "reviewed_by",
 ]
+
+# Rows a reviewer rejected stay out of 'ok' and out of the queue.
+REJECTED_STATUS = "rejected"
+REVIEW_ACTIONS = ("promote", "correct", "reject")
 
 
 def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
-    """Write review_queue.csv as SELECT ... WHERE status != 'ok' across tables."""
+    """Write review_queue.csv as SELECT ... WHERE status != 'ok' across tables
+    (rows a reviewer rejected are left out)."""
     import csv
 
     select_cols = [c for c in _REVIEW_COLUMNS if c != "table_name"]
@@ -826,7 +845,7 @@ def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
     for table in ALL_TABLES:
         cur = conn.execute(
             f"SELECT {', '.join(select_cols)} FROM {table} "
-            f"WHERE IFNULL(status,'ok') != 'ok'"
+            f"WHERE IFNULL(status,'ok') NOT IN ('ok', '{REJECTED_STATUS}')"
         )
         for r in cur.fetchall():
             rows.append([table, *r])
@@ -838,43 +857,134 @@ def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
     return len(rows)
 
 
-def promote_review_queue(conn: sqlite3.Connection, path: Path) -> int:
-    """Re-admit corrected rows from a review CSV as status='ok' (Task 4, optional).
+def _recheck_corrected(section: str, property_name: str, unit: str,
+                       corrected: str) -> tuple[Optional[str], dict[str, Any]]:
+    """Unit + range check of a reviewer's corrected value (the PDF text is not
+    at hand, so this is the part of the verifier that can run). Returns
+    (problem or None, the numeric columns to store)."""
+    prop = extraction.Property(section=section or "", property_name=property_name or "",
+                               value_raw=corrected, unit=unit or "")
+    extraction._fill_numeric(prop)
+    if extraction._representative_value(prop) is None:
+        return "no_number_in_correction", {}
+    unit_canonical, value_si, problem = extraction.canonicalize(prop)
+    problem = problem or extraction.plausibility_problem(prop)
+    return problem, {
+        "value": corrected, "value_num": prop.value_num, "value_min": prop.value_min,
+        "value_max": prop.value_max, "qualifier": prop.qualifier,
+        "unit_canonical": unit_canonical, "value_si": value_si,
+    }
 
-    Matches on the full dedup grain — (table_name, source_pdf, material_key,
-    section, property_name, test_condition, value_raw, origin) — and only
-    touches rows whose status is not already 'ok', so promoting one flagged
-    row cannot rewrite the flag_reason of an already-ok sibling in another
-    section, and promoting a text row cannot silently bless the figure row
-    that reports the same number (or vice versa). A CSV without an `origin`
-    column (pre-figure-phase export) matches text rows only.
-    Sets status='ok', flag_reason='promoted'.
+
+def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: str,
+                      quote=lambda t: t) -> int:
+    """Backend-neutral --promote. `fetch(sql, params) -> list[tuple]`,
+    `execute(sql, params) -> rowcount`, `ph` = the driver's placeholder,
+    `quote(table)` = the table name as SQL (Postgres needs "Polymers").
+
+    A row is found by (table_name, id) — a CSV from before the id column
+    falls back to the dedup grain, by source_sha1 when present (two PDFs can
+    share a file name), with origin in the match so a text row never blesses
+    its figure twin. Only rows not already 'ok' or rejected are touched.
+    The original status and flag_reason are kept; the decision goes to
+    review_action / reviewed_by / reviewed_at:
+
+    * promote — status 'ok'.
+    * correct — value_corrected is stored and re-checked (unit + range; the
+      PDF text is not at hand). If it passes: status 'ok', `value` and the
+      numeric columns take the corrected value, value_raw stays as printed.
+      If not: status unchanged, review_action 'correct_rejected', the
+      problem appended to flag_reason.
+    * reject — status 'rejected' (never 'ok', not exported again).
+
+    Returns the number of rows a decision was applied to.
     """
-    import csv
+    from datetime import datetime, timezone
 
-    promoted = 0
-    with path.open("r", newline="", encoding="utf-8") as fh:
-        for r in csv.DictReader(fh):
-            table = r.get("table_name")
-            if table not in ALL_TABLES:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    open_rows = f"COALESCE(status,'ok') NOT IN ('ok', '{REJECTED_STATUS}')"
+    applied = 0
+    for r in rows:
+        table = r.get("table_name")
+        if table not in ALL_TABLES:
+            continue
+        corrected = (r.get("value_corrected") or "").strip()
+        action = (r.get("review_action") or "").strip().lower() or (
+            "correct" if corrected else "promote")
+        if action not in REVIEW_ACTIONS or (action == "correct" and not corrected):
+            logging.getLogger("batch_ingest").warning(
+                "review row skipped: action %r (value_corrected=%r)", action, corrected)
+            continue
+        who = (r.get("reviewed_by") or "").strip() or reviewer
+        cols = "id, section, property_name, unit"
+        qt = quote(table)
+        rid = (r.get("id") or "").strip()
+        if rid:
+            try:
+                rid_int = int(float(rid))
+            except ValueError:
                 continue
-            cur = conn.execute(
-                f"UPDATE {table} SET status='ok', flag_reason='promoted' "
-                f"WHERE IFNULL(source_pdf,'')=? AND IFNULL(material_key,'')=? "
-                f"  AND IFNULL(section,'')=? "
-                f"  AND IFNULL(property_name,'')=? AND IFNULL(test_condition,'')=? "
-                f"  AND IFNULL(value_raw,'')=? "
-                f"  AND IFNULL(origin,'text')=? "
-                f"  AND IFNULL(status,'ok') != 'ok'",
-                (r.get("source_pdf") or "", r.get("material_key") or "",
-                 r.get("section") or "",
+            targets = fetch(f"SELECT {cols} FROM {qt} WHERE id = {ph} AND {open_rows}",
+                            (rid_int,))
+        else:
+            sha1 = (r.get("source_sha1") or "").strip()
+            src_col, src_val = ("source_sha1", sha1) if sha1 else ("source_pdf", r.get("source_pdf") or "")
+            targets = fetch(
+                f"SELECT {cols} FROM {qt} "
+                f"WHERE COALESCE({src_col},'')={ph} AND COALESCE(material_key,'')={ph} "
+                f"  AND COALESCE(section,'')={ph} "
+                f"  AND COALESCE(property_name,'')={ph} AND COALESCE(test_condition,'')={ph} "
+                f"  AND COALESCE(value_raw,'')={ph} "
+                f"  AND COALESCE(origin,'text')={ph} "
+                f"  AND {open_rows}",
+                (src_val, r.get("material_key") or "", r.get("section") or "",
                  r.get("property_name") or "", r.get("test_condition") or "",
                  r.get("value_raw") or "",
                  (r.get("origin") or "text").strip() or "text"),
             )
-            promoted += cur.rowcount
+        for t_id, section, prop_name, unit in targets:
+            sets: dict[str, Any] = {"review_action": action, "reviewed_by": who,
+                                    "reviewed_at": now}
+            extra_sql = ""
+            if action == "promote":
+                sets["status"] = "ok"
+            elif action == "reject":
+                sets["status"] = REJECTED_STATUS
+            else:
+                problem, numeric = _recheck_corrected(section, prop_name, unit, corrected)
+                sets["value_corrected"] = corrected
+                if problem:
+                    sets["review_action"] = "correct_rejected"
+                    extra_sql = (f", flag_reason = COALESCE(flag_reason,'') || {ph}")
+                else:
+                    sets.update(numeric)
+                    sets["status"] = "ok"
+            assign = ", ".join(f"{c} = {ph}" for c in sets) + extra_sql
+            params = list(sets.values())
+            if extra_sql:
+                params.append(f"; correction_failed:{problem}")
+            applied += execute(f"UPDATE {qt} SET {assign} WHERE id = {ph}",
+                               (*params, t_id))
+    return applied
+
+
+def _default_reviewer() -> str:
+    return os.environ.get("REVIEWER") or os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
+
+
+def promote_review_queue(conn: sqlite3.Connection, path: Path, reviewer: str = "") -> int:
+    """Apply a reviewed review_queue.csv (--promote). See apply_review_rows."""
+    import csv
+
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        n = apply_review_rows(
+            list(csv.DictReader(fh)),
+            fetch=lambda sql, p: conn.execute(sql, p).fetchall(),
+            execute=lambda sql, p: conn.execute(sql, p).rowcount,
+            ph="?", reviewer=reviewer or _default_reviewer(),
+        )
     conn.commit()
-    return promoted
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -967,7 +1077,12 @@ def main() -> int:
     parser.add_argument("--migrate", action="store_true",
                         help="Add hardening-phase columns to an existing DB and exit")
     parser.add_argument("--promote", type=Path, default=None,
-                        help="Re-admit corrected rows from a review CSV as status='ok'")
+                        help="Apply a reviewed review CSV: per row (table_name + id) "
+                             "promote, correct (value_corrected) or reject")
+    parser.add_argument("--reviewer", default="",
+                        help="Name stamped in reviewed_by by --promote (default: "
+                             "$REVIEWER, else the login name); a reviewed_by cell in "
+                             "the CSV wins")
     parser.add_argument("--retry-failed", action="store_true",
                         help="Re-send PDFs whose extraction already came back unusable "
                              f"{MAX_EXTRACTION_ATTEMPTS} times (truncated reply / no JSON); "
@@ -1053,10 +1168,10 @@ def main() -> int:
         conn = db.connect_from_env() if args.pg else init_db(args.db)
         if args.pg:
             db.check_schema(conn)
-        n = db.promote_review_queue(conn, args.promote)
+        n = db.promote_review_queue(conn, args.promote, reviewer=args.reviewer)
         db.export_review_queue(conn, args.review)
         conn.close()
-        log.info("Promoted %d rows to status='ok' from %s", n, args.promote)
+        log.info("Applied review decisions to %d rows from %s", n, args.promote)
         return 0
 
     if not args.input:

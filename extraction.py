@@ -66,6 +66,11 @@ log = logging.getLogger("extraction")
 # don't. Overridable via env so a future swap needs no code change.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
+# Version of the validation rules (verify_against_text and the checks it
+# calls). Stamped on every row; bump on ANY change to how a status or an
+# evidence_level is decided, so rows checked under an older rule can be found
+# and re-verified. NULL on rows from before versioning.
+VERIFIER_VERSION = "2"
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -296,6 +301,9 @@ class Property:
     value_si: Optional[float] = None
     status: str = "ok"
     flag_reason: str = ""
+    # how the value grounded (see EVIDENCE_LEVELS) and under which rule set
+    evidence_level: str = ""
+    verifier_version: str = ""
 
 
 @dataclasses.dataclass
@@ -418,6 +426,9 @@ class PropertyRow:
     process_quote: str = ""
     process_page: Optional[int] = None
     process_status: str = ""
+    # validation bookkeeping: see Property / EVIDENCE_LEVELS
+    evidence_level: str = ""
+    verifier_version: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +1571,17 @@ def _grounded(needle: str, haystacks: list[str]) -> bool:
     return any(n in h for h in haystacks)
 
 
+# evidence_level: how a value grounded, strongest first. Stored in its own
+# column so the strength of a row's evidence is not hidden in flag_reason.
+EVIDENCE_LEVELS = (
+    "cited_page_in_quote",  # on the cited page, inside its quote (phase 3)
+    "cited_page",           # on the cited page
+    "off_page",             # in the PDF, not on the cited page
+    "quote_only",           # only the quote (holding the value) was found
+    "unchecked",            # no PDF text
+    "none",                 # not found / empty value
+)
+
 # Row status by precedence: every check runs and every reason is kept in
 # flag_reason; the row's status is the first entry here that some check
 # raised ('ok' when none did). Running all checks matters for the review
@@ -1651,6 +1673,7 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
 
             reasons: list[str] = []
             raised: list[str] = []
+            level = "none"
 
             if _empty_value(prop):
                 raised.append("empty_value")
@@ -1663,11 +1686,12 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
                 if not norm_pages:
                     # PyMuPDF missing or the PDF would not open: nothing was
                     # checked, so the row must not read as verified.
+                    level = "unchecked"
                     raised.append("unchecked")
                     reasons.append("no_pdf_text")
                 else:
-                    level = _ground_value(prop, norm_pages, reasons)
-                    if not level:
+                    level = _ground_value(prop, norm_pages, reasons) or "none"
+                    if level == "none":
                         raised.append("unverified")
                         reasons.append("value_not_in_pdf_text")
                     elif level in ("off_page", "quote_only"):
@@ -1684,6 +1708,8 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
 
             prop.status = _status_from(raised)
             prop.flag_reason = "; ".join(reasons)
+            prop.evidence_level = level
+            prop.verifier_version = VERIFIER_VERSION
     verify_processes(extraction, norm_pages)
     return extraction
 
@@ -1862,6 +1888,8 @@ def to_rows(extraction: Extraction, source_pdf: str, source_sha1: str) -> list[P
                     process_quote=route.source_quote if route else "",
                     process_page=route.page if route else None,
                     process_status=route.status if route else "",
+                    evidence_level=prop.evidence_level,
+                    verifier_version=prop.verifier_version,
                 )
             )
     return rows

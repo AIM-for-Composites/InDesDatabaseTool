@@ -641,7 +641,7 @@ def export_review_queue(conn, path: Path) -> int:
         for table in TARGET_TABLES:
             cur.execute(
                 f"SELECT {', '.join(select_cols)} FROM {_q(table)} "
-                f"WHERE COALESCE(status, 'ok') <> 'ok'"
+                f"WHERE COALESCE(status, 'ok') NOT IN ('ok', '{_bi.REJECTED_STATUS}')"
             )
             for r in cur.fetchall():
                 rows.append([table, *r])
@@ -653,32 +653,22 @@ def export_review_queue(conn, path: Path) -> int:
     return len(rows)
 
 
-def promote_review_queue(conn, path: Path) -> int:
-    """Re-admit corrected rows from a review CSV as status='ok'.
+def promote_review_queue(conn, path: Path, reviewer: str = "") -> int:
+    """Apply a reviewed review CSV: the same per-row logic as the SQLite
+    version (batch_ingest.apply_review_rows) — match on table_name + id,
+    promote / correct / reject, review trail, original flag_reason kept."""
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    with conn.cursor() as cur:
+        def fetch(sql, params):
+            cur.execute(sql, params)
+            return cur.fetchall()
 
-    Same grain + guards as the SQLite version: full dedup grain incl. section,
-    and only rows whose status is not already 'ok'.
-    """
-    promoted = 0
-    with path.open("r", newline="", encoding="utf-8") as fh, conn.cursor() as cur:
-        for r in csv.DictReader(fh):
-            table = r.get("table_name")
-            if table not in TARGET_TABLES:
-                continue
-            cur.execute(
-                f"UPDATE {_q(table)} SET status='ok', flag_reason='promoted' "
-                f"WHERE COALESCE(source_pdf,'')=%s AND COALESCE(material_key,'')=%s "
-                f"  AND COALESCE(section,'')=%s "
-                f"  AND COALESCE(property_name,'')=%s AND COALESCE(test_condition,'')=%s "
-                f"  AND COALESCE(value_raw,'')=%s "
-                f"  AND COALESCE(origin,'text')=%s "
-                f"  AND COALESCE(status,'ok') <> 'ok'",
-                (r.get("source_pdf") or "", r.get("material_key") or "",
-                 r.get("section") or "",
-                 r.get("property_name") or "", r.get("test_condition") or "",
-                 r.get("value_raw") or "",
-                 (r.get("origin") or "text").strip() or "text"),
-            )
-            promoted += cur.rowcount
+        def execute(sql, params):
+            cur.execute(sql, params)
+            return cur.rowcount
+
+        n = _bi.apply_review_rows(rows, fetch, execute, ph="%s",
+                                  reviewer=reviewer or _bi._default_reviewer(), quote=_q)
     conn.commit()
-    return promoted
+    return n

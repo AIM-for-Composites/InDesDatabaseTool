@@ -109,8 +109,11 @@ def test_promote_does_not_touch_ok_sibling_in_other_section(db, tmp_path):
                                   value_raw="3")])
     n = bi.promote_review_queue(db, csv_path)
     assert n == 1                                   # was: 2
-    rows = db.execute("SELECT section, status, flag_reason FROM Polymers ORDER BY section").fetchall()
-    assert rows == [("Mechanical", "ok", "promoted"), ("Physical", "ok", "")]
+    rows = db.execute("SELECT section, status, flag_reason, review_action FROM Polymers "
+                      "ORDER BY section").fetchall()
+    # the original reason is kept (C3); the decision is in review_action
+    assert rows == [("Mechanical", "ok", "value_not_in_pdf_text", "promote"),
+                    ("Physical", "ok", "", None)]
 
 
 def test_promote_is_idempotent(db, tmp_path):

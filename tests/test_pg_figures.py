@@ -60,6 +60,8 @@ class FakeCursor:
             return self.conn.done_figures
         if "SELECT DISTINCT material_name" in sql:
             return self.conn.material_rows
+        if "SELECT id, section, property_name, unit" in sql:
+            return getattr(self.conn, "review_targets", [])
         return []
 
 
@@ -259,8 +261,9 @@ def test_promote_guards_on_origin(tmp_path):
                     "value_raw": "610", "origin": "figure"})
     conn = FakeConn()
     pg_mirror.promote_review_queue(conn, p)
-    (sql, params), = [(s, pr) for s, pr in conn.executed if "SET status='ok'" in s]
-    assert "COALESCE(origin,'text')=%s" in sql
+    # a legacy CSV (no id column) locates rows on the grain, origin included
+    (sql, params), = [(s, pr) for s, pr in conn.executed if "SELECT id, section" in s]
+    assert "COALESCE(origin,'text')=%s" in sql and 'FROM "Polymers"' in sql
     assert params[-1] == "figure"
     # a pre-figure-phase CSV without an origin column promotes text rows only
     with p.open("w", newline="", encoding="utf-8") as fh:
@@ -272,5 +275,23 @@ def test_promote_guards_on_origin(tmp_path):
                     "value_raw": "610"})
     conn2 = FakeConn()
     pg_mirror.promote_review_queue(conn2, p)
-    (_, params2), = [(s, pr) for s, pr in conn2.executed if "SET status='ok'" in s]
+    (_, params2), = [(s, pr) for s, pr in conn2.executed if "SELECT id, section" in s]
     assert params2[-1] == "text"
+
+
+def test_promote_by_id_writes_review_trail(tmp_path):
+    """C3 on Postgres: match on id, keep flag_reason, stamp the reviewer."""
+    import csv
+    p = tmp_path / "review.csv"
+    with p.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["table_name", "id", "reviewed_by"])
+        w.writeheader()
+        w.writerow({"table_name": "Fibers", "id": "42", "reviewed_by": "pal"})
+    conn = FakeConn()
+    conn.review_targets = [(42, "Mechanical", "Tensile strength", "MPa")]
+    pg_mirror.promote_review_queue(conn, p, reviewer="mathias")
+    (sel, sel_p), = [(s, pr) for s, pr in conn.executed if "SELECT id, section" in s]
+    assert 'FROM "Fibers" WHERE id = %s' in sel and sel_p == (42,)
+    (upd, upd_p), = [(s, pr) for s, pr in conn.executed if s.startswith('UPDATE "Fibers"')]
+    assert "flag_reason" not in upd
+    assert upd_p[0] == "promote" and upd_p[1] == "pal" and upd_p[-2] == "ok" and upd_p[-1] == 42

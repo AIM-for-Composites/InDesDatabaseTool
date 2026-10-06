@@ -976,6 +976,8 @@ def _figure_status(prop: Property, fig: Figure, series_name: str) -> None:
     unit_canonical, value_si, unit_problem = canonicalize(prop)
     prop.unit_canonical = unit_canonical
     prop.value_si = value_si
+    prop.evidence_level = "figure"
+    prop.verifier_version = extraction.VERIFIER_VERSION
     origin = f"read from {fig.label} ({fig.figure_kind or 'figure'}"
     origin += f", series '{series_name}')" if series_name else ")"
     if _empty_value(prop):

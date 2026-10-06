@@ -134,7 +134,9 @@ def test_pre_21_response_and_no_text(pages):
 
 def test_sqlite_columns_and_insert(rows, tmp_path):
     _, by = rows
-    assert [c for c, _ in migrate.EXTRA_COLUMNS][-6:] == PROC_COLS
+    cols = [c for c, _ in migrate.EXTRA_COLUMNS]
+    i = cols.index("process_type")
+    assert cols[i:i + 6] == PROC_COLS
     vals = dict(zip(batch_ingest._INSERT_COLS, batch_ingest._row_values(by["Tensile modulus"])))
     assert vals["process_type"] == "Compression molding / hot press" and vals["process_page"] == 1
     empty = dict(zip(batch_ingest._INSERT_COLS, batch_ingest._row_values(by["Density"])))

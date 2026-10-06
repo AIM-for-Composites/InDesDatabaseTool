@@ -211,9 +211,33 @@ boundaries (it used to be a plain substring and matched `12410 MPa`). Until
 left the row `ok` with a soft note; they are now the review statuses
 `off_page` and `quote_only`.
 
-`review_queue.csv` is a `SELECT … WHERE status != 'ok'` **view** over the DB, not
-a discard pile. Corrected rows can be re-admitted with
-`python batch_ingest.py --promote review_queue.csv` (sets `status='ok'`).
+Every row also carries `evidence_level` — how its value grounded, strongest
+first: `cited_page_in_quote`, `cited_page`, `off_page`, `quote_only`,
+`unchecked`, `none` (figure rows: `figure`) — and `verifier_version`
+(`extraction.VERIFIER_VERSION`, bumped on any rule change; NULL = checked
+before versioning), so rows checked under an older rule can be found and
+re-verified.
+
+`review_queue.csv` is a `SELECT … WHERE status NOT IN ('ok', 'rejected')`
+**view** over the DB, not a discard pile. It carries each row's `table_name`
++ `id`, `source_sha1`, `evidence_level`, `verifier_version` and three columns
+for the reviewer: `review_action` (`promote` | `correct` | `reject`; blank =
+promote, or correct when a corrected value is given), `value_corrected`,
+`reviewed_by`. `python batch_ingest.py --promote review_queue.csv
+[--reviewer NAME]` applies them per row:
+
+- rows are found by `table_name` + `id` (a CSV without `id` falls back to the
+  dedup grain, by `source_sha1` when present, `origin` included); only rows
+  not already `ok`/`rejected` are touched, so a re-run is a no-op;
+- `promote` → `status='ok'`; `reject` → `status='rejected'` (out of the queue);
+- `correct` → `value_corrected` is stored and re-checked (unit + range; the
+  PDF text is not at hand). Passing: `status='ok'`, `value` and the numeric
+  columns take the corrected value, `value_raw` stays as printed. Failing:
+  status unchanged, `review_action='correct_rejected'`,
+  `correction_failed:<problem>` appended to `flag_reason`;
+- the original `flag_reason` is kept (it used to be overwritten with
+  `promoted`); `reviewed_by` (CSV cell, else `--reviewer`, else `$REVIEWER` /
+  login name), `reviewed_at` and `review_action` record the decision.
 
 Document-level outcomes that produce **no** rows: `scanned_no_text` (image-only
 PDF, Task 10), `empty_extraction` (a reply came back without usable JSON or
@@ -260,9 +284,9 @@ The `sources` logbook is keyed on `pdf_sha1` (content), not the basename — two
 different PDFs called `datasheet.pdf` under different vendor folders are two
 sources. `--migrate` rebuilds a legacy filename-keyed table in place.
 
-`--promote` matches on the **full** grain (incl. `section`) and only touches
-rows whose status is not already `ok`, so blessing one flagged row cannot
-rewrite an already-ok sibling.
+`--promote` matches on the row `id` (see Per-row status), so blessing one
+flagged row cannot touch a sibling, and a reviewer who edits `value_raw` in
+the CSV still hits the row.
 
 ## New / changed DB columns
 
@@ -279,8 +303,14 @@ status, flag_reason, model, prompt_version, extracted_at,
 origin ('text' | 'figure'), figure_id,
 figure_ref, figure_link_score, figure_link_signals, image_url, image,
 process_type, process_name, process_conditions, process_quote, process_page,
-process_status
+process_status,
+verifier_version, evidence_level, reviewed_by, reviewed_at, review_action,
+value_corrected
 ```
+
+Plus the `extraction_failures` table (unusable replies per `pdf_sha1`). On the
+shared Postgres all of these arrive through `python pg_migrate.py` (dry run)
+then `--apply`; `batch_ingest --pg` refuses to run until then.
 
 Plus the `figures` provenance table (figure-mining phase; see FIGURES.md).
 

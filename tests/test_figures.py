@@ -442,10 +442,11 @@ def test_review_queue_and_promote_figure_row(tmp_path, fake_gemini):
     with one.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(target.keys())); w.writeheader(); w.writerow(target)
     assert bi.promote_review_queue(conn, one) == 1
-    got = conn.execute("SELECT status, flag_reason, origin FROM Composites_materials WHERE figure_id=? "
-                       "AND value_raw=? AND property_name=?",
+    got = conn.execute("SELECT status, flag_reason, origin, review_action FROM Composites_materials "
+                       "WHERE figure_id=? AND value_raw=? AND property_name=?",
                        (target["figure_id"], target["value_raw"], target["property_name"])).fetchone()
-    assert got == ("ok", "promoted", "figure")
+    # matched on its id; the figure note stays in flag_reason (C3)
+    assert got == ("ok", target["flag_reason"], "figure", "promote")
     # the text row with the same property/material was NOT touched (origin in the match)
     # and promoting is idempotent
     assert bi.promote_review_queue(conn, one) == 0
@@ -465,10 +466,14 @@ def test_promote_text_row_does_not_bless_figure_twin(tmp_path, fake_gemini):
     bi.insert_row(conn, "Composites_materials", twin); conn.commit()
     one = tmp_path / "one.csv"
     with one.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh); w.writerow(bi._REVIEW_COLUMNS)
-        w.writerow(["Composites_materials", "synthetic.pdf", 7, "unverified", "", "PPS composite",
-                    "pps composite", "Composite", "Mechanical", "Tensile strength", "608", 608, "MPa",
-                    "MPa", 608e6, "", "q", "", "text", ""])
+        # a pre-id CSV: located on the grain, origin included
+        w = csv.DictWriter(fh, fieldnames=["table_name", "source_pdf", "material_key", "section",
+                                           "property_name", "test_condition", "value_raw", "origin"])
+        w.writeheader()
+        w.writerow({"table_name": "Composites_materials", "source_pdf": "synthetic.pdf",
+                    "material_key": "pps composite", "section": "Mechanical",
+                    "property_name": "Tensile strength", "test_condition": "", "value_raw": "608",
+                    "origin": "text"})
     assert bi.promote_review_queue(conn, one) == 1
     st = dict(conn.execute("SELECT origin, status FROM Composites_materials WHERE value_raw='608'").fetchall())
     assert st == {"text": "ok", "figure": "figure_estimate"}
