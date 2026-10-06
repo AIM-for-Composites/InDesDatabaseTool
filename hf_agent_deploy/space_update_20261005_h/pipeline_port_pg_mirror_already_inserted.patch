@@ -1,0 +1,17 @@
+diff --git a/pg_mirror.py b/pg_mirror.py
+index 35e4ec1..dda061c 100644
+--- a/pg_mirror.py
++++ b/pg_mirror.py
+@@ -326,6 +326,12 @@ def already_inserted(conn, table: str, row: PropertyRow) -> bool:
+     agent Space's in-cycle figure stage are fully supported)."""
+     conds = " AND ".join(f"COALESCE({c}, '') = COALESCE(%s, '')" for c in _DEDUP_COLS)
+     conds += " AND COALESCE(origin, 'text') = COALESCE(%s, 'text')"
++    # The dedup index is partial (WHERE source_sha1 IS NOT NULL): the planner
++    # only uses it when the query repeats that predicate. Without it every
++    # insert's check was a sequential scan (17 ms at 229k rows vs 0.02 ms).
++    # Same result: a non-empty sha1 can only match a non-NULL source_sha1.
++    if row.source_sha1:
++        conds = "source_sha1 IS NOT NULL AND " + conds
+     with conn.cursor() as cur:
+         cur.execute(
+             f"SELECT 1 FROM {_q(table)} WHERE {conds} LIMIT 1",
