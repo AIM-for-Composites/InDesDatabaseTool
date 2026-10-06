@@ -70,7 +70,8 @@ PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
 # calls). Stamped on every row; bump on ANY change to how a status or an
 # evidence_level is decided, so rows checked under an older rule can be found
 # and re-verified. NULL on rows from before versioning.
-VERIFIER_VERSION = "3"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
+VERIFIER_VERSION = "4"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
+                         # 4: shields + new checked families, bare-unit and conflict notes
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -1180,7 +1181,9 @@ class _Family:
 # reports and laminate datasheets label second-heating Tg and the two CTE
 # regimes).
 _SHORT_TOKENS = frozenset({"tg", "tm", "tc", "hdt", "cte", "clte", "cai", "sbs",
-                           "young", "young's", "youngs"})
+                           "young", "young's", "youngs",
+                           # 'gic' would otherwise hit "magic", 'kic' "kick"
+                           "kic", "k1c", "gic", "giic", "g1c", "g2c", "cof"})
 _KEYWORD_RE_CACHE: dict[str, "re.Pattern[str]"] = {}
 
 
@@ -1205,6 +1208,7 @@ _CTE_UNIT_MAP: dict[str, float] = {
     "um/(m*c)": 1.0, "um/(m*k)": 1.0, "um/(m·c)": 1.0, "um/(m·k)": 1.0,
     "um/m·c": 1.0, "um/m·k": 1.0, "um/m°c": 1.0, "um/mk": 1.0, "um/m*c": 1.0, "um/m*k": 1.0,
     "um·/m/k": 1.0, "um/m/m/k": 1.0,
+    "um/m-°c": 1.0, "um/m-c": 1.0, "um/m-k": 1.0, "um/m-degc": 1.0,
     "10^-6/c": 1.0, "10^-6/k": 1.0, "10^-6/degc": 1.0, "10^-6/°c": 1.0,
     "10-6/c": 1.0, "10-6/k": 1.0, "10-6/°c": 1.0,
     "x10^-6/c": 1.0, "x10^-6/k": 1.0, "x10^-6/°c": 1.0,
@@ -1235,6 +1239,27 @@ _SPECIFIC_GRAVITY_UNIT_MAP: dict[str, float] = {
     "g/l": 0.001, "kg/m3": 0.001, "kg/m^3": 0.001, "kg/dm3": 1.0, "kg/dm^3": 1.0,
     "kg/l": 1.0,
 }
+# Volume / mass shares printed in percent (fiber volume fraction, void
+# content, crystallinity, water absorption). A weight percent on a VOLUME
+# fraction is a different quantity: not in the volume maps -> unit_review.
+_VOL_PERCENT_UNIT_MAP: dict[str, float] = {
+    "%": 1.0, "vol%": 1.0, "vol.%": 1.0, "v%": 1.0, "v/v%": 1.0, "%v/v": 1.0,
+    "percent": 1.0, "": 1.0, "-": 1.0,
+}
+_PERCENT_UNIT_MAP: dict[str, float] = {
+    "%": 1.0, "percent": 1.0, "wt%": 1.0, "wt.%": 1.0, "mass%": 1.0, "": 1.0, "-": 1.0,
+}
+_DIMENSIONLESS_UNIT_MAP: dict[str, float] = {"": 1.0, "-": 1.0}
+# -> W/(m·K). _norm_unit_key drops spaces and parens and folds 'x^-1' to '/x'
+# ('W m-1 K-1' -> '/wm/k').
+_THERMAL_CONDUCTIVITY_UNIT_MAP: dict[str, float] = {
+    "w/m*k": 1.0, "w/mk": 1.0, "w/m/k": 1.0, "w/m-k": 1.0, "w/m.k": 1.0, "w/m·k": 1.0,
+    "w/m*°c": 1.0, "w/m°c": 1.0, "w/m/°c": 1.0, "w/m*c": 1.0, "w/mc": 1.0,
+    "/wm/k": 1.0, "w*/m/k": 1.0, "w/km": 1.0, "w/k*m": 1.0,
+    "mw/m*k": 1e-3, "mw/mk": 1e-3, "mw/m/k": 1e-3,
+    "btu*in/h*ft^2*°f": 0.1442279, "btu*in/hr*ft^2*°f": 0.1442279,
+    "btu*in/h*ft2*°f": 0.1442279, "btu*in/hr*ft2*°f": 0.1442279,
+}
 
 
 def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[float]:
@@ -1258,9 +1283,32 @@ def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[flo
         return 100.0 if abs(rep) < 0.5 else 1.0
     if fam.name == "cte":
         return 1e6 if 0 < abs(rep) < 1e-3 else 1.0
-    if fam.name == "specific_gravity":
+    if fam.name in ("specific_gravity", "poisson_ratio", "friction_coefficient"):
         return 1.0
+    if fam.name in ("fiber_volume_fraction", "crystallinity"):
+        # Vf 0.55 / Xc 0.35 are fractions; 55 / 35 are percents
+        if "%" in value_raw:
+            return 1.0
+        return 100.0 if abs(rep) <= 1.0 else 1.0
+    # void content / water absorption: 0.8 may be 0.8 % or 80 % -> review
     return None
+
+
+def unit_notes(prop: Property) -> list[str]:
+    """Soft notes on a unit the checks GUESSED (complaint A11): a raw-family
+    value printed with no unit was read by its magnitude (elongation 0.3 ->
+    30 %, CTE 2.3e-5 -> 23 ppm/°C, Vf 0.55 -> 55 %). The status is not
+    changed; the note lets an audit find these rows."""
+    fam = _match_family(prop)
+    rep = _representative_value(prop)
+    if fam is None or fam.kind != "raw" or rep is None:
+        return []
+    if _norm_unit_key(prop.unit) not in ("", "-") or "%" in prop.value_raw:
+        return []
+    factor = _bare_value_factor(fam, rep, prop.value_raw)
+    if factor is None or fam.name in ("specific_gravity", "poisson_ratio", "friction_coefficient"):
+        return []
+    return [f"note:bare_unit_guess:{fam.name}:x{factor:g}"]
 
 
 # Ordered: specific keywords before generic ones (first match wins).
@@ -1270,6 +1318,41 @@ def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[flo
 # Compression-after-impact (CAI) is a real MPa strength and must be caught
 # BEFORE the impact shield.
 PROPERTY_FAMILIES: list[_Family] = [
+    # Shields (validation fix B7 / plan 4.2), FIRST: names that contain a
+    # family keyword but are another quantity. "Weibull modulus" is no
+    # stiffness, "areal density" no g/cm³, "melting enthalpy" (J/g) no
+    # temperature, "strength retention" (%) no MPa, a "change" or an
+    # "improvement factor" is a difference or a ratio, crystallization
+    # kinetics parameters are fit constants.
+    _Family("shield_ratio_or_change",
+            ("retention", "improvement factor", "enhancement factor", "change",
+             "normalized", "normalised", "knock-down", "knockdown"),
+            "", "", 0.0, 0.0, "passthrough"),
+    _Family("shield_modulus",
+            ("weibull", "specific modulus", "specific stiffness", "section modulus",
+             "specific tensile modulus", "specific flexural modulus"),
+            "", "", 0.0, 0.0, "passthrough"),
+    _Family("shield_strength", ("specific strength", "specific tensile strength",
+                                "specific flexural strength"),
+            "", "", 0.0, 0.0, "passthrough"),
+    _Family("shield_density",
+            ("areal density", "linear density", "crosslink density", "cross-link density",
+             "crosslinking density", "cross-linking density", "energy density",
+             "power density", "current density", "charge density", "optical density",
+             "packing density", "grafting density", "defect density",
+             "dislocation density", "number density"),
+            "", "", 0.0, 0.0, "passthrough"),
+    _Family("shield_thermal",
+            ("enthalpy", "heat of fusion", "heat of crystallization",
+             "heat of crystallisation", "kinetic", "half-time", "half time",
+             "crystallization rate", "crystallisation rate", "cooling rate",
+             "heating rate", "avrami"),
+            "", "", 0.0, 0.0, "passthrough"),
+    # dL/g or a ratio, not Pa·s
+    _Family("shield_viscosity", ("intrinsic viscosity", "inherent viscosity",
+                                 "reduced viscosity", "viscosity number", "viscosity ratio",
+                                 "relative viscosity", "specific viscosity"),
+            "", "", 0.0, 0.0, "passthrough"),
     _Family("cai_strength", ("compression after impact", "compression-after-impact",
                              "cai"),
             "MPa", "MPa", 0.5, 6000.0, "physical"),
@@ -1284,6 +1367,50 @@ PROPERTY_FAMILIES: list[_Family] = [
     _Family("peel_strength", ("peel strength", "peel resistance", "bond strength",
                               "adhesion strength", "adhesive strength", "weld strength"),
             "", "", 0.0, 0.0, "passthrough"),
+    # Fracture toughness has two quantities: an energy release rate (G, J/m²;
+    # interlaminar mode I/II) and a stress intensity (K, MPa·√m). Only names
+    # that say which are checked; a bare "fracture toughness" is not.
+    _Family("fracture_energy",
+            ("interlaminar fracture toughness", "fracture energy", "energy release rate",
+             "gic", "giic", "g1c", "g2c", "mode i fracture", "mode ii fracture",
+             "mode-i fracture", "mode-ii fracture"),
+            "J/m**2", "J/m²", 1.0, 100000.0, "physical"),
+    _Family("stress_intensity", ("kic", "k1c", "stress intensity", "critical stress intensity"),
+            "MPa*m**0.5", "MPa·m^0.5", 0.05, 200.0, "physical"),
+    _Family("thermal_conductivity", ("thermal conductivity",),
+            "W/(m*K)", "W/(m·K)", 0.005, 2500.0, "raw", si_factor=1.0,
+            unit_map=_THERMAL_CONDUCTIVITY_UNIT_MAP),
+    _Family("viscosity", ("viscosity",),
+            "Pa*s", "Pa·s", 1e-4, 1e9, "physical"),
+    _Family("fiber_volume_fraction", ("fiber volume fraction", "fibre volume fraction",
+                                      "fiber volume content", "fibre volume content",
+                                      "volume fraction of fiber", "volume fraction of fibre"),
+            "%", "%", 1.0, 90.0, "raw", si_factor=0.01, unit_map=_VOL_PERCENT_UNIT_MAP),
+    _Family("void_content", ("void content", "void fraction", "porosity"),
+            "%", "%", 0.0, 60.0, "raw", si_factor=0.01, unit_map=_VOL_PERCENT_UNIT_MAP),
+    # 'Crystallinity temperature' is a crystallization temperature (°C), not a %
+    _Family("crystallinity_temperature", ("crystallinity temperature",),
+            "degC", "°C", 0.0, 500.0, "temperature"),
+    _Family("crystallinity", ("crystallinity", "degree of crystallization",
+                              "degree of crystallisation"),
+            "%", "%", 0.0, 100.0, "raw", si_factor=0.01, unit_map=_PERCENT_UNIT_MAP),
+    _Family("water_absorption", ("water absorption", "moisture absorption",
+                                 "water uptake", "moisture uptake"),
+            "%", "%", 0.0, 100.0, "raw", si_factor=0.01, unit_map=_PERCENT_UNIT_MAP),
+    _Family("poisson_ratio", ("poisson",),
+            "", "", -1.0, 2.0, "raw", si_factor=1.0, unit_map=_DIMENSIONLESS_UNIT_MAP),
+    _Family("friction_coefficient", ("coefficient of friction", "friction coefficient", "cof"),
+            "", "", 0.0, 2.0, "raw", si_factor=1.0, unit_map=_DIMENSIONLESS_UNIT_MAP),
+    # Use / processing temperatures (°C). After the specific temperature
+    # families below would be too late for 'softening'; none of these words
+    # occurs in their keywords.
+    _Family("other_temperature",
+            ("vicat", "softening temperature", "service temperature",
+             "temperature of usage", "use temperature", "operating temperature",
+             "nozzle temperature", "bed temperature", "mold temperature",
+             "mould temperature", "processing temperature", "consolidation temperature",
+             "printing temperature", "extrusion temperature"),
+            "degC", "°C", -100.0, 1000.0, "temperature"),
     _Family("tensile_modulus",
             ("tensile modulus", "modulus of elasticity", "young", "young's",
              "youngs", "elastic modulus"),
@@ -1342,9 +1469,19 @@ PROPERTY_FAMILIES: list[_Family] = [
              "strength"),
             "MPa", "MPa", 0.5, 10000.0, "physical"),
 ]
+_LINEAR_DENSITY_SHIELD_FAMILY = _Family("shield_per_linear_density", (), "", "", 0.0, 0.0,
+                                        "passthrough")
+
+
+# A value per linear density (yarn tenacity / modulus in cN/dtex, g/den) is a
+# specific quantity whatever its name says ('modulus of yarn').
+_PER_LINEAR_DENSITY_RE = re.compile(r"/\s*(?:d?tex|den(?:ier)?)\b|\bgpd\b|(?:d?tex|den)\s*-1\b",
+                                    re.IGNORECASE)
 
 
 def _match_family(prop: Property) -> Optional[_Family]:
+    if _PER_LINEAR_DENSITY_RE.search(prop.unit or ""):
+        return _LINEAR_DENSITY_SHIELD_FAMILY
     name = prop.property_name.lower()
     for fam in PROPERTY_FAMILIES:
         for kw in fam.keywords:
@@ -1369,6 +1506,9 @@ def _norm_unit_key(unit: str) -> str:
     u = unicodedata.normalize("NFKC", u).lower()
     u = u.replace("µ", "u").replace("μ", "u")
     u = u.replace("−", "-").replace("–", "-").replace("—", "-")
+    # A spaced inverse ('W m-1 K-1', 'µm m-1 K-1') must be split BEFORE the
+    # spaces go, or the letters run together ('umm-1' -> '/umm').
+    u = re.sub(r"(?<=\s)([a-z°]+)\^?-1\b", r"/\1", u)
     u = u.replace(" ", "").replace("(", "").replace(")", "")
     u = u.replace("**", "^").replace("×", "x").replace("*10", "x10").replace("e-06", "e-6")
     u = u.replace("·", "*")
@@ -1418,6 +1558,14 @@ def _preprocess_unit(unit: str) -> str:
     # (was a hardcoded list that missed 'mm2' — the standard European MPa
     # spelling 'N/mm2' failed to parse and landed in unit_review).
     u = _UNIT_POWER_RE.sub(r"**\1", u)
+    # stress intensity: 'MPa·√m', 'MPa m^1/2', 'MPa·m0.5' -> m**0.5 ('m**1/2'
+    # would parse as (m**1)/2)
+    u = re.sub(r"\*?\s*√\s*\(?m\)?", "*m**0.5", u)
+    u = re.sub(r"(?<=m)(?:\*\*)?\(?1/2\)?", "**0.5", u)
+    u = re.sub(r"(?<=m)0\.5\b", "**0.5", u)
+    # viscosity: 'Pa.s', 'Pas', 'Pa s', 'mPa.s'; 'cps' (centipoise)
+    u = re.sub(r"Pa\s*\.?\s*s\b", "Pa*s", u)
+    u = re.sub(r"\bcps\b", "cP", u, flags=re.IGNORECASE)
     return u
 
 
@@ -2031,6 +2179,7 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
                 if unit_problem:
                     raised.append("unit_review")
                     reasons.append(unit_problem)
+                reasons.extend(unit_notes(prop))
                 # plausibility_problem returns None when the unit cannot be
                 # converted, so it is safe to run next to a unit problem.
                 rng = plausibility_problem(prop)
@@ -2042,8 +2191,35 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
             prop.flag_reason = "; ".join(reasons)
             prop.evidence_level = level
             prop.verifier_version = VERIFIER_VERSION
+    _note_conflicts(extraction)
     verify_processes(extraction, norm_pages)
     return extraction
+
+
+def _note_conflicts(extraction: Extraction) -> None:
+    """Complaint C8 / plan 4.5: two different values for the same material,
+    property, test condition and processing route in ONE document. Both are
+    kept (either may be right); each gets a soft note so a reviewer or an
+    audit can find the pair. Compared in SI where the family converts (so
+    '100 MPa' and '14.5 ksi' agree), else as printed with the unit."""
+    groups: dict[tuple, list[tuple[Property, tuple]]] = {}
+    for material in extraction.materials:
+        mkey = material_key(material)
+        for prop in material.properties:
+            rep = _representative_value(prop)
+            if prop.status == "empty_value" or rep is None:
+                continue
+            value = (("si", float(f"{prop.value_si:.4g}")) if prop.value_si is not None
+                     else ("raw", _normalize_text(prop.unit), _num_key(rep)))
+            key = (mkey, _normalize_text(prop.property_name), _normalize_text(prop.test_condition),
+                   prop.process_id or "")
+            groups.setdefault(key, []).append((prop, value))
+    for items in groups.values():
+        distinct = {v for _, v in items}
+        if len(distinct) > 1:
+            note = f"note:conflict_in_document:{len(distinct)}_values"
+            for prop, _ in items:
+                prop.flag_reason = "; ".join(x for x in (prop.flag_reason, note) if x)
 
 
 # How much of the route's quote must be found. Like the value fallback above,

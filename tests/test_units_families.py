@@ -40,7 +40,7 @@ def _fam(name: str) -> str | None:
         # short tokens must match on token boundaries (was: 'tm' in 'ASTM',
         # 'tg' in 'outgassing')
         ("Dielectric constant (ASTM D150)", None),
-        ("Water absorption (ASTM D570)", None),
+        ("Water absorption (ASTM D570)", "water_absorption"),   # family since 6 Oct 2026
         ("Hardness (ASTM D2240)", None),
         ("Outgassing (TML)", None),
         ("Tg", "glass_transition"),
@@ -79,7 +79,7 @@ def _fam(name: str) -> str | None:
         ("Strain at break", "elongation"),
         ("Strain to failure", "elongation"),
         # unknown property: no family
-        ("Poisson ratio", None),
+        ("Poisson ratio", "poisson_ratio"),                 # family since 6 Oct 2026
     ],
 )
 def test_family_matching(name, family):
@@ -136,8 +136,10 @@ def test_family_matching(name, family):
         ("Dielectric strength", "20", "kV/mm", "kV/mm", None, None),
         ("Impact strength (Izod, notched)", "50", "kJ/m2", "kJ/m2", None, None),
         ("Tear strength", "50", "N/mm", "N/mm", None, None),
+        # Poisson ratio: dimensionless family since 6 Oct 2026
+        ("Poisson ratio", "0.3", "", "", 0.3, None),
         # unknown family: passthrough
-        ("Poisson ratio", "0.3", "", "", None, None),
+        ("Thickness", "2.1", "mm", "mm", None, None),
         # a property that used to false-hit 'tm' now passes through cleanly
         ("Dielectric constant (ASTM D150)", "3.2", "", "", None, None),
     ],

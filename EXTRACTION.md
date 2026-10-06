@@ -143,7 +143,32 @@ Families with plausibility ranges (canonical units): tensile/flexural/shear/
 storage modulus (GPa), tensile/flexural/compressive/shear strength (MPa), glass
 transition / melting / crystallization / decomposition / HDT (°C), CTE
 (ppm/°C), density (g/cm³), specific gravity (dimensionless), elongation (%).
-Properties outside these families are stored as-is with no range check.
+Added 6 Oct 2026 for the most frequent unmatched names in the 15 Sep export
+(plan 4.1/4.3): thermal conductivity (W/(m·K)), viscosity (Pa·s), fracture
+energy G (J/m²; interlaminar mode I/II, GIc) and stress intensity K
+(MPa·m^0.5; KIc) — a bare "fracture toughness" names neither and stays
+unchecked —, fiber volume fraction and void content (volume %; `wt%` is
+`unit_review`), crystallinity and water absorption (%), Poisson's ratio and
+friction coefficient (dimensionless), use/processing temperatures (Vicat,
+service, nozzle, mold … °C). With them the share of `ok` export rows that
+get no unit or range check fell from 59.9 % to 41.9 %. Properties outside
+the families are stored as-is with no range check.
+
+Shield families (passthrough, checked first; validation fix B7) keep a
+family keyword from catching another quantity: Weibull / specific / section
+modulus; areal / linear / crosslink / energy / current … density; melting and
+crystallization enthalpy, heat of fusion, crystallization kinetics, half-time
+and rates; strength retention, specific strength; any "change",
+"improvement factor" or "normalized" value; intrinsic / inherent / reduced
+viscosity. A unit per linear density (`cN/dtex`, `g/den`, `gpd`) is a
+specific quantity whatever the name says ("modulus of yarn").
+
+Soft notes (status unchanged, in `flag_reason`): `note:bare_unit_guess:<family>:x<factor>`
+when a unitless raw-family value was read by its magnitude (elongation 0.3 →
+30 %, Vf 0.55 → 55 %; complaint A11), and `note:conflict_in_document:<n>_values`
+on every row when one document gives different values for the same material,
+property, test condition and processing route (compared in SI where the
+family converts, so `100 MPa` and `14.5 ksi` agree; complaint C8).
 
 Matching rules (2026-08 fixes):
 
