@@ -70,9 +70,10 @@ PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
 # calls). Stamped on every row; bump on ANY change to how a status or an
 # evidence_level is decided, so rows checked under an older rule can be found
 # and re-verified. NULL on rows from before versioning.
-VERIFIER_VERSION = "5"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
+VERIFIER_VERSION = "6"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
                          # 4: shields + new checked families, bare-unit and conflict notes
                          # 5: decimal-comma pages read '1,601' as 1.601 too
+                         # 6: review fixes (value_num = parsed value, line-bound joins, short 3.00, ...)
 
 GEMINI_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -665,7 +666,10 @@ def _parse_extraction_json(resp: requests.Response) -> Optional[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-_EXPONENT_BASE_RE = re.compile(r"[x×*·]\s*10\s*$")
+# '... x 10' or a bare '10' ('10⁻⁶ K⁻¹', '10⁶ cycles'): a raised span after it
+# is an exponent. (A footnote on a value of 10 then reads '10^1' — the 10 is
+# still there.)
+_EXPONENT_BASE_RE = re.compile(r"(?:[x×*·]\s*10|(?<![\d.,])10)\s*$")
 
 
 def _raised(span: dict, base_size: float, base_y: float) -> bool:
@@ -1047,7 +1051,11 @@ def _prep_numeric_text(text: str) -> str:
     # typeset negatives and ranges with them, so without this a Tg of '−60 °C'
     # parses as +60 and '20−30' loses its range. Same folding as _normalize_text.
     s = s.replace("−", "-").replace("–", "-").replace("—", "-")
+    # '7.53 × 1013' (an exponent NFKC flattened) -> '7.53 × 10^13'
+    s = _FLAT_EXPONENT_RE.sub(r"\1 × 10^\2", s)
     s = _SCI_TIMES_RE.sub(lambda m: f"{m.group(1)}e{m.group(2) or m.group(3)}", s)
+    # '1 200' / '12 500.5': a space-grouped thousands number is one number
+    s = _SPACE_THOUSANDS_RE.sub(lambda m: m.group(0).replace(" ", ""), s)
     return _DECIMAL_COMMA_RE.sub(_decimal_comma, s)
 
 
@@ -1673,8 +1681,11 @@ def value_mismatch(prop: Property) -> Optional[str]:
     consumer read value_num. A model that prints '2410' and returns 2140 used to
     pass. Returns a reason, or None when the numbers agree.
 
-    Accepted: any number printed in value_raw, the parsed num/min/max, and a
-    value_num inside a printed range (a midpoint the model chose to give).
+    Accepted: the num/min/max that parse_value_raw reads (fix plan 1.1), and
+    a value_num inside a printed range (a midpoint the model chose to give).
+    NOT any number in the string: '2410 ± 30' with value_num 30, or '10-60'
+    with value_num -60 (a range dash read as a minus), are mismatches. Only
+    when the parser finds no value at all are the printed numbers used.
     """
     claimed = [(n, v) for n, v in (("value_num", prop.value_num),
                                    ("value_min", prop.value_min),
@@ -1682,7 +1693,7 @@ def value_mismatch(prop: Property) -> Optional[str]:
     if not claimed:
         return None
     num, lo, hi, _ = parse_value_raw(prop.value_raw)
-    printed = [x for x in (num, lo, hi) if x is not None] + value_numbers(prop.value_raw)
+    printed = [x for x in (num, lo, hi) if x is not None] or value_numbers(prop.value_raw)
     if not printed:
         return "value_mismatch:no_number_in_value_raw"
     for name, v in claimed:
@@ -1729,7 +1740,7 @@ _SUPERSCRIPT_CHARS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂
 _SUP_EXPONENT_RE = re.compile(r"([x×*·]\s*10)([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
 
 
-def _normalize_text(s: str) -> str:
+def _normalize_text(s: str, keep_newlines: bool = False) -> str:
     # A superscript after 'x 10' is an exponent ('3.1 × 10⁻⁸' -> '× 10^-8').
     s = _SUP_EXPONENT_RE.sub(lambda m: m.group(1) + "^" + m.group(2).translate(_SUP_TRANS), s)
     # Other superscript/subscript digits are footnote markers or degree signs
@@ -1738,7 +1749,10 @@ def _normalize_text(s: str) -> str:
     s = _SUPERSCRIPT_CHARS_RE.sub(" ", s)
     s = unicodedata.normalize("NFKC", s)
     s = s.replace("–", "-").replace("—", "-").replace("−", "-")
-    s = re.sub(r"\s+", " ", s)
+    # Every whitespace run becomes ONE character: a space, or (keep_newlines)
+    # a newline when the run held one — so both forms have the same length
+    # and positions in one are positions in the other.
+    s = re.sub(r"\s+", (lambda m: "\n" if "\n" in m.group(0) else " ") if keep_newlines else " ", s)
     return s.lower().strip()
 
 
@@ -1892,8 +1906,13 @@ def _num_key(v: float) -> float:
 def _sig_digits(text: str) -> int:
     """Digits as PRINTED (leading zeros included: '0.064' -> 4, '2.4' -> 2,
     '60e-6' -> 3). What makes a number match by chance is how few
-    characters it has, so '0.064' is as distinctive as '6.40'."""
-    return len(re.sub(r"\D", "", text))
+    characters it has, so '0.064' is as distinctive as '6.40'. Trailing
+    zeros of a fraction do not count: '3.00' matches any '3' (the '3' of
+    'ISO 527-3'), so it is as short as '3'."""
+    mant = re.split(r"[eE]", text)[0]
+    if re.search(r"[.,]\d*$", mant):
+        mant = mant.rstrip("0").rstrip(".,")
+    return len(re.sub(r"\D", "", mant)) + len(re.sub(r"\D", "", text[len(re.split(r"[eE]", text)[0]):]))
 
 
 def _sign_readings(text: str, start: int, v: float) -> tuple[float, ...]:
@@ -1915,13 +1934,20 @@ def _sign_readings(text: str, start: int, v: float) -> tuple[float, ...]:
     return (-v,)
 
 
-def _tokenize_numbers(text: str) -> list[_NumTok]:
+def _tokenize_numbers(text: str, layout: Optional[str] = None) -> list[_NumTok]:
+    """Numbers in `text` (_normalize_text output). `layout`, when given, is
+    the same text with line breaks kept (same length, see _normalize_text):
+    the readings that join digits across a space ('1 200', '71. 7') are only
+    taken within one line, so two table cells never merge into one number."""
+    layout = layout if layout is not None and len(layout) == len(text) else text
     toks: list[_NumTok] = []
     for m in _TOKEN_RE.finditer(text):
         kind, s = m.lastgroup, m.group(0)
+        start = m.start()
         if kind == "sci":
             p = _SCI_PARTS_RE.match(s)
-            vals = [float(p.group(1)) * 10 ** int(p.group(2))]
+            # via the float parser: '10^309' is inf, not an OverflowError
+            vals = [float(f"{p.group(1)}e{p.group(2)}")]
         elif kind == "thou":
             # '0,496' is a decimal comma, not thousands
             vals = [float(s.replace(",", "."))] if s.startswith("0") else [float(s.replace(",", ""))]
@@ -1929,11 +1955,13 @@ def _tokenize_numbers(text: str) -> list[_NumTok]:
             whole, frac = s.split(",")
             vals = [float(f"{whole}.{frac}")]
         else:
+            if kind == "num" and s.startswith(".") and start > 0 and text[start - 1].isalpha():
+                # 'fig.5', 'eq.3', 'no.2': the dot ends an abbreviation
+                s, start = s[1:], start + 1
             try:
                 vals = [float(s)]
             except ValueError:
                 continue
-        start = m.start()
         readings = tuple(r for v in vals for r in _sign_readings(text, start, v))
         glued = start > 0 and (text[start - 1].isalpha() or text[start - 1] == "^")
         if kind == "e" and glued:
@@ -1944,45 +1972,47 @@ def _tokenize_numbers(text: str) -> list[_NumTok]:
             for part in re.finditer(r"\d+", s):
                 toks.append(_NumTok((float(part.group(0)),), start + part.start(),
                                     start + part.end(), _sig_digits(part.group(0)), False, alt=True))
-    for m in _SPACE_THOUSANDS_RE.finditer(text):
+    for m in _SPACE_THOUSANDS_RE.finditer(layout):
         toks.append(_NumTok((float(m.group(0).replace(" ", "")),), m.start(), m.end(),
                             _sig_digits(m.group(0).replace(" ", "")), False, alt=True))
-    for m in _SPACED_DECIMAL_RE.finditer(text):
+    for m in _SPACED_DECIMAL_RE.finditer(layout):
         # '71. 7' — a text layer that put a space after the decimal point
         v = float(m.group(1) + "." + m.group(2))
         toks.append(_NumTok((v,), m.start(), m.end(), _sig_digits(m.group(0)), False, alt=True))
-    for m in _SCI_ALT_RE.finditer(text):
-        # 'm × 10^e' also as the model tends to copy it: the mantissa, and the
-        # exponent flattened by NFKC ('7.53 × 10¹³' -> '7.53 × 1013').
-        mant, exp = m.group(1), m.group(2)
-        toks.append(_NumTok((float(mant),), m.start(1), m.end(1), _sig_digits(mant), False, alt=True))
-        p10 = text.rfind("10", m.end(1), m.start(2))
-        toks.append(_NumTok((float("10" + exp),), p10, m.end(2),
-                            _sig_digits("10" + exp), False, alt=True))
     return toks
+
+
+# NFKC flattens '7.53 × 10¹³' to '7.53 × 1013', and the model copies that. In
+# a VALUE, a decimal mantissa times '10dd' is read as the exponent form (an
+# integer one, '2 × 100', stays a product).
+_FLAT_EXPONENT_RE = re.compile(r"(\d+\.\d+) ?× ?10(\d{1,3})(?!\d)")
 
 
 def _value_tokens(value_raw: str) -> list[_NumTok]:
     """The numbers of a printed value (unit powers like the 2 of 'kJ/m2' left out)."""
-    toks = _tokenize_numbers(_normalize_text(value_raw))
+    text = _FLAT_EXPONENT_RE.sub(r"\1 × 10^\2", _normalize_text(value_raw))
+    toks = _tokenize_numbers(text)
     # A thin-space thousands group in the value ('1 200') is ONE number: keep
     # it and drop the pieces it covers; other extra readings are page-side only.
-    groups = [t for t in toks if t.alt and " " in _normalize_text(value_raw)[t.start:t.end]]
+    groups = [t for t in toks if t.alt and " " in text[t.start:t.end]]
     out = [t for t in toks if not t.alt and not t.glued
            and not any(g.start <= t.start and t.end <= g.end for g in groups)]
     return sorted(out + groups, key=lambda t: t.start)
 
 
-_HYPHEN_BREAK_RE = re.compile(r"(?<=[a-z])- (?=[a-z])")
+# A hyphen between letters, spaced or not: dropped on BOTH sides of a quote
+# search, so a line-break hyphen ('compo- site') matches 'composite' and a
+# real one broken at a line end ('epoxy- based') still matches 'epoxy-based'.
+_LETTER_HYPHEN_RE = re.compile(r"(?<=[a-z]) ?- ?(?=[a-z])")
 
 
 def _compact(text: str) -> tuple[str, list[int]]:
-    """Text without whitespace and line-break hyphens ('compo- site'), with the
-    index in `text` of every kept character — so a quote broken across lines,
-    columns or table cells still matches, and the match maps back."""
+    """Text without whitespace and hyphens between letters, with the index in
+    `text` of every kept character — so a quote broken across lines, columns
+    or table cells still matches, and the match maps back."""
     drop = set()
-    for m in _HYPHEN_BREAK_RE.finditer(text):
-        drop.update((m.start(), m.start() + 1))
+    for m in _LETTER_HYPHEN_RE.finditer(text):
+        drop.update(range(m.start(), m.end()))
     keep = [i for i, ch in enumerate(text) if not ch.isspace() and i not in drop]
     return "".join(text[i] for i in keep), keep
 
@@ -1995,7 +2025,7 @@ class _PageIndex:
         self.text = _normalize_text(raw)
         self.chars = len(raw.strip())
         self.by_value: dict[float, list[_NumTok]] = {}
-        for t in _tokenize_numbers(self.text):
+        for t in _tokenize_numbers(self.text, _normalize_text(raw, keep_newlines=True)):
             for v in t.values:
                 self.by_value.setdefault(_num_key(v), []).append(t)
         if _UNAMBIGUOUS_DECIMAL_COMMA_RE.search(self.text):
@@ -2042,7 +2072,9 @@ def _has_context(prop: Property, text: str, start: int, end: int, window: int) -
     """Unit or a property-name word within `window` characters of [start, end)."""
     seg = text[max(0, start - window):end + window]
     unit = _normalize_text(prop.unit)
-    if unit and unit in seg:
+    # on word boundaries: unit 'h' must not count because "the" is nearby
+    if re.search(r"[a-z%°µ]", unit) and re.search(
+            r"(?<![a-z0-9])" + re.escape(unit) + r"(?![a-z0-9])", seg):
         return True
     return any(re.search(r"(?<![a-z])" + re.escape(w), seg) for w in _property_words(prop))
 

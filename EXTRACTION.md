@@ -251,14 +251,18 @@ whitespace, line breaks and line-break hyphens (`compo- site`), with `...`
 allowed to skip text. When the value lies inside the matched quote the row's
 evidence is `cited_page_in_quote`; on the cited page but outside (or with a
 quote that is not on the page — an invented one) it is `cited_page`. Both are
-`ok`: on the 565 rows of the 15 Sep export whose PDFs are on disk, 97.5 % of
-the rows the old rule accepted stay `ok`, but only 79.6 % reach
-`cited_page_in_quote` (plan threshold for making it the `ok` rule: 90 %), so
-the strict level is reported through `evidence_level`, not enforced. In the
-planted-error preview (`paper/differentiation_20261006/planted_errors.py`)
-the live check now catches a transposed digit 98 % (was 13 %), a decimal
-shift 97 % (23 %), a last digit ±1 93 % (9 %) and the right value on a wrong
-page 99 % (0 %). Binding errors (another number from the same quote, the
+`ok`: on the 565 rows of the 15 Sep export whose PDFs are on disk
+(verifier 6), 97.1 % of the rows the old rule accepted stay `ok`, but only
+80.4 % reach `cited_page_in_quote` (plan threshold for making it the `ok`
+rule: 90 %), so the strict level is reported through `evidence_level`, not
+enforced. In the planted-error preview
+(`paper/differentiation_20261006/planted_errors.py`) the live check now
+catches a transposed digit 98 % (was 13 %), a decimal shift 97 % (23 %), a
+last digit ±1 93 % (9 %) and the right value on a wrong page 100 % (0 %).
+Readings that join digits across a space (`1 200`, `71. 7`) are taken within
+one line only, so two table cells never merge into one number; a number
+like `3.00` counts as short (trailing zeros match anything); a bare mantissa
+(`7.53` of `7.53 × 10^13`) is not the number. Binding errors (another number from the same quote, the
 neighbouring table cell, another property's row) and unit swaps are still
 mostly missed: no string rule can see them (plan phase 8).
 

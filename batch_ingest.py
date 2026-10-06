@@ -503,14 +503,19 @@ _RECORDED_FAILURES = ("truncated", "empty_extraction")
 
 
 def failed_attempts(conn: sqlite3.Connection, sha1: str) -> tuple[int, str]:
-    """(attempts, reason) recorded for this PDF; (0, '') when none."""
-    r = conn.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = ?",
-                     (sha1,)).fetchone()
+    """(attempts, reason) recorded for this PDF; (0, '') when none — also on
+    a connection not built by init_db (no extraction_failures table)."""
+    try:
+        r = conn.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = ?",
+                         (sha1,)).fetchone()
+    except sqlite3.OperationalError:
+        return (0, "")
     return (int(r[0] or 0), r[1] or "") if r else (0, "")
 
 
 def record_failure(conn: sqlite3.Connection, pdf_path: Path, sha1: str, reason: str,
                    finish_reason: str = "", output_tokens: Optional[int] = None) -> None:
+    ensure_failures_table(conn)
     conn.execute(
         "INSERT INTO extraction_failures (pdf_sha1, pdf_filename, reason, attempts, "
         "finish_reason, output_tokens, last_attempt_at) VALUES (?, ?, ?, 1, ?, ?, datetime('now')) "
@@ -522,7 +527,10 @@ def record_failure(conn: sqlite3.Connection, pdf_path: Path, sha1: str, reason: 
 
 
 def clear_failure(conn: sqlite3.Connection, sha1: str) -> None:
-    conn.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = ?", (sha1,))
+    try:
+        conn.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = ?", (sha1,))
+    except sqlite3.OperationalError:
+        pass                                # no table: nothing recorded
 
 
 def _empty_result(pdf_path: Path, started: float, error: str) -> PdfResult:
@@ -922,7 +930,7 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
         if rid:
             try:
                 rid_int = int(float(rid))
-            except ValueError:
+            except (ValueError, OverflowError):     # '', 'abc', 'inf'
                 continue
             targets = fetch(f"SELECT {cols} FROM {qt} WHERE id = {ph} AND {open_rows}",
                             (rid_int,))
