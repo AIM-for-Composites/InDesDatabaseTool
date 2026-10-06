@@ -8,6 +8,9 @@ Usage:
     python -m eval --selfcheck           # offline: prove the scoring logic (no API)
     python -m eval --gold-check          # offline: every gold value/alias is in its PDF text
     python -m eval --link-check          # offline: figure-linkage recall on labeled gold values
+    python -m eval --ablation [--cached] # checks on vs off (eval/robustness.py; --cached: no call)
+    python -m eval --repeat 2            # live: read every gold PDF twice, count rows that differ
+    python -m eval --gold-dir eval/gold_gt ...   # the converted GT/ set (eval/gt_convert.py)
     python -m eval --canary              # live: canary documents vs the stored expectation (eval/canary.py)
     python -m eval --canary-record       # live: store the current canary result as the expectation
 
@@ -499,6 +502,13 @@ def main() -> int:
                     help="Offline: verify every gold value/alias is present in its PDF text")
     ap.add_argument("--link-check", action="store_true",
                     help="Offline: figure-linkage recall/false-links on gold figure_ref labels")
+    ap.add_argument("--gold-dir", type=Path, default=None,
+                    help="Gold folder (default eval/gold); eval/gold_gt holds the converted GT/ files")
+    ap.add_argument("--ablation", action="store_true",
+                    help="Checks on vs off on the gold cases (7.5; --cached: re-verify saved extractions, no call)")
+    ap.add_argument("--cached", action="store_true", help="with --ablation: use eval/last_run extractions")
+    ap.add_argument("--repeat", type=int, default=0,
+                    help="Read every gold PDF N times and count rows that differ (7.6; N calls per case)")
     ap.add_argument("--canary", action="store_true",
                     help="Live: re-extract the canary documents and compare with eval/canary_expected.json")
     ap.add_argument("--canary-record", action="store_true",
@@ -506,7 +516,14 @@ def main() -> int:
     ap.add_argument("--canary-margin", type=float, default=None,
                     help="Allowed drop in mean recall / value accuracy (ok share: twice this, either way)")
     args = ap.parse_args()
+    if args.gold_dir is not None:
+        global GOLD_DIR
+        GOLD_DIR = args.gold_dir.resolve()
 
+    if args.ablation or args.repeat:
+        from eval import robustness
+        return robustness.main("ablation" if args.ablation else "repeat", GOLD_DIR,
+                               cached=args.cached, n=args.repeat)
     if args.canary or args.canary_record:
         from eval import canary
         return canary.main(record=args.canary_record,
