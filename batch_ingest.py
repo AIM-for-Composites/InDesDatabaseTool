@@ -254,6 +254,13 @@ def _row_values(row: PropertyRow) -> tuple:
         "figure_link_signals": row.figure_link_signals or None,
         "image_url": row.image_url or None,
         "image": row.image or None,
+        # processing route (None when the document reports none for the row)
+        "process_type": row.process_type or None,
+        "process_name": row.process_name or None,
+        "process_conditions": row.process_conditions or None,
+        "process_quote": row.process_quote or None,
+        "process_page": row.process_page,
+        "process_status": row.process_status or None,
     }
     return tuple(mapping[c] for c in _INSERT_COLS)
 
@@ -755,6 +762,8 @@ _REVIEW_COLUMNS = [
     # never 'ok'); a reviewer opens the PNG behind figure_id and --promote is
     # how one gets blessed.
     "origin", "figure_id",
+    # processing route of the specimen, so a reviewer sees how it was made
+    "process_type", "process_conditions", "process_status",
 ]
 
 

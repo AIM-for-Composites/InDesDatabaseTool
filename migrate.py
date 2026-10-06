@@ -69,6 +69,18 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
     ("figure_link_signals", "TEXT"),
     ("image_url", "TEXT"),
     ("image", "BLOB"),
+    # Processing route per property (prompt 2.1, additive): how the specimen
+    # behind a value was made. process_type is normalized to
+    # extraction.PROCESS_TYPE_ENUM; name / conditions are as printed;
+    # process_quote + process_page are the sentence that names the route and
+    # process_status says how that sentence grounded in the PDF text. All
+    # NULL when the document reports no route (and on every pre-2.1 row).
+    ("process_type", "TEXT"),
+    ("process_name", "TEXT"),
+    ("process_conditions", "TEXT"),
+    ("process_quote", "TEXT"),
+    ("process_page", "INTEGER"),
+    ("process_status", "TEXT"),
 ]
 
 TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")

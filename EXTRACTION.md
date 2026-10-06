@@ -20,15 +20,26 @@ pdf_bytes
   └─ batch_ingest.export_review_queue()  review_queue.csv = SELECT WHERE status != 'ok'
 ```
 
-`PROMPT_VERSION` is currently **`"2.0"`** and is stored on every row. Bump it on
+`PROMPT_VERSION` is currently **`"2.1"`** (2.1 = processing route per property) and is stored on every row. Bump it on
 any prompt/schema change.
 
 ## Model JSON schema (`EXTRACTION_SCHEMA`)
 
-The model returns a **list of materials**, each with its own properties:
+The model returns the document's **processing routes** once, and a **list of
+materials**, each with its own properties; a property points at its route by id:
 
 ```jsonc
 {
+  "processes": [                          // optional; [] when none is stated
+    {
+      "process_id": "P1",
+      "process_type": "<enum>",           // see Processing route below
+      "process_name": "string",           // the route as the document names it
+      "process_conditions": "string",     // parameters as printed, '; '-joined
+      "source_quote": "string",           // verbatim sentence naming the route
+      "page": 0
+    }
+  ],
   "materials": [
     {
       "material_name": "string",
@@ -52,7 +63,8 @@ The model returns a **list of materials**, each with its own properties:
           "test_condition": "string",
           "comments": "string",
           "source_quote": "string",       // verbatim sentence/cell from the PDF
-          "page": 0                       // 1-based PDF page
+          "page": 0,                      // 1-based PDF page
+          "process_id": "P1"              // route of the specimen; '' if not stated
         }
       ]
     }
@@ -71,6 +83,47 @@ Descriptive, Composition/Reinforcement, Architecture/Structure` — aligned with
 the app repo's `page6.py` `PROPERTY_CATEGORIES`. Free-text drift (e.g.
 "Mechanical Properties", "Dielectric") is normalized to the enum on ingest by
 `_norm_section`.
+
+## Processing route per property (prompt 2.1)
+
+A composite's properties depend on how the part was made, so every property
+row carries the processing route of the specimen it was measured on.
+
+- **Model side.** Routes are listed once per document under `processes` and
+  referenced from each property by `process_id`, so the output grows by one
+  short field per property. The same route at different settings (two cooling
+  rates) is two routes. The prompt forbids guessing: no stated route (most
+  vendor datasheets, as-received constituents, values quoted from other
+  literature) means `process_id = ''`.
+- **`process_type` enum** (`PROCESS_TYPE_ENUM`): Injection molding ·
+  Compression molding / hot press · Autoclave · Out-of-autoclave (vacuum bag /
+  oven) · Automated fiber placement / tape laying · Thermoforming / stamp
+  forming · Filament winding · Pultrusion · Extrusion / compounding · Additive
+  manufacturing · Liquid molding (RTM / infusion) · Welding / joining · Fiber
+  spinning · Film / solution casting · Electrospinning · Heat treatment /
+  annealing · Other. Drift is normalized by `_norm_process_type` (from the
+  returned type, then from the printed name); the printed name is always kept
+  in `process_name`.
+- **Grounding** (`verify_processes`, run inside `verify_against_text`),
+  deterministic like the value check:
+
+  | `process_status` | Meaning |
+  |---|---|
+  | `grounded` | the quote naming the route is on the cited page and every number in `process_conditions` occurs in the PDF text (digit boundaries) |
+  | `grounded_off_page` | same, but the quote is on another page |
+  | `conditions_unverified` | quote found; a number in the conditions is not in the text |
+  | `ungrounded` | the quote is not in the PDF text |
+  | `unchecked` | no text layer to check against |
+  | *(NULL)* | no route reported for this row |
+
+  The route is context, not a value: its check never changes a row's `status`
+  or `flag_reason`. An unverified route stays attached and marked, not dropped.
+- **Not the same as** `test_condition` (the *test* condition, e.g. 23 °C, 50%
+  RH) or the `Processing` section (process settings a document reports as
+  values of their own); both are unchanged.
+- **Rows:** `process_type, process_name, process_conditions, process_quote,
+  process_page, process_status`. The dedup grain is unchanged, so re-ingesting
+  an already-stored PDF does not fill its old rows.
 
 ## Unit normalization (Task 3)
 
@@ -206,7 +259,10 @@ material_key, material_class, trade_grade, manufacturer, matrix, fiber,
 fiber_volume_fraction, value_raw, value_num, value_min, value_max, qualifier,
 unit_canonical, value_si, source_pdf, source_sha1, page, source_quote,
 status, flag_reason, model, prompt_version, extracted_at,
-origin ('text' | 'figure'), figure_id
+origin ('text' | 'figure'), figure_id,
+figure_ref, figure_link_score, figure_link_signals, image_url, image,
+process_type, process_name, process_conditions, process_quote, process_page,
+process_status
 ```
 
 Plus the `figures` provenance table (figure-mining phase; see FIGURES.md).
