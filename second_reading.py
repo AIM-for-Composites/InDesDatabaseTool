@@ -138,15 +138,25 @@ def run(conn, model: str, api_key: str, limit: int, apply: bool = False, pdf_dir
     with conn.cursor() as cur:
         cur.execute(TABLE_DDL)
     conn.commit()
+    # Only documents whose page text is at hand: otherwise the first `limit`
+    # weak rows of every run were the same old rows without text, and the
+    # day's budget was never spent (the Space has agent_doc_text only).
+    disk = reverify.pdfs_on_disk(pdf_dirs) if pdf_dirs else {}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('agent_doc_text')")
+        stored = []
+        if cur.fetchone()[0] is not None:
+            cur.execute("SELECT sha1 FROM agent_doc_text")
+            stored = [r[0] for r in cur.fetchall()]
+    readable = sorted(set(stored) | set(disk))
     targets = []
     for t in reverify.TABLES:
         have = reverify._columns(conn, t)
-        targets += [(t, have, r) for r in reverify.load_rows(conn, t, have) if is_weak(r)]
+        targets += [(t, have, r) for r in reverify.load_rows(conn, t, have, sha1s=readable) if is_weak(r)]
     targets.sort(key=lambda x: (x[2].get("source_sha1") or "", x[2].get("page") or 0))
     targets = targets[:max(0, limit)]
     sha1s = sorted({r["source_sha1"] for _, _, r in targets})
     texts = reverify.stored_texts(conn, sha1s)
-    disk = reverify.pdfs_on_disk(pdf_dirs) if pdf_dirs else {}
     history = apply and pg_mirror.history_table_exists(conn)
     out = {"targets": len(targets), "read": 0, "agree": 0, "disagree": 0, "not_found": 0, "no_text": 0,
            "tokens_in": 0, "tokens_out": 0, "model": model, "applied": apply}
@@ -173,8 +183,8 @@ def run(conn, model: str, api_key: str, limit: int, apply: bool = False, pdf_dir
                          json.dumps(reading), tin, tout))
             if apply:
                 where = ("id = %s" if "id" in have else "ctid = %s::tid") + \
-                        " AND COALESCE(source_sha1,'') = %s AND COALESCE(value_raw,'') = %s"
-                params = (r["_addr"], r.get("source_sha1") or "", r.get("value_raw") or "")
+                        f" AND {batch_ingest.grain_guard('%s')}"
+                params = (r["_addr"], *batch_ingest.grain_values(r))
                 if history:
                     def execute(sql, p):
                         cur.execute(sql, p)

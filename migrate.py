@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS row_history (
     table_name TEXT,
     source_sha1 TEXT,
     material_key TEXT,
+    section TEXT,
     property_name TEXT,
     test_condition TEXT,
     value_raw TEXT,
@@ -184,6 +185,9 @@ def ensure_history_table(conn: sqlite3.Connection) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_history'"
     ).fetchone() is not None
     conn.executescript(HISTORY_DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(row_history)")}
+    if "section" not in cols:                      # tables created before 'section' was kept
+        conn.execute("ALTER TABLE row_history ADD COLUMN section TEXT")
     return not existed
 
 

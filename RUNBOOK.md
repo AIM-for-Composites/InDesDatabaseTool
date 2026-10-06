@@ -154,6 +154,29 @@ Space side (update "i"):
    `git clone <space> rb && cd rb`, `git read-tree -u --reset <previous tag>`,
    `git commit -m "Roll back to <tag>" && git push origin HEAD:main`.
 
+Phase 7 (after the deploy; all against the shared database, DATABASE_URL / DB_*):
+
+9. `python reverify.py --count` (7.1: documents by where their page text comes from), then
+   `python reverify.py --report reverify_out` (7.2: old -> new status, nothing written; the plan expects 6-7 % of
+   `ok` rows to leave `ok`). Read `reverify_out/summary.json` and `changed_rows.csv`, then
+   `python reverify.py --apply --report reverify_out`. No Gemini call. Rows a person decided, figure rows and
+   rejected rows are never touched; documents without page text keep their old verdict (empty verifier_version).
+10. Undo any batch of changes: `python undo_changes.py list --kind "reverify v6"` and
+    `python undo_changes.py undo --kind "reverify v6" --apply` (also `--since/--until/--by`; review decisions and
+    second readings are recorded the same way, in `row_history`).
+11. Audit (7.3 / 7.7): `python audit.py sample --out audit_<date>` writes `reviewer_A.csv` / `reviewer_B.csv`
+    (about 300 rows each, 50 shared); both reviewers fill in `verdict`; then `python audit.py score audit_<date>`
+    for the precision of `ok` rows with its interval, the binding share of the errors and kappa.
+12. Gold with page and quote (7.4): `python -m eval.gt_convert` (already run: `eval/gold_gt/`, 463 of 672 values
+    located; the 120 ambiguous ones list candidate pages in their JSON for a person to settle).
+    `python -m eval --gold-dir eval/gold_gt --gold-check` checks them.
+13. With the key: `python -m eval --ablation` (7.5, checks on vs off; `--cached` re-runs offline later),
+    `python -m eval --repeat 2` (7.6, rows that change between two reads).
+14. Second reading (6.12) — measure before switching it on:
+    `python -m eval --second-reading --model <stable second model>`; if 'agree' is right often enough to be
+    worth its tokens, set the Space variables `AGENT_GEMINI_FALLBACK_MODEL` and `AGENT_SECOND_READING_PER_DAY`
+    (or run `python second_reading.py --model <m> --limit 50 [--apply]` by hand).
+
 ## What only you can do (needs consoles / the InDeS repo)
 
 P0.1–P0.2, P1.4–P1.8, P2.9–P2.11 are in the InDeS repo or provider consoles and

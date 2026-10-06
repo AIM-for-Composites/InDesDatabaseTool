@@ -318,7 +318,9 @@ def test_promote_without_id_column_uses_a_guarded_ctid(tmp_path):
     conn.review_targets = [("(3,7)", "Mechanical", "Tensile strength", "MPa")]
     pg_mirror.promote_review_queue(conn, p, reviewer="mathias")
     (sel, sel_p), = [(s, pr) for s, pr in conn.executed if "SELECT ctid::text, section" in s]
+    # the whole dedup grain + origin guards the ctid (a ctid can pass to a sibling row)
     assert "WHERE ctid = %s::tid" in sel and "COALESCE(source_sha1,'')=%s" in sel
-    assert sel_p[:4] == ("(3,7)", "s" * 40, "Tensile strength", "4900")
+    assert "COALESCE(material_key,'')=%s" in sel and "COALESCE(origin,'text')=%s" in sel
+    assert sel_p[:8] == ("(3,7)", "s" * 40, "", "", "Tensile strength", "", "4900", "text")
     (upd, upd_p), = [(s, pr) for s, pr in conn.executed if s.startswith('UPDATE "Fibers"')]
     assert upd.endswith("WHERE ctid = %s::tid") and upd_p[-1] == "(3,7)" and "rejected" in upd_p

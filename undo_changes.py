@@ -31,7 +31,7 @@ from typing import Optional
 
 import batch_ingest
 
-GRAIN = ("source_sha1", "material_key", "property_name", "test_condition", "value_raw", "origin")
+GRAIN = ("source_sha1", "material_key", "section", "property_name", "test_condition", "value_raw", "origin")
 
 
 def _filters(args) -> tuple[str, list]:
@@ -60,12 +60,34 @@ def select_changes(conn, where: str, params: list) -> list[dict]:
         return [dict(zip(names, r)) for r in cur.fetchall()]
 
 
+def _row_key(c: dict) -> tuple:
+    return (c["table_name"], *(c.get(g) or "" for g in GRAIN))
+
+
+def changed_again(conn, changes: list[dict]) -> set:
+    """Rows (by _row_key) with a newer, not-undone change outside the
+    selection: restoring them would also erase that later change (a
+    reviewer's decision after a re-verification, say)."""
+    selected = {c["id"] for c in changes}
+    newest = {}
+    for c in changes:
+        newest[_row_key(c)] = max(newest.get(_row_key(c), 0), c["id"])
+    out = set()
+    with conn.cursor() as cur:
+        for key, last in newest.items():
+            cur.execute("SELECT id FROM row_history WHERE undone_at IS NULL AND id > %s AND table_name = %s AND "
+                        + " AND ".join(f"COALESCE({g}, '') = %s" for g in GRAIN), (last, *key))
+            if any(r[0] not in selected for r in cur.fetchall()):
+                out.add(key)
+    return out
+
+
 def earliest_per_row(changes: list[dict]) -> list[dict]:
     """One entry per row: the earliest selected change (its old values are
     the state before the whole selection)."""
     seen, out = set(), []
     for c in changes:
-        k = (c["table_name"], *(c[g] or "" for g in GRAIN))
+        k = _row_key(c)
         if k not in seen:
             seen.add(k)
             out.append(c)
@@ -104,6 +126,8 @@ def main(argv=None) -> int:
     ap.add_argument("--by")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--as", dest="who", default="undo_changes.py", help="recorded as changed_by of the undo")
+    ap.add_argument("--force", action="store_true",
+                    help="also restore rows that were changed again after the selection (that change is lost)")
     args = ap.parse_args(argv)
     if args.cmd == "undo" and not (args.since or args.until or args.kind or args.by):
         print("undo needs at least one filter (--since / --until / --kind / --by)", file=sys.stderr)
@@ -126,12 +150,20 @@ def main(argv=None) -> int:
         if not args.apply:
             print("dry run: --apply restores the values from before the earliest selected change of each row")
             return 0
+        later = changed_again(conn, changes)
+        if later and not args.force:
+            print(f"{len(later)} row(s) were changed again after the selected change(s) and are left as they "
+                  f"are (--force restores them too, losing that later change):")
+            for k in sorted(later)[:20]:
+                print(f"  {k[0]}: {k[4]} = {k[6]} ({k[1][:12]})")
+        rows = [c for c in rows if args.force or _row_key(c) not in later]
+        done = [c for c in changes if args.force or _row_key(c) not in later]
         restored = sum(restore(conn, c, args.who) for c in rows)
         with conn.cursor() as cur:
             cur.execute("UPDATE row_history SET undone_at = now() WHERE id = ANY(%s)",
-                        ([c["id"] for c in changes],))
+                        ([c["id"] for c in done],))
         conn.commit()
-        print(f"restored {restored} row(s); {len(changes)} change(s) marked undone")
+        print(f"restored {restored} row(s); {len(done)} change(s) marked undone")
         return 0
     finally:
         conn.close()

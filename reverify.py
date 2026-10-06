@@ -53,7 +53,10 @@ DEFAULT_PDF_DIRS = ("Papers", "crawl_out/pdfs")
 ROW_COLS = ("source_sha1", "source_pdf", "material_name", "material_key", "material_class", "section",
             "property_name", "value_raw", "value_num", "value_min", "value_max", "qualifier", "unit",
             "test_condition", "comments", "source_quote", "page", "status", "flag_reason",
-            "evidence_level", "verifier_version", "origin", "review_action", "unit_canonical", "value_si")
+            "evidence_level", "verifier_version", "origin", "review_action", "unit_canonical", "value_si",
+            "trade_grade", "process_type", "process_name", "process_conditions")
+# notes other tools append to flag_reason; a re-verification keeps them
+KEPT_NOTES = ("second_reading:",)
 NUMERIC = ("value_num", "value_min", "value_max")
 DOC_TEXT_CODEC = "zlib-json-v1"
 
@@ -99,7 +102,12 @@ def reverify_document(rows: list[dict], page_texts: list[str]) -> list[dict]:
         key = r.get("material_key") or r.get("material_name") or ""
         m = by_mat.get(key)
         if m is None:
-            m = E.Material(material_name=r.get("material_name") or key,
+            # name and grade from the stored key, so extraction.material_key()
+            # gives that key back: two grades of one name stay two materials
+            # for the cross-row conflict notes, as at ingest
+            name, _, grade = key.partition("|")
+            m = E.Material(material_name=name or (r.get("material_name") or ""),
+                           trade_grade=grade or (r.get("trade_grade") or ""),
                            material_class=r.get("material_class") or "")
             by_mat[key] = m
         p = E.Property(section=r.get("section") or "", property_name=r.get("property_name") or "",
@@ -107,13 +115,22 @@ def reverify_document(rows: list[dict], page_texts: list[str]) -> list[dict]:
                        value_num=_f(r.get("value_num")), value_min=_f(r.get("value_min")),
                        value_max=_f(r.get("value_max")), qualifier=r.get("qualifier") or "",
                        test_condition=r.get("test_condition") or "", comments=r.get("comments") or "",
-                       source_quote=r.get("source_quote") or "", page=_i(r.get("page")))
+                       source_quote=r.get("source_quote") or "", page=_i(r.get("page")),
+                       # the stored route stands in for the process_id of the reply
+                       process_id="|".join(str(r.get(k) or "") for k in
+                                           ("process_type", "process_name", "process_conditions")).strip("|"))
         m.properties.append(p)
         props.append(p)
     E.verify_against_text(E.Extraction(materials=list(by_mat.values())), page_texts)
-    return [{"status": p.status, "flag_reason": p.flag_reason, "evidence_level": p.evidence_level,
-             "verifier_version": p.verifier_version or E.VERIFIER_VERSION,
-             "unit_canonical": p.unit_canonical, "value_si": p.value_si} for p in props]
+    out = []
+    for r, p in zip(rows, props):
+        kept = [x.strip() for x in (r.get("flag_reason") or "").split(";")
+                if x.strip().startswith(KEPT_NOTES)]
+        out.append({"status": p.status, "flag_reason": "; ".join([x for x in [p.flag_reason] if x] + kept),
+                    "evidence_level": p.evidence_level,
+                    "verifier_version": p.verifier_version or E.VERIFIER_VERSION,
+                    "unit_canonical": p.unit_canonical, "value_si": p.value_si})
+    return out
 
 
 def summarize(changes: Iterable[tuple[str, dict, dict]], doc_counts: dict) -> dict:
@@ -148,13 +165,17 @@ def _columns(conn, table: str) -> set:
         return {r[0] for r in cur.fetchall()}
 
 
-def load_rows(conn, table: str, have: set) -> list[dict]:
+def load_rows(conn, table: str, have: set, sha1s: Optional[list] = None) -> list[dict]:
+    """Rows with a source_sha1 (only those of `sha1s` when given)."""
     if "source_sha1" not in have:
         return []
     addr = "id::text" if "id" in have else "ctid::text"
     sel = [f"{addr} AS _addr"] + [(c if c in have else f"NULL AS {c}") for c in ROW_COLS]
     with conn.cursor() as cur:
-        cur.execute(f'SELECT {", ".join(sel)} FROM "{table}" WHERE COALESCE(source_sha1, \'\') <> \'\'')
+        if sha1s is not None:
+            cur.execute(f'SELECT {", ".join(sel)} FROM "{table}" WHERE source_sha1 = ANY(%s)', (list(sha1s),))
+        else:
+            cur.execute(f'SELECT {", ".join(sel)} FROM "{table}" WHERE COALESCE(source_sha1, \'\') <> \'\'')
         names = [d[0] for d in cur.description]
         return [dict(zip(names, r)) for r in cur.fetchall()]
 
@@ -185,15 +206,12 @@ def write_verdict(conn, table: str, have: set, row: dict, new: dict, history: bo
     row_history first (fix plan 6.14: undo_changes.py --kind 'reverify v<N>')."""
     sets = {k: new[k] for k in ("status", "flag_reason", "evidence_level", "verifier_version",
                                 "unit_canonical", "value_si") if k in have}
-    where = ("id = %s" if "id" in have else "ctid = %s::tid") + (
-        " AND COALESCE(source_sha1,'') = %s AND COALESCE(property_name,'') = %s"
-        " AND COALESCE(value_raw,'') = %s AND review_action IS NULL")
-    params = (row["_addr"], row.get("source_sha1") or "", row.get("property_name") or "",
-              row.get("value_raw") or "")
+    import batch_ingest
+    where = ("id = %s" if "id" in have else "ctid = %s::tid") + \
+        f" AND {batch_ingest.grain_guard('%s')} AND review_action IS NULL"
+    params = (row["_addr"], *batch_ingest.grain_values(row))
     with conn.cursor() as cur:
         if history:
-            import batch_ingest
-
             def execute(sql, p):
                 cur.execute(sql, p)
                 return cur.rowcount

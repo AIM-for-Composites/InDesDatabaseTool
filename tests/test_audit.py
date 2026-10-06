@@ -80,3 +80,22 @@ def test_sample_fill_score_round_trip(tmp_path):
     assert s["kappa_overlap"] is not None and s["overlap_pairs"] == 50
     # a disagreement counts with the stricter verdict
     assert all(d["A"] != d["B"] for d in s["disagreements"])
+
+
+def test_a_definite_error_beats_unsure(tmp_path):
+    rows = [{"_table": "Polymers", "_addr": f"({i},1)", "status": "ok", "evidence_level": "cited_page",
+             "origin": "text"} for i in range(4)]
+    drawn = audit.draw(rows, 4, 0, 0, 1, seed=2)
+    audit.write_sample(tmp_path, drawn, overlap=4, seed=2, figure_ids={})
+    for name, verdict in (("reviewer_A.csv", "unsure"), ("reviewer_B.csv", "wrong_value")):
+        p = tmp_path / name
+        with p.open(encoding="utf-8-sig") as fh:
+            rs = list(csv.DictReader(fh))
+        for r in rs:
+            r["verdict"] = verdict
+        with p.open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rs[0].keys()))
+            w.writeheader()
+            w.writerows(rs)
+    s = audit.score(tmp_path)
+    assert s["ok"]["errors"] == {"wrong_value": 4} and s["ok"]["overall"]["precision"] == 0.0

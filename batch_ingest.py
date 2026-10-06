@@ -932,8 +932,24 @@ def _recheck_corrected(section: str, property_name: str, unit: str,
 # Columns whose previous values go to row_history before a row is changed
 # in place (fix plan 6.14).
 HISTORY_COLS = ("status", "flag_reason", "evidence_level", "verifier_version", "value",
-                "value_num", "value_min", "value_max", "value_si", "unit_canonical",
+                "value_num", "value_min", "value_max", "qualifier", "value_si", "unit_canonical",
                 "review_action", "value_corrected", "reviewed_by", "reviewed_at")
+
+
+def grain_guard(ph: str) -> str:
+    """SQL that pins a row to its whole dedup grain (+ origin). Used with a
+    ctid, which a different row can take over after an update and a page
+    prune: the address alone could hit a sibling row of the same PDF."""
+    return (f"COALESCE(source_sha1,'')={ph} AND COALESCE(material_key,'')={ph} "
+            f"AND COALESCE(section,'')={ph} AND COALESCE(property_name,'')={ph} "
+            f"AND COALESCE(test_condition,'')={ph} AND COALESCE(value_raw,'')={ph} "
+            f"AND COALESCE(origin,'text')={ph}")
+
+
+def grain_values(r: dict) -> tuple:
+    return ((r.get("source_sha1") or "").strip(), r.get("material_key") or "", r.get("section") or "",
+            r.get("property_name") or "", r.get("test_condition") or "", r.get("value_raw") or "",
+            (r.get("origin") or "text").strip() or "text")
 
 
 def record_history(execute, ph: str, quote, json_fn: str, table: str, where_sql: str,
@@ -943,9 +959,9 @@ def record_history(execute, ph: str, quote, json_fn: str, table: str, where_sql:
     `json_fn` = jsonb_build_object (Postgres) or json_object (SQLite)."""
     pairs = ", ".join(f"'{c}', {c}" for c in HISTORY_COLS)
     return execute(
-        "INSERT INTO row_history (table_name, source_sha1, material_key, property_name, "
+        "INSERT INTO row_history (table_name, source_sha1, material_key, section, property_name, "
         "test_condition, value_raw, origin, change_kind, changed_by, old_values) "
-        f"SELECT {ph}, source_sha1, material_key, property_name, test_condition, value_raw, "
+        f"SELECT {ph}, source_sha1, material_key, section, property_name, test_condition, value_raw, "
         f"COALESCE(origin, 'text'), {ph}, {ph}, {json_fn}({pairs}) FROM {quote(table)} WHERE {where_sql}",
         (table, kind, by, *where_params))
 
@@ -962,8 +978,9 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
 
     `id_col(table)` names the row address: 'id', or 'ctid' for a Postgres
     table without an id column (the team's shared schema). A ctid is only
-    trusted when the row there still has the CSV's source_sha1,
-    property_name and value_raw (a ctid moves when a row is updated);
+    trusted when the row there still has the CSV's whole dedup grain
+    (source_sha1, material_key, section, property_name, test_condition,
+    value_raw, origin) — a ctid moves when a row is updated;
     otherwise the dedup-grain match below is used.
 
     A row is found by (table_name, id) — a CSV from before the id column
@@ -1009,11 +1026,8 @@ def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: s
         targets = []
         if rid and by_ctid:
             targets = fetch(
-                f"SELECT {cols} FROM {qt} WHERE {where_id} "
-                f"  AND COALESCE(source_sha1,'')={ph} AND COALESCE(property_name,'')={ph} "
-                f"  AND COALESCE(value_raw,'')={ph} AND {open_rows}",
-                (rid, (r.get("source_sha1") or "").strip(), r.get("property_name") or "",
-                 r.get("value_raw") or ""))
+                f"SELECT {cols} FROM {qt} WHERE {where_id} AND {grain_guard(ph)} AND {open_rows}",
+                (rid, *grain_values(r)))
         elif rid:
             try:
                 rid_int = int(float(rid))

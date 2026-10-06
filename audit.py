@@ -152,6 +152,22 @@ def assign(ids: list[str], overlap: int, rng: random.Random) -> tuple[list[str],
 # sample
 # ---------------------------------------------------------------------------
 
+def outside_population(conn) -> dict:
+    """Rows the sample cannot reach: no source_sha1 (rows from before the
+    pipeline's provenance columns). The precision speaks for the rest."""
+    import reverify
+    out = {}
+    for t in reverify.TABLES:
+        have = reverify._columns(conn, t)
+        if not have:
+            continue
+        with conn.cursor() as cur:
+            cur.execute(f'SELECT count(*) FROM "{t}"' + (" WHERE COALESCE(source_sha1, '') = ''"
+                                                          if "source_sha1" in have else ""))
+            out[t] = int(cur.fetchone()[0])
+    return out
+
+
 def _rows(conn) -> list[dict]:
     import reverify
     out = []
@@ -197,7 +213,8 @@ def draw(rows: list[dict], n_ok: int, n_flagged: int, n_fig: int, min_per: int, 
     return {"picked": picked, "sizes": sizes}
 
 
-def write_sample(out: Path, drawn: dict, overlap: int, seed: int, figure_ids: dict) -> dict:
+def write_sample(out: Path, drawn: dict, overlap: int, seed: int, figure_ids: dict,
+                 outside: Optional[dict] = None) -> dict:
     import extraction as E
     out.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed + 1)
@@ -231,7 +248,10 @@ def write_sample(out: Path, drawn: dict, overlap: int, seed: int, figure_ids: di
             w.writerow({**k, "overlap": k["sample_id"] in both})
     manifest = {"seed": seed, "verifier_version": E.VERIFIER_VERSION, "population": drawn["sizes"],
                 "sample": dict(Counter(k["kind"] for k in key)), "overlap": len(both),
-                "verdicts": list(VERDICTS)}
+                "verdicts": list(VERDICTS),
+                "outside_population": outside or {},
+                "note": "rows without source_sha1 (outside_population) cannot be sampled; the precision "
+                        "describes the rows with provenance only"}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
     return manifest
 
@@ -262,8 +282,11 @@ def score(folder: Path) -> dict:
                 pairs.append((vs[0] == "correct", vs[1] == "correct"))
             if vs[0] != vs[1]:
                 disagree.append({"sample_id": sid, "A": vs[0], "B": vs[1]})
-            # disagreement: the stricter verdict counts (a row is correct only if both say so)
-            final[sid] = vs[0] if vs[0] == vs[1] else next((v for v in vs if v != "correct"), vs[0])
+            # disagreement: the stricter verdict counts (a row is correct only if both say so), and
+            # a definite error beats 'unsure' (else the error would leave the precision)
+            definite = [v for v in vs if v not in ("correct", "unsure")]
+            final[sid] = vs[0] if vs[0] == vs[1] else (definite[0] if definite
+                                                        else next(v for v in vs if v != "correct"))
         elif vs:
             final[sid] = vs[0]
     out: dict = {"judged": len(final), "missing": len(key) - len(final), "invalid_verdicts": bad,
@@ -322,6 +345,7 @@ def main(argv=None) -> int:
     conn = pg_mirror.connect_from_env()
     try:
         rows = _rows(conn)
+        outside = outside_population(conn)
         import reverify
         fig = {}
         for t in reverify.TABLES:
@@ -329,7 +353,7 @@ def main(argv=None) -> int:
     finally:
         conn.close()
     drawn = draw(rows, args.ok, args.flagged, args.figures, args.min_stratum, args.seed)
-    m = write_sample(args.out, drawn, args.overlap, args.seed, fig)
+    m = write_sample(args.out, drawn, args.overlap, args.seed, fig, outside)
     print(f"sample {m['sample']} with {m['overlap']} overlap rows -> {args.out}/reviewer_A.csv, reviewer_B.csv")
     print("population per stratum:", json.dumps(m["population"]))
     return 0

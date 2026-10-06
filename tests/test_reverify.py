@@ -61,3 +61,22 @@ def test_rows_are_grouped_by_material_so_conflict_notes_still_work():
              source_quote="Tensile modulus 135 GPa")
     va, vb = reverify.reverify_document([a, b], [PAGE])
     assert "conflict" in (va["flag_reason"] + vb["flag_reason"]).lower()
+
+
+def test_second_reading_notes_survive_a_reverification():
+    r = _row(property_name="Tensile strength", value_raw="2410", value_num=2410,
+             source_quote="Tensile strength 2410 MPa (ISO 527)",
+             flag_reason="old reason; second_reading:agree:gemini-x")
+    (v,) = reverify.reverify_document([r], [PAGE])
+    assert "second_reading:agree:gemini-x" in v["flag_reason"]
+    assert "old reason" not in v["flag_reason"]
+
+
+def test_two_grades_of_one_name_are_not_a_conflict():
+    page = "PEEK 150G tensile strength 98 MPa\nPEEK 450G tensile strength 100 MPa\n"
+    a = _row(material_name="PEEK", material_key="peek|150g", property_name="Tensile strength", value_raw="98",
+             value_num=98, source_quote="PEEK 150G tensile strength 98 MPa")
+    b = _row(material_name="PEEK", material_key="peek|450g", property_name="Tensile strength", value_raw="100",
+             value_num=100, source_quote="PEEK 450G tensile strength 100 MPa")
+    va, vb = reverify.reverify_document([a, b], [page])
+    assert "conflict" not in va["flag_reason"] and "conflict" not in vb["flag_reason"]
