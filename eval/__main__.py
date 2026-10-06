@@ -509,6 +509,9 @@ def main() -> int:
     ap.add_argument("--cached", action="store_true", help="with --ablation: use eval/last_run extractions")
     ap.add_argument("--repeat", type=int, default=0,
                     help="Read every gold PDF N times and count rows that differ (7.6; N calls per case)")
+    ap.add_argument("--second-reading", action="store_true",
+                    help="Second reading of weak rows on the gold cases (6.12; needs --model, one call per row)")
+    ap.add_argument("--model", default="", help="with --second-reading: the second model")
     ap.add_argument("--canary", action="store_true",
                     help="Live: re-extract the canary documents and compare with eval/canary_expected.json")
     ap.add_argument("--canary-record", action="store_true",
@@ -520,10 +523,10 @@ def main() -> int:
         global GOLD_DIR
         GOLD_DIR = args.gold_dir.resolve()
 
-    if args.ablation or args.repeat:
+    if args.ablation or args.repeat or args.second_reading:
         from eval import robustness
-        return robustness.main("ablation" if args.ablation else "repeat", GOLD_DIR,
-                               cached=args.cached, n=args.repeat)
+        kind = "ablation" if args.ablation else "second_reading" if args.second_reading else "repeat"
+        return robustness.main(kind, GOLD_DIR, cached=args.cached, n=args.repeat, model=args.model)
     if args.canary or args.canary_record:
         from eval import canary
         return canary.main(record=args.canary_record,

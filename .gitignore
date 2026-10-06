@@ -53,5 +53,6 @@ lu*.tmp
 # reports written by `python -m eval --ablation / --repeat` (results of a run, not sources)
 eval/ablation_report.json
 eval/repeat_report.json
+eval/second_reading_report.json
 # converted hand-labelled ground truth (GT/ -> eval/gold_gt): kept off the public branch
 eval/gold_gt/

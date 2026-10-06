@@ -130,11 +130,73 @@ def repeat(gold_dir: Path, n: int, extract: Optional[Callable] = None, api_key: 
             round(sum(c["unstable_share"] for c in per) / len(per), 4) if per else 0.0}
 
 
-def main(kind: str, gold_dir: Path, cached: bool = False, n: int = 2) -> int:
+def _gold_verdict(gold: dict, mat: E.Material, prop: E.Property) -> Optional[bool]:
+    """Is this row right by the gold file? None when the gold does not cover it."""
+    for gm in gold.get("materials", []):
+        if not scoring._material_matches(mat, gm):
+            continue
+        for gp in gm.get("properties", []):
+            if scoring._property_matches(prop, gp):
+                return scoring._value_within_tol(prop, gp)
+    return None
+
+
+def second_reading_eval(gold_dir: Path, model: str, api_key: str = "", cached: bool = False,
+                        extract: Optional[Callable] = None, request: Optional[Callable] = None) -> dict:
+    """6.12, measured before it is switched on: the weak rows of every gold
+    case get a second reading; how often does 'agree' mean right and
+    'disagree' mean wrong (by the gold file), and what does it cost?"""
+    import second_reading as SR
+    extract = extract or E.extract_from_pdf
+    tally: dict = {"weak_rows": 0, "agree": [0, 0, 0], "disagree": [0, 0, 0], "not_found": [0, 0, 0],
+                   "tokens_in": 0, "tokens_out": 0}         # per verdict: [gold right, gold wrong, not in gold]
+    for g in _cases(gold_dir):
+        pdf = (gold_dir / g["pdf"]).read_bytes()
+        cache = LAST_RUN / f"{Path(g['pdf']).stem}.extraction.json"
+        ext = (_ext_from_json(json.loads(cache.read_text(encoding="utf-8"))) if cached and cache.exists()
+               else extract(pdf, Path(g["pdf"]).name, api_key))
+        pages = E.pdf_page_texts(pdf)
+        E.verify_against_text(ext, pages)
+        for m in ext.materials:
+            for p in m.properties:
+                row = {"origin": "text", "status": p.status, "evidence_level": p.evidence_level,
+                       "source_quote": p.source_quote, "page": p.page, "flag_reason": p.flag_reason,
+                       "property_name": p.property_name, "material_name": m.material_name,
+                       "test_condition": p.test_condition, "value_raw": p.value_raw, "unit": p.unit}
+                if not SR.is_weak(row) or not (1 <= int(p.page) <= len(pages)):
+                    continue
+                tally["weak_rows"] += 1
+                reading, tin, tout = SR.read_one(pages[int(p.page) - 1], row, model, api_key, request)
+                tally["tokens_in"] += tin
+                tally["tokens_out"] += tout
+                truth = _gold_verdict(g, m, p)
+                tally[SR.compare(row, reading)][0 if truth is True else 1 if truth is False else 2] += 1
+    ag, dis = tally["agree"], tally["disagree"]
+    tally["agree_right_share"] = round(ag[0] / (ag[0] + ag[1]), 4) if ag[0] + ag[1] else None
+    tally["disagree_wrong_share"] = round(dis[1] / (dis[0] + dis[1]), 4) if dis[0] + dis[1] else None
+    tally["model"] = model
+    return tally
+
+
+def main(kind: str, gold_dir: Path, cached: bool = False, n: int = 2, model: str = "") -> int:
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-    if not api_key and not (kind == "ablation" and cached):
+    if not api_key and not (kind == "ablation" and cached) and kind != "second_reading":
         print("GEMINI_API_KEY is not set (only --ablation --cached runs without it).", file=sys.stderr)
         return 2
+    if kind == "second_reading":
+        if not api_key or not model:
+            print("--second-reading needs GEMINI_API_KEY and --model", file=sys.stderr)
+            return 2
+        out = second_reading_eval(gold_dir, model, api_key, cached=cached)
+        path = Path(__file__).parent / "second_reading_report.json"
+        print(f"weak rows {out['weak_rows']} on the gold cases, model {model}; verdicts as "
+              f"[right by gold, wrong by gold, not in gold]: agree {out['agree']}, disagree {out['disagree']}, "
+              f"not found {out['not_found']}")
+        print(f"'agree' was right {out['agree_right_share']}; 'disagree' caught a wrong row "
+              f"{out['disagree_wrong_share']}; tokens {out['tokens_in']:,} in / {out['tokens_out']:,} out")
+        path.write_text(json.dumps(out, indent=1, default=str))
+        print(f"report: {path}")
+        return 0
     if kind == "ablation":
         out = ablation(gold_dir, cached, api_key=api_key)
         path = Path(__file__).parent / "ablation_report.json"
