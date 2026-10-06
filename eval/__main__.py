@@ -8,6 +8,8 @@ Usage:
     python -m eval --selfcheck           # offline: prove the scoring logic (no API)
     python -m eval --gold-check          # offline: every gold value/alias is in its PDF text
     python -m eval --link-check          # offline: figure-linkage recall on labeled gold values
+    python -m eval --canary              # live: canary documents vs the stored expectation (eval/canary.py)
+    python -m eval --canary-record       # live: store the current canary result as the expectation
 
 For each gold PDF it runs extraction.extract_from_pdf + verify_against_text, then
 scores material/property presence and value-within-tolerance. Writes a JSON
@@ -497,7 +499,18 @@ def main() -> int:
                     help="Offline: verify every gold value/alias is present in its PDF text")
     ap.add_argument("--link-check", action="store_true",
                     help="Offline: figure-linkage recall/false-links on gold figure_ref labels")
+    ap.add_argument("--canary", action="store_true",
+                    help="Live: re-extract the canary documents and compare with eval/canary_expected.json")
+    ap.add_argument("--canary-record", action="store_true",
+                    help="Live: store the current canary result as the expectation")
+    ap.add_argument("--canary-margin", type=float, default=None,
+                    help="Allowed drop in mean recall / value accuracy (ok share: twice this, either way)")
     args = ap.parse_args()
+
+    if args.canary or args.canary_record:
+        from eval import canary
+        return canary.main(record=args.canary_record,
+                           margin=canary.DEFAULT_MARGIN if args.canary_margin is None else args.canary_margin)
 
     if args.selfcheck:
         return selfcheck()
