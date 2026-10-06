@@ -1,0 +1,2544 @@
+diff --git a/.gitignore b/.gitignore
+index 55d8cf6..7d1c845 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -11,3 +11,6 @@ run_report.json
+ 
+ # CSV safety dumps written by pg_migrate.py --apply
+ pg_backup_*/
++
++# knowledge-graph files are generated at runtime (agent/kg.py)
++static/kg/
+diff --git a/.streamlit/config.toml b/.streamlit/config.toml
+index dcb7d32..9fbcced 100644
+--- a/.streamlit/config.toml
++++ b/.streamlit/config.toml
+@@ -3,6 +3,9 @@ headless = true
+ port = 7860
+ address = "0.0.0.0"
+ fileWatcherType = "none"
++# Serves ./static at /app/static/ — the knowledge-graph data files the agent
++# rebuilds (static/kg/kg-data.json, .json.gz, kg-meta.json). See agent/kg.py.
++enableStaticServing = true
+ 
+ [theme]
+ # Single custom dark theme (the light default read as glaring full-white).
+diff --git a/Dockerfile b/Dockerfile
+index 726a39a..58805f3 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -22,6 +22,11 @@ RUN pip install --no-cache-dir -r requirements.txt
+ 
+ COPY . /app
+ 
++# The knowledge-graph files are rebuilt at runtime and served by Streamlit's
++# static file serving, which only reads ./static next to app.py. /app is
++# root-owned, so open this one directory to the non-root runtime user.
++RUN mkdir -p /app/static/kg && chmod -R a+rwx /app/static
++
+ # HF Spaces run the container as a non-root user; keep all writes in /tmp.
+ ENV HOME=/tmp \
+     AGENT_WORK_DIR=/tmp/agent_work \
+diff --git a/README.md b/README.md
+index 8cc48d4..0eba1dd 100644
+--- a/README.md
++++ b/README.md
+@@ -58,6 +58,7 @@ interval, so the Space works autonomously while it is up — no viewers needed.
+ | **Review Queue** | all `status != 'ok'` rows with origin filter, the figure crops behind figure-estimate rows, CSV export, origin-scoped human promote-to-ok |
+ | **Runs & Logs** | cycle history (status chips, durations, live-refreshing while a cycle runs) with per-PDF results, event stream grouped per run |
+ | **Database** | material-first browser (one expander per material with the process type and conditions of each property; 📈 marks figure-derived estimates) + raw-table browser (incl. the `figures` provenance table) with filters, pagination, CSV export |
++| **Knowledge Graph** | every row of the three material tables (flagged rows included) as one graph: whole-database map, matrix and fiber pairs, single-node view with the measured values, their sources and processing routes; rebuilt when the tables change and swapped into the open page; JSON and Neo4j exports |
+ 
+ UI: single light theme + design system in `agent/ui_theme.py` (tokens, CSS,
+ altair theme, KPI/pill/chip/empty-state components); pages compose those
+@@ -136,6 +137,47 @@ row carries the processing route of the specimen it was measured on:
+ * Tests: `test_process_e2e.py` (parse, grounding, rows, boot migration of an
+   old database, a stubbed cycle into Postgres, the three pages).
+ 
++## Knowledge graph (live, Oct 2026)
++
++The **Knowledge Graph** page shows the whole database as one graph and keeps it
++current without anyone running anything.
++
++- **What is in it.** `agent/kg.py` reads every row of `Polymers`, `Fibers` and
++  `Composites_materials` through a server-side cursor (no row limit, flagged
++  rows included, the `image` bytes left out) and builds the graph: materials,
++  properties, property categories, polymer and fiber families, manufacturers,
++  source documents (DOI, year and lane from `agent_doi_seen`) and process
++  types. Every measured value keeps its status, page, SI value and route.
++- **When it rebuilds.** A fingerprint (per table: rows, verified rows, newest
++  `extracted_at`, rows with a process type) is compared with the one the
++  current graph was built from. It is read right after every cycle, every
++  `AGENT_KG_REFRESH_MINUTES` (default 10; 0 switches the timer off) by the
++  scheduler job `kg-refresh`, and when someone opens the page (at most every
++  20 s). The graph is rebuilt only when the fingerprint changed, so an idle
++  database costs three small aggregate queries per check.
++- **How the open page follows.** The graph is written to `static/kg/`
++  (`kg-data.json`, `kg-data.json.gz`, `kg-meta.json`) and served by Streamlit
++  at `/app/static/kg/...` (`enableStaticServing` in `.streamlit/config.toml`;
++  the Dockerfile makes the folder writable; `AGENT_KG_STATIC_DIR` moves it).
++  The explorer (`agent/kg_explorer.html`, canvas + d3 from cdnjs) asks for
++  `kg-meta.json` every `AGENT_KG_POLL_SECONDS` (default 60) and swaps the new
++  graph in, keeping the open node and the zoom. If the folder cannot be
++  written, the data is embedded in the page instead and a reload picks up
++  changes.
++- **What is inferred.** Polymer and fiber families are assigned by pattern
++  rules, and property names are merged for case, spelling and a short synonym
++  list. Everything else is the database as stored. The map is computed from
++  names and counts, not simulated: the same database always gives the same
++  picture, and it shifts only where families grow.
++- **Exports.** The published JSON can be read from outside the Space
++  (`https://<space host>/app/static/kg/kg-data.json`). The page also offers a
++  Neo4j zip (nodes.csv, relationships.csv, load script; one Measurement node
++  per value). `python -m agent.kg --out DIR` writes the same files and a
++  stand-alone explorer.html from the configured database.
++- **Cost.** On the 1 Oct snapshot (34,768 rows): build 1.5 to 1.8 s, 4.7 MB of
++  JSON, 0.8 MB compressed. At ten times that size: build 14 s, 41 MB / 7 MB,
++  about 1 GB of memory at the peak of the build. No model calls.
++
+ ## Figure & graph mining (in-cycle)
+ 
+ Every ingested PDF also passes through `figures.py` (the same module the
+@@ -339,7 +381,8 @@ and the Retry-After cap): `extraction.py`, `batch_ingest.py`, `figures.py`,
+ 
+ Agent layer (new): `agent/` (orchestrator, scheduler with watchdog, autostart,
+ keepalive, DB, config, `query_grid`), `run_space.py` (container entry point),
+-`app.py` + `page_files/` (Streamlit UI). Tests: `test_agent_state.py`,
++`app.py` + `page_files/` (Streamlit UI), `agent/kg.py` + `agent/kg_explorer.html`
++(knowledge graph builder and explorer; `test_kg.py`). Tests: `test_agent_state.py`,
+ `test_harvest_loop.py`, `test_sources.py` (no DB, no network), `test_e2e.py`,
+ `test_figures_e2e.py`, `test_keep_running.py`, `test_counters_e2e.py`,
+ `test_frontier_rotation_e2e.py`, `test_more_papers_e2e.py`, `test_parallel_ingest_e2e.py`,
+diff --git a/agent/config.py b/agent/config.py
+index 2adeae4..862c792 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -174,6 +174,11 @@ CYCLE_STALE_MINUTES = 90             # a 'running' flag older than this is consi
+ # Productive cycles take 1-40 min in practice; keep this below
+ # CYCLE_STALE_MINUTES so the lock is released by us, not by staleness.
+ CYCLE_TIMEOUT_MINUTES = _f("AGENT_CYCLE_TIMEOUT_MINUTES", 60.0)
++
++# Knowledge graph (agent/kg.py): how often the scheduler checks whether the
++# material tables changed and, if so, rebuilds the published graph files.
++# 0 disables the job; the Knowledge Graph page still rebuilds on view.
++KG_REFRESH_MINUTES = _f("AGENT_KG_REFRESH_MINUTES", 10.0)
+ # A discovery pass talks to every lane for up to 40 queries and walks topic
+ # pages, so its budget is separate from the cycle's.
+ DISCOVERY_TIMEOUT_MINUTES = _f("AGENT_DISCOVERY_TIMEOUT_MINUTES", 45.0)
+diff --git a/agent/kg.py b/agent/kg.py
+new file mode 100644
+index 0000000..c5874e6
+--- /dev/null
++++ b/agent/kg.py
+@@ -0,0 +1,1064 @@
++"""Knowledge graph of the agent database, rebuilt from the live tables.
++
++One streamed pass over every property row of Polymers / Fibers /
++Composites_materials (no row limit; flagged rows are included and keep their
++status) plus the DOI registry gives the data behind the Knowledge Graph page:
++
++    (Material)-[HAS_MATRIX]->(Polymer family)       composites
++    (Material)-[HAS_FIBER]->(Fiber family)          composites
++    (Material)-[IS_A]->(Polymer | Fiber family)     neat polymers, bare fibers
++    (Material)-[MADE_BY]->(Manufacturer)
++    (Material)-[HAS_PROPERTY]->(Property)-[IN_CATEGORY]->(Category)
++    (Material)-[REPORTED_IN]->(Source document)
++    (Material)-[PROCESSED_BY]->(Process type)       rows that carry a route
++
++and one compact record per measured value (value as printed, SI value, test
++condition, status, page, processing route), so every number stays traceable
++to a document and a page.
++
++The graph follows the database by itself. `current()` compares a cheap
++fingerprint of the tables (row counts, verified counts, newest extraction
++time, rows with a processing route) with the one the cached graph was built
++from and rebuilds only when it changed; `refresh()` is the same check for the
++scheduler, so the published files stay current with no page open. Nothing
++here writes to the database.
++
++What is inferred here and not by the extraction agent:
++  * polymer and fiber FAMILIES, by the pattern rules below (first match wins);
++  * property names, merged only for case, spelling and a short synonym list;
++  * the map positions (`x`, `y`): computed from names and counts, not
++    simulated, so the same database always gives the same map and a rebuild
++    moves only what the new rows touch.
++
++Standalone use (needs the same DB_* / DATABASE_URL environment as the app):
++    python -m agent.kg --out ./kg_export      # kg-data.json(.gz), explorer.html, Neo4j CSVs
++"""
++from __future__ import annotations
++
++import base64
++import collections
++import csv
++import dataclasses
++import gzip
++import hashlib
++import io
++import json
++import logging
++import math
++import os
++import re
++import threading
++import time
++import zipfile
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Optional
++
++log = logging.getLogger("agent.kg")
++
++TABLES = ("Polymers", "Fibers", "Composites_materials")
++TABLE_CLASS = {"Polymers": "Polymer", "Fibers": "Fiber", "Composites_materials": "Composite"}
++FORMAT_VERSION = 2
++
++# Columns read from each material table (aliased to NULL where a table lacks
++# one, so the builder also runs against a database from before a migration).
++_ROW_COLS = (
++    ("material_key", "text"), ("material_abbreviation", "text"), ("trade_grade", "text"),
++    ("manufacturer", "text"), ("matrix", "text"), ("fiber", "text"),
++    ("material_class", "text"), ("section", "text"), ("property_name", "text"),
++    ("test_condition", "text"), ("value", "text"), ("unit", "text"), ("value_raw", "text"),
++    ("unit_canonical", "text"), ("value_si", "double precision"), ("status", "text"),
++    ("source_pdf", "text"), ("page", "integer"),
++    ("process_type", "text"), ("process_conditions", "text"),
++)
++
++# Known statuses keep a fixed index (the explorer labels them); any other
++# status the pipeline writes later is appended and shown by its own name.
++STATUS = ["ok", "figure_estimate", "unit_review", "unverified", "out_of_range", "empty_value"]
++
++# ---------------------------------------------------------------------------
++# family rules and property synonyms (inferred, not extracted)
++# ---------------------------------------------------------------------------
++_POLY = [  # (id, label, regex) — first match wins, most specific first
++    ("PEKK", "PEKK", r"\bpekk\b|polyetherketoneketone|poly\W*ether\W*ketone\W*ketone"),
++    ("PEEK", "PEEK", r"\bpeek\b|poly\W*ether\W*ether\W*ketone"),
++    ("PAEK", "PAEK", r"paek\b|polyaryletherketone"),
++    ("PEI", "PEI", r"\bpei\b|polyetherimide|ultem"),
++    ("PPS", "PPS", r"\bpps\b|polyphenylene\W*sul(f|ph)ide"),
++    ("PPA", "PPA", r"\bppa\b|polyphthalamide"),
++    ("PA66", "PA 6,6", r"\bpa\W{0,2}6[,./ ]?6\b|polyamide\W{0,2}6[,./ ]{0,2}6\b|nylon\W{0,2}6[,./ ]?6\b"),
++    ("PA6", "PA 6", r"\bpa\W{0,2}6\b|polyamide\W{0,2}6\b|nylon\W{0,2}6\b|polycaprolactam"),
++    ("PA12", "PA 12", r"\bpa\W{0,2}12\b|polyamide\W{0,2}12\b|nylon\W{0,2}12\b"),
++    ("PA11", "PA 11", r"\bpa\W{0,2}11\b|polyamide\W{0,2}11\b|nylon\W{0,2}11\b"),
++    ("PA", "Polyamide (other)", r"polyamide|nylon|\bpa\d{2,4}\b|\bpa\b|onyx"),
++    ("PETG", "PETG", r"\bpetg\b|terephthalate glycol"),
++    ("PET", "PET", r"\br?pet\b|polyethylene\W*terephthalate"),
++    ("PBT", "PBT", r"\bpbt\b|polybutylene\W*terephthalate"),
++    ("PP", "Polypropylene", r"polypropylene|\bi?pp\b"),
++    ("PE", "Polyethylene", r"polyethylene|\b(hd|ld|lld|uhmw)?pe\b"),
++    ("PLA", "PLA", r"\bpla\b|polylactic|poly\W*lactic|polylactide"),
++    ("PC", "Polycarbonate", r"polycarbonate|poly\(carbonate\)|\bpc\b"),
++    ("ABS", "ABS", r"\babs\b|acrylonitrile\W*butadiene\W*styrene"),
++    ("PS", "Polystyrene", r"polystyrene|\bps\b"),
++    ("PVC", "PVC", r"\bpvc\b|polyvinyl\W*chloride"),
++    ("PVDF", "PVDF", r"\bpvdf\b|polyvinylidene"),
++    ("PTFE", "PTFE", r"\bptfe\b|polytetrafluoro"),
++    ("PMMA", "Acrylic (PMMA, Elium)", r"\bpmma\b|methacrylate|elium|acrylic"),
++    ("POM", "POM", r"\bpom\b|polyoxymethylene|acetal"),
++    ("PSU", "Polysulfones (PSU, PES, PPSU)", r"polysulfone|\bpsu\b|\bpes\b|\bppsu\b|polyethersulfone|polyphenylsulfone"),
++    ("PI", "Polyimide", r"polyimide|\bpeti\b|\btpi\b|kapton"),
++    ("PU", "Polyurethane", r"polyurethane|\btpu\b|\bpur?\b"),
++    ("LCP", "LCP", r"\blcp\b|liquid crystal"),
++    ("VE", "Vinyl ester", r"vinyl\W*ester|derakane"),
++    ("UP", "Unsaturated polyester", r"unsaturated polyester|polyester resin|orthophthalic|isophthalic"),
++    ("BMI", "Bismaleimide", r"bismaleimide|\bbmi\b"),
++    ("CE", "Cyanate ester", r"cyanate|\bbtcy"),
++    ("PF", "Phenolic", r"phenol"),
++    ("EP", "Epoxy", r"epoxy|\bdgeba\b|\btgddm\b|\b8552\b|\b3501\b|\b977-\d|rtm\W?6|araldite|\bmtm\W?\d|\b913\b|\bep\b|toray e7\d\d|\be7[2-6]\d\b|cycom 5320|rigidite 5208|\bm21\b"),
++    ("STARCH", "Starch", r"starch|\btps\b"),
++    ("PCL", "PCL", r"\bpcl\b|polycaprolactone"),
++    ("ASA", "ASA", r"\basa\b|acrylonitrile styrene acrylate"),
++    ("PAN", "PAN", r"polyacrylonitrile"),
++    ("SIL", "Silicone", r"siloxane|silicone|\bpdms\b"),
++    ("PES_T", "Polyester (unspecified)", r"polyester"),
++    ("PO", "Polyolefin (unspecified)", r"polyolefin"),
++    ("PVA", "PVA", r"vinyl alcohol|\bpva\b|\bpvoh\b"),
++    ("CEM", "Cementitious", r"cement|concrete|mortar|geopolymer"),
++    ("MET", "Metal", r"alumin|magnesium|titanium|\bsteel\b|\baa\d{4}"),
++]
++_FIB = [
++    ("CNT", "Carbon nanotubes", r"nanotube|\b(mw|sw)?cnts?\b|\bcntf\b"),
++    ("GRA", "Graphene / graphite", r"graphene|\bgnps?\b|\bgo\b|nanoplatelet|graphite(?! fib)"),
++    ("CF", "Carbon fiber", r"(?<!poly)(?<!poly\()carbon(?!ate)(?! black)|\br?cf\b|\bas-?[47]\b|\bim-?\d\b|\bt-?[3-9]00|\bt1[01]00|\bhta\b|thornel|panex|graphite fib|tenax|\bhexto?w\b|\bcfrp\b"),
++    ("GF", "Glass fiber", r"glass|\bgf\b|\bs-?2\b|\bgfrp\b|starrov|roving"),
++    ("AF", "Aramid fiber", r"aramid|kevlar|twaron|nomex|technora"),
++    ("BF", "Basalt fiber", r"basalt"),
++    ("FLAX", "Flax", r"flax|linen"),
++    ("HEMP", "Hemp", r"hemp"),
++    ("JUTE", "Jute", r"jute"),
++    ("KENAF", "Kenaf", r"kenaf"),
++    ("SISAL", "Sisal", r"sisal"),
++    ("BAMBOO", "Bamboo", r"bamboo"),
++    ("COIR", "Coir / coconut", r"coir|coconut"),
++    ("WOOD", "Wood", r"wood|sawdust|birch|pine|poplar|spruce|\bwpc\b"),
++    ("CELL", "Cellulose (lyocell, cotton, nanocellulose)", r"cellulos|lyocell|cotton|viscose|rayon"),
++    ("NAT", "Other natural fibers", r"straw|husk|hull|palm|yucca|ramie|banana|pineapple|abaca|bagasse|kapok|areca|calotropis|dracaena|natural fib|plant fib|biochar|lignin"),
++    ("UHMWPE", "UHMWPE fiber", r"dyneema|spectra|uhmwpe"),
++    ("SIC", "Ceramic fibers (SiC, alumina)", r"\bsic\b|silicon carbide|alumina|ceramic|nextel"),
++    ("BORON", "Boron fiber", r"boron"),
++    ("QUARTZ", "Quartz fiber", r"quartz"),
++    ("SILK", "Silk", r"silk"),
++    ("MIN", "Mineral fillers (talc, clay)", r"\btalc|clay|cloisite|caco3|calcium carbonate|silica|sillikolloid|montmorillonite"),
++    ("POLYF", "Polymer fibers (nylon, PET, PP)", r"nylon|polyester|\bpet\b|\bpp\b|polypropylene|polyimide fib|liquid crystal|polyethylene"),
++    ("MFIB", "Metal fibers", r"steel|copper|silver|nickel|metal"),
++]
++POLY = [(a, b, re.compile(c, re.I)) for a, b, c in _POLY]
++FIB = [(a, b, re.compile(c, re.I)) for a, b, c in _FIB]
++POLY_LABEL = {a: b for a, b, _ in POLY}
++FIB_LABEL = {a: b for a, b, _ in FIB}
++
++
++def family(text: str, table: list) -> Optional[str]:
++    """Family id of the first rule that matches `text`, else None."""
++    if not text:
++        return None
++    for fid, _lab, rx in table:
++        if rx.search(text):
++            return fid
++    return None
++
++
++_PARENS = re.compile(r"\s*\((tg|tm|tc|ilss|uts|cte|hdt|e|mfi|mfr|ifss|sbs)\)\s*$", re.I)
++_SYN: dict[str, str] = {}
++
++
++def _syn(canon: str, *alts: str) -> None:
++    for a in (canon,) + alts:
++        _SYN[a] = canon
++
++
++_syn("tensile strength", "ultimate tensile strength", "uts", "tensile strength at break",
++     "tensile stress at break", "tensile strength (ultimate)", "tensile strength, ultimate",
++     "ultimate tensile stress")
++_syn("tensile modulus (Young's)", "tensile modulus", "young's modulus", "young’s modulus",
++     "youngs modulus", "elastic modulus", "modulus of elasticity", "e-modulus",
++     "tensile modulus (young's modulus)", "tensile elastic modulus")
++_syn("elongation at break", "strain at break", "tensile elongation", "failure strain",
++     "strain to failure", "tensile strain (break)", "tensile strain at break", "elongation",
++     "tensile elongation at break", "strain at failure", "elongation at failure",
++     "elongation to break")
++_syn("melting temperature", "melting point", "melt temperature", "melting peak temperature")
++_syn("crystallinity", "degree of crystallinity", "crystallinity degree")
++_syn("fiber volume fraction", "fibre volume fraction", "fiber volume content",
++     "fibre volume content", "fiber volume")
++_syn("fiber weight fraction", "fibre weight fraction", "fiber mass fraction",
++     "fibre mass fraction", "fiber content", "fibre content")
++_syn("interlaminar shear strength", "short beam shear strength", "short beam strength",
++     "short-beam shear strength", "short beam shear")
++_syn("coefficient of thermal expansion", "coefficient of linear thermal expansion", "cte",
++     "thermal expansion coefficient", "linear thermal expansion coefficient")
++_syn("heat deflection temperature", "heat distortion temperature", "hdt",
++     "deflection temperature under load", "heat deflection temperature (hdt)")
++_syn("impact strength (Izod, notched)", "notched izod impact strength",
++     "izod impact strength (notched)", "notched izod impact", "izod notched impact strength",
++     "notched izod")
++_syn("impact strength (Izod, unnotched)", "unnotched izod impact strength",
++     "unnotched izod impact", "izod unnotched impact strength")
++_syn("impact strength (Charpy)", "charpy impact strength", "charpy impact value", "charpy impact")
++_syn("areal weight", "areal density", "fabric areal weight", "fiber areal weight",
++     "fibre areal weight")
++_syn("void content", "void fraction", "void volume", "void volume fraction", "porosity")
++_syn("melt flow index", "melt flow rate", "mfi", "mfr", "melt flow")
++_syn("crystallization temperature", "crystallisation temperature")
++
++_WS = re.compile(r"\s+")
++
++
++def clean(s: Any) -> str:
++    """Collapsed-whitespace string; '' for None."""
++    if s is None:
++        return ""
++    return _WS.sub(" ", str(s)).strip()
++
++
++def prop_canon(name: Any) -> str:
++    """Property name with case, spelling and listed synonyms merged."""
++    n = clean(name).lower().replace("fibre", "fiber")
++    n = _PARENS.sub("", n)
++    return _SYN.get(n) or _SYN.get(n.replace("fiber", "fibre")) or n
++
++
++_MFR_SUFFIX = re.compile(
++    r",?\s*\b(inc|ltd|gmbh|llc|co|corp|corporation|company|s\.?a\.?r?\.?l?|sp\. z o\.o|b\.v|ag|plc|limited)\b\.?",
++    re.I)
++
++
++def mfr_key(s: str) -> str:
++    k = _MFR_SUFFIX.sub("", clean(s)).strip(" ,.").lower()
++    return _WS.sub(" ", k)
++
++
++_LANES = ("openalex", "arxiv", "datasheet", "udspace", "semanticscholar", "ntrs", "core")
++
++
++def source_meta(filename: str) -> tuple[str, str]:
++    """(discovery lane, readable title) reconstructed from a PDF file name."""
++    head = filename.split("_")[0] if "_" in filename else ""
++    lane = head if head in _LANES else "other"
++    t = re.sub(r"\.pdf$", "", filename, flags=re.I)
++    if lane != "other":
++        t = t[len(lane) + 1:]
++    t = re.sub(r"_+[0-9a-f]{8}$", "", t).replace("_", " ").strip()
++    return lane, (t[:1].upper() + t[1:]) if t else filename
++
++
++def _doi(s: Any) -> str:
++    d = clean(s)
++    d = re.sub(r"^https?://(dx\.)?doi\.org/", "", d, flags=re.I)
++    return d if d.startswith("10.") else ""
++
++
++# ---------------------------------------------------------------------------
++# reading the database
++# ---------------------------------------------------------------------------
++def _q(ident: str) -> str:
++    return '"' + ident.replace('"', "") + '"'
++
++
++def _columns(conn, table: str) -> set[str]:
++    with conn.cursor() as cur:
++        cur.execute("SELECT column_name FROM information_schema.columns "
++                    "WHERE table_schema = current_schema() AND table_name = %s", (table,))
++        return {r[0] for r in cur.fetchall()}
++
++
++def _select(table: str, have: set[str]) -> str:
++    cols = ", ".join(_q(c) if c in have else f"NULL::{typ} AS {_q(c)}" for c, typ in _ROW_COLS)
++    return f"SELECT {cols} FROM {_q(table)}"
++
++
++def fingerprint(conn) -> str:
++    """Cheap signature of the material tables: changes when rows are added,
++    removed, promoted or given a processing route."""
++    parts = []
++    for t in TABLES:
++        have = _columns(conn, t)
++        if not have:
++            parts.append(f"{t}:-")
++            continue
++        ok = "count(*) FILTER (WHERE COALESCE(status, 'ok') = 'ok')" if "status" in have else "count(*)"
++        newest = "max(extracted_at)" if "extracted_at" in have else "NULL"
++        proc = ("count(*) FILTER (WHERE COALESCE(process_type, '') <> '')"
++                if "process_type" in have else "0")
++        with conn.cursor() as cur:
++            cur.execute(f"SELECT count(*), {ok}, {newest}, {proc} FROM {_q(t)}")
++            n, n_ok, mx, n_proc = cur.fetchone()
++        parts.append(f"{t}:{n}:{n_ok}:{mx}:{n_proc}")
++    try:
++        conn.rollback()
++    except Exception:
++        pass
++    return "|".join(parts)
++
++
++def _provenance(conn) -> dict[str, dict]:
++    """filename -> {doi, title, year, lane} from the agent's DOI registry."""
++    out: dict[str, dict] = {}
++    try:
++        with conn.cursor() as cur:
++            cur.execute("SELECT filename, doi, title, year, source FROM agent_doi_seen")
++            for fn, doi, title, year, lane in cur.fetchall():
++                if fn:
++                    out[fn] = {"doi": _doi(doi), "title": clean(title),
++                               "year": clean(year)[:4], "lane": clean(lane).lower()}
++    except Exception:
++        conn.rollback()
++    return out
++
++
++def _ingested(conn) -> dict[str, str]:
++    out: dict[str, str] = {}
++    try:
++        with conn.cursor() as cur:
++            cur.execute("SELECT pdf_filename, ingested_at FROM sources")
++            for fn, ts in cur.fetchall():
++                if fn:
++                    out[fn] = clean(ts)[:16].replace("T", " ")
++    except Exception:
++        conn.rollback()
++    return out
++
++
++# ---------------------------------------------------------------------------
++# building the graph
++# ---------------------------------------------------------------------------
++def _num(x: Any) -> Optional[float]:
++    try:
++        v = float(x)
++    except (TypeError, ValueError):
++        return None
++    if not math.isfinite(v):
++        return None
++    return float(f"{v:.6g}")
++
++
++def _mode(counter: Optional[dict]) -> str:
++    if not counter:
++        return ""
++    return max(counter.items(), key=lambda kv: (kv[1], kv[0]))[0]
++
++
++def build(conn) -> dict:
++    """Read every property row and return the explorer data (a JSON-able dict)."""
++    t0 = time.time()
++    prov = _provenance(conn)
++    ingested = _ingested(conn)
++
++    nodes: list[dict] = []
++    index: dict[tuple, int] = {}
++
++    def node(key: tuple, **kw) -> int:
++        i = index.get(key)
++        if i is None:
++            i = index[key] = len(nodes)
++            kw["_key"] = key
++            nodes.append(kw)
++        return i
++
++    status_ix = {s: i for i, s in enumerate(STATUS)}
++    statuses = list(STATUS)
++    acc: dict[int, list] = {}            # material -> 6 attribute counters
++    secs: dict[int, dict] = {}           # property -> category counter
++    e_mp: dict[tuple, list] = {}         # (material, property) -> [n, n_ok]
++    e_ms: dict[tuple, list] = {}         # (material, source)
++    e_mk: dict[tuple, list] = {}         # (material, process type)
++    meas: list[list] = []
++    canon_cache: dict[str, str] = {}
++    by_table = {}
++    by_status: dict[str, int] = collections.Counter()
++    n_proc_rows = 0
++
++    for table in TABLES:
++        have = _columns(conn, table)
++        by_table[table] = 0
++        if not have:
++            continue
++        default_class = TABLE_CLASS[table]
++        # A named (server-side) cursor streams the rows: memory stays flat
++        # however large the table gets.
++        with conn.cursor(name="kg_" + table.lower()) as cur:
++            cur.itersize = 5000
++            cur.execute(_select(table, have))
++            for (mkey, abbr, grade, mfr, matrix, fiber, mclass, section, pname, cond, value,
++                 unit, value_raw, unit_c, value_si, status, src, page, ptype, pcond) in cur:
++                by_table[table] += 1
++                mkey = clean(mkey) or clean(abbr) or clean(grade) or "(unlabeled)"
++                mi = node(("M", table, mkey), t="M", tb=table, n=0, v=0)
++                a = acc.get(mi)
++                if a is None:
++                    a = acc[mi] = [None, None, None, None, None, None]
++                for j, val in enumerate((mclass, abbr, grade, mfr, matrix, fiber)):
++                    if val:
++                        val = clean(val)
++                        if val:
++                            d = a[j]
++                            if d is None:
++                                d = a[j] = {}
++                            d[val] = d.get(val, 0) + 1
++                st = status or "ok"
++                by_status[st] += 1
++                ok = st == "ok"
++                raw_name = pname or ""
++                pc = canon_cache.get(raw_name)
++                if pc is None:
++                    pc = canon_cache[raw_name] = prop_canon(raw_name)
++                if not pc:
++                    # A row without a property name still counts for its material.
++                    nodes[mi]["n"] += 1
++                    nodes[mi]["v"] += ok
++                    continue
++                pi = node(("R", pc), t="R", l=pc[:1].upper() + pc[1:], n=0, v=0)
++                sd = secs.get(pi)
++                if sd is None:
++                    sd = secs[pi] = {}
++                sec = clean(section) or "Other"
++                sd[sec] = sd.get(sec, 0) + 1
++                src = clean(src)
++                si = node(("S", src), t="S", f=src, n=0, v=0)
++                for i in (mi, pi, si):
++                    nd = nodes[i]
++                    nd["n"] += 1
++                    nd["v"] += ok
++                for emap, key in ((e_mp, (mi, pi)), (e_ms, (mi, si))):
++                    w = emap.get(key)
++                    if w is None:
++                        emap[key] = [1, 1 if ok else 0]
++                    else:
++                        w[0] += 1
++                        w[1] += ok
++                val = clean(value_raw) or clean(value)
++                unit = clean(unit)
++                if unit and unit.lower() not in val.lower():
++                    val = f"{val} {unit}"
++                sx = status_ix.get(st)
++                if sx is None:
++                    sx = status_ix[st] = len(statuses)
++                    statuses.append(st)
++                rec = [mi, pi, si, val, clean(cond), sx, page if page is not None else "",
++                       _num(value_si), clean(unit_c)]
++                ptype = clean(ptype)
++                if ptype:
++                    n_proc_rows += 1
++                    ki = node(("K", ptype), t="K", l=ptype, n=0, v=0)
++                    nodes[ki]["n"] += 1
++                    nodes[ki]["v"] += ok
++                    w = e_mk.get((mi, ki))
++                    if w is None:
++                        e_mk[(mi, ki)] = [1, 1 if ok else 0]
++                    else:
++                        w[0] += 1
++                        w[1] += ok
++                    rec.append(ki)
++                    rec.append(clean(pcond))
++                meas.append(rec)
++        conn.rollback()   # end the read-only transaction the cursor ran in
++
++    # ---- materials: label, families, manufacturer ---------------------------
++    edges: list[list] = []
++    fam_of: dict[int, tuple] = {}
++    fam_members: dict[int, list] = collections.defaultdict(list)
++    for mi, a in acc.items():
++        nd = nodes[mi]
++        table, mkey = nd["_key"][1], nd["_key"][2]
++        cls = _mode(a[0]) or TABLE_CLASS[table]
++        if cls not in ("Composite", "Polymer", "Fiber"):
++            cls = TABLE_CLASS[table]
++        abbr, grade, mfr, matrix, fiber = (_mode(x) for x in a[1:])
++        name = mkey.split("|")[0]
++        nd.update(l=name if len(name) <= 60 else name[:57] + "…", c=cls)
++        for k, val in (("ab", abbr), ("g", grade), ("mx", matrix), ("fb", fiber), ("mf", mfr)):
++            if val:
++                nd[k] = val
++        text_all = " ".join((name, abbr, grade))
++        pf = ff = None
++        if cls == "Composite":
++            pf = family(matrix, POLY) or family(text_all, POLY)
++            ff = family(fiber, FIB) or family(text_all, FIB)
++        elif cls == "Polymer":
++            pf = family(text_all, POLY) or family(matrix, POLY)
++        else:
++            ff = family(text_all, FIB) or family(fiber, FIB)
++        pi = fi = None
++        if pf:
++            pi = node(("P", pf), t="P", l=POLY_LABEL[pf])
++            edges.append([mi, pi, "HAS_MATRIX" if cls == "Composite" else "IS_A"])
++            fam_members[pi].append(mi)
++        if ff:
++            fi = node(("F", ff), t="F", l=FIB_LABEL[ff])
++            edges.append([mi, fi, "HAS_FIBER" if cls == "Composite" else "IS_A"])
++            fam_members[fi].append(mi)
++        fam_of[mi] = (pi, fi)
++        if mfr and mfr_key(mfr):
++            ui = node(("U", mfr_key(mfr)), t="U", l=clean(_MFR_SUFFIX.sub("", mfr)).strip(" ,."))
++            edges.append([mi, ui, "MADE_BY"])
++            fam_members[ui].append(mi)
++
++    # families and manufacturers count materials (n) and materials with at
++    # least one verified value (v)
++    for hub, members in fam_members.items():
++        nodes[hub]["n"] = len(members)
++        nodes[hub]["v"] = sum(1 for m in members if nodes[m]["v"])
++
++    # ---- properties: category ---------------------------------------------
++    for pi, sd in secs.items():
++        sec = _mode(sd)
++        nodes[pi]["sec"] = sec
++        ci = node(("C", sec), t="C", l=sec)
++        edges.append([pi, ci, "IN_CATEGORY"])
++
++    # ---- sources: title, DOI, lane ----------------------------------------
++    for i, nd in enumerate(nodes):
++        if nd["t"] != "S":
++            continue
++        fn = nd["f"]
++        lane, title = source_meta(fn) if fn else ("other", "No source recorded")
++        p = prov.get(fn) or {}
++        if p.get("title"):
++            title = p["title"]
++        nd["l"] = title if len(title) <= 140 else title[:137] + "…"
++        nd["lane"] = p.get("lane") or lane
++        if p.get("doi"):
++            nd["doi"] = p["doi"]
++        if p.get("year"):
++            nd["yr"] = p["year"]
++        if ingested.get(fn):
++            nd["ing"] = ingested[fn]
++
++    for emap, typ in ((e_mp, "HAS_PROPERTY"), (e_ms, "REPORTED_IN"), (e_mk, "PROCESSED_BY")):
++        for (a_, b_), (w, wok) in emap.items():
++            edges.append([a_, b_, typ, w, wok])
++
++    extra = layout(nodes, fam_of, e_ms)
++
++    counts = collections.Counter(nd["t"] for nd in nodes)
++    n_rows = sum(by_table.values())
++    n_ok = by_status.get("ok", 0)
++    for nd in nodes:
++        nd.pop("_key", None)
++    data = {
++        "v": FORMAT_VERSION,
++        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
++        "counts": {
++            "rows": n_rows, "verified": n_ok, "flagged": n_rows - n_ok,
++            "values": len(meas),
++            "materials": counts["M"], "properties": counts["R"], "sources": counts["S"],
++            "manufacturers": counts["U"], "polymer_families": counts["P"],
++            "fiber_families": counts["F"], "categories": counts["C"],
++            "process_types": counts["K"], "rows_with_process": n_proc_rows,
++            "edges": len(edges), "by_table": by_table, "by_status": dict(by_status),
++        },
++        "status": statuses,
++        "nodes": nodes,
++        "edges": edges,
++        "meas": meas,
++        "clusters": extra["clusters"],
++        "groups": extra["groups"],
++        "build_seconds": round(time.time() - t0, 2),
++    }
++    return data
++
++
++# ---------------------------------------------------------------------------
++# deterministic map layout
++# ---------------------------------------------------------------------------
++_GOLDEN = math.pi * (3.0 - math.sqrt(5.0))
++_SPACING = 7.5          # distance scale between neighbouring material dots
++_TOP_PROPS = 14         # properties shown per category on the map
++
++
++def _h(s: str) -> float:
++    """Stable hash of a string in [0, 1) (Python's own hash is salted)."""
++    return int(hashlib.md5(s.encode("utf-8")).hexdigest()[:8], 16) / 0x100000000
++
++
++def _step(r: float, step: float = 12.0) -> float:
++    """Radius rounded up to the next step (keeps the packing stable while a
++    cluster grows by a few members)."""
++    return math.ceil(r / step) * step
++
++
++def _pack(circles: list[tuple]) -> dict:
++    """Place circles (id, radius) without overlap, largest first, each at the
++    free spot nearest the centre along a spiral. Deterministic."""
++    placed: list[tuple] = []
++    out = {}
++    for cid, r in sorted(circles, key=lambda c: (-c[1], str(c[0]))):
++        if not placed:
++            x = y = 0.0
++        else:
++            t = 0.0
++            while True:
++                t += 0.21
++                rad = 3.2 * t
++                x, y = rad * math.cos(t), rad * math.sin(t)
++                if all((x - px) ** 2 + (y - py) ** 2 >= (r + pr + 14.0) ** 2
++                       for px, py, pr in placed):
++                    break
++        placed.append((x, y, r))
++        out[cid] = (x, y)
++    return out
++
++
++def layout(nodes: list[dict], fam_of: dict, e_ms: dict) -> dict:
++    """Give every drawn node a map position (`x`, `y`).
++
++    Materials sit in a disc around their matrix family (composites and neat
++    polymers) or their fibre family (bare fibres); the documents that reported
++    them form a ring around that disc; the most used properties sit around
++    their category. Positions depend only on names and counts, so the same
++    database always gives the same map. Cluster radii are rounded up in steps
++    before packing, so a few new materials do not repack the whole map.
++    """
++    # ---- which cluster each material belongs to ----------------------------
++    cluster_of: dict[int, tuple] = {}
++    members: dict[tuple, list] = collections.defaultdict(list)
++    for mi, (pi, fi) in fam_of.items():
++        if pi is not None:
++            cid = ("P", pi)
++        elif fi is not None:
++            cid = ("F", fi)
++        else:
++            cid = ("O", nodes[mi].get("c", "Composite"))
++        cluster_of[mi] = cid
++        members[cid].append(mi)
++
++    # ---- each source goes to the cluster that holds most of its values -----
++    votes: dict[int, dict] = collections.defaultdict(dict)
++    for (mi, si), (w, _wok) in e_ms.items():
++        cid = cluster_of.get(mi)
++        if cid is not None:
++            votes[si][cid] = votes[si].get(cid, 0) + w
++    halo: dict[tuple, list] = collections.defaultdict(list)
++    for si, v in votes.items():
++        cid = max(v.items(), key=lambda kv: (kv[1], str(kv[0])))[0]
++        halo[cid].append(si)
++
++    def disc_radius(n: int) -> float:
++        return _SPACING * math.sqrt(n + 3.6)
++
++    def ring_plan(n: int, r0: float) -> tuple[float, list]:
++        """Rings (radius, capacity) that hold n halo nodes outside radius r0."""
++        rings, r, left = [], r0 + 11.0, n
++        while left > 0:
++            cap = max(6, int(2 * math.pi * r / 7.0))
++            rings.append((r, min(cap, left)))
++            left -= cap
++            r += 7.0
++        return (rings[-1][0] if rings else r0), rings
++
++    cl_info = {}
++    for cid, mem in members.items():
++        rd = disc_radius(len(mem))
++        r_out, rings = ring_plan(len(halo.get(cid, ())), rd)
++        cl_info[cid] = {"rd": rd, "rings": rings, "r": r_out + 9.0}
++
++    group_of = {"P": "matrix", "F": "fiber", "O": "other"}
++    packed = {}
++    extent = {}
++    for g in ("P", "F", "O"):
++        circles = [(cid, _step(info["r"])) for cid, info in cl_info.items() if cid[0] == g]
++        pos = _pack(circles) if circles else {}
++        packed[g] = pos
++        extent[g] = max((math.hypot(x, y) + cl_info[cid]["r"] for cid, (x, y) in pos.items()),
++                        default=0.0)
++
++    # ---- properties: top ones per category, one cluster per category -------
++    by_cat: dict[str, list] = collections.defaultdict(list)
++    cat_node = {}
++    for i, nd in enumerate(nodes):
++        if nd["t"] == "R":
++            by_cat[nd.get("sec", "Other")].append(i)
++        elif nd["t"] == "C":
++            cat_node[nd["l"]] = i
++    prop_clusters = {}
++    for cat, plist in by_cat.items():
++        top = sorted(plist, key=lambda i: (-nodes[i]["n"], nodes[i]["l"]))[:_TOP_PROPS]
++        prop_clusters[("R", cat)] = top
++    pr_info = {cid: 30.0 + 13.0 * math.sqrt(len(top)) for cid, top in prop_clusters.items()}
++    packed["R"] = _pack([(cid, _step(r)) for cid, r in pr_info.items()]) if pr_info else {}
++    extent["R"] = max((math.hypot(x, y) + pr_info[cid] for cid, (x, y) in packed["R"].items()),
++                      default=0.0)
++
++    # ---- processing routes: one cluster -----------------------------------
++    k_nodes = sorted((i for i, nd in enumerate(nodes) if nd["t"] == "K"),
++                     key=lambda i: (-nodes[i]["n"], nodes[i]["l"]))
++    k_r = (26.0 + 12.0 * math.sqrt(len(k_nodes))) if k_nodes else 0.0
++
++    # ---- where the groups sit ---------------------------------------------
++    gap = 70.0
++    cx_p = -(extent["P"] + gap / 2) if extent["P"] else 0.0
++    cx_f = (extent["F"] + gap / 2) if extent["F"] else 0.0
++    top_y = -(max(extent["P"], extent["F"], 60.0) + gap + extent["R"])
++    bot_y = max(extent["P"], extent["F"], 60.0) + gap + max(extent["O"], k_r, 30.0)
++    cx_o = -(k_r + gap / 2) if (extent["O"] and k_r) else 0.0
++    cx_k = (extent["O"] + gap / 2) if (extent["O"] and k_r) else 0.0
++    centre = {"P": (cx_p, 0.0), "F": (cx_f, 0.0), "O": (cx_o, bot_y), "R": (0.0, top_y),
++              "K": (cx_k, bot_y)}
++
++    def put(i: int, x: float, y: float) -> None:
++        nodes[i]["x"] = int(round(x))
++        nodes[i]["y"] = int(round(y))
++
++    clusters = []
++    other_label = {"Composite": "Other composites", "Polymer": "Other polymers",
++                   "Fiber": "Other fibers"}
++    for cid, info in cl_info.items():
++        g = cid[0]
++        gx, gy = centre[g]
++        px, py = packed[g][cid]
++        cx, cy = gx + px, gy + py
++        hub = cid[1] if g in ("P", "F") else None
++        label = nodes[hub]["l"] if hub is not None else other_label.get(cid[1], str(cid[1]))
++        phase = 2 * math.pi * _h(label)
++        if hub is not None:
++            put(hub, cx, cy)
++        mem = sorted(members[cid], key=lambda i: (-nodes[i]["n"], nodes[i]["l"], nodes[i]["tb"]))
++        for j, mi in enumerate(mem, start=1):
++            rr = _SPACING * math.sqrt(j + 2.4)
++            th = j * _GOLDEN + phase
++            put(mi, cx + rr * math.cos(th), cy + rr * math.sin(th))
++        srcs = sorted(halo.get(cid, ()), key=lambda i: (-nodes[i]["n"], nodes[i].get("f", "")))
++        k = 0
++        for ring_i, (rr, cap) in enumerate(info["rings"]):
++            for j in range(cap):
++                th = phase + 2 * math.pi * (j + 0.5 * (ring_i % 2)) / cap
++                put(srcs[k], cx + rr * math.cos(th), cy + rr * math.sin(th))
++                k += 1
++        clusters.append({"x": int(round(cx)), "y": int(round(cy)), "r": int(round(info["r"])),
++                         "rd": int(round(info["rd"])), "l": label, "g": group_of[g],
++                         "n": len(mem), **({"hub": hub} if hub is not None else {})})
++
++    for cid, top in prop_clusters.items():
++        gx, gy = centre["R"]
++        px, py = packed["R"][cid]
++        cx, cy = gx + px, gy + py
++        cat = cid[1]
++        phase = 2 * math.pi * _h("cat:" + cat)
++        if cat in cat_node:
++            put(cat_node[cat], cx, cy)
++        for j, pi in enumerate(top, start=1):
++            rr = 13.0 * math.sqrt(j + 1.0)
++            th = j * _GOLDEN + phase
++            put(pi, cx + rr * math.cos(th), cy + rr * math.sin(th))
++        clusters.append({"x": int(round(cx)), "y": int(round(cy)), "r": int(round(pr_info[cid])),
++                         "rd": int(round(pr_info[cid])), "l": cat, "g": "property",
++                         "n": len(by_cat[cat]),
++                         **({"hub": cat_node[cat]} if cat in cat_node else {})})
++
++    if k_nodes:
++        cx, cy = centre["K"]
++        for j, ki in enumerate(k_nodes):
++            rr = 12.0 * math.sqrt(j + 0.6)
++            th = j * _GOLDEN
++            put(ki, cx + rr * math.cos(th), cy + rr * math.sin(th))
++        clusters.append({"x": int(round(cx)), "y": int(round(cy)), "r": int(round(k_r)),
++                         "rd": int(round(k_r)), "l": "Processing routes", "g": "process",
++                         "n": len(k_nodes)})
++
++    groups = []
++    titles = {"P": "Matrix families", "F": "Reinforcement families",
++              "O": "No family recognized", "R": "Properties", "K": "Processing routes"}
++    for g in ("P", "F", "O", "R"):
++        if extent[g]:
++            groups.append({"x": int(round(centre[g][0])), "y": int(round(centre[g][1])),
++                           "r": int(round(extent[g])), "l": titles[g]})
++    return {"clusters": clusters, "groups": groups}
++
++
++# ---------------------------------------------------------------------------
++# encoding, cache, published files
++# ---------------------------------------------------------------------------
++@dataclasses.dataclass
++class Snapshot:
++    fingerprint: str
++    built_at: datetime
++    seconds: float
++    counts: dict
++    json: bytes
++    gz: bytes
++    static: Optional[dict] = None        # {"json": url, "gz": url} once published
++    _neo4j: Optional[bytes] = None
++
++    @property
++    def version(self) -> str:
++        return hashlib.md5(self.fingerprint.encode()).hexdigest()[:10]
++
++    def data(self) -> dict:
++        return json.loads(self.json.decode("utf-8"))
++
++    def neo4j_zip(self) -> bytes:
++        if self._neo4j is None:
++            self._neo4j = neo4j_zip(self.data())
++        return self._neo4j
++
++
++def encode(data: dict) -> tuple[bytes, bytes]:
++    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
++    return raw, gzip.compress(raw, compresslevel=6, mtime=0)
++
++
++def static_dir() -> Path:
++    """`static/kg` next to app.py: Streamlit serves it at /app/static/kg/ when
++    server.enableStaticServing is on (the Dockerfile makes it writable)."""
++    root = os.environ.get("AGENT_KG_STATIC_DIR")
++    return Path(root) if root else Path(__file__).resolve().parent.parent / "static" / "kg"
++
++
++STATIC_URL = "/app/static/kg"
++
++
++def publish(snap: Snapshot) -> Optional[dict]:
++    """Write the graph files where the web server can serve them. Returns the
++    URLs, or None when the directory is not writable (the page then embeds the
++    data instead)."""
++    d = static_dir()
++    try:
++        d.mkdir(parents=True, exist_ok=True)
++        meta = {"generated_at": snap.built_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
++                "version": snap.version, "counts": snap.counts,
++                "files": {"json": "kg-data.json", "gz": "kg-data.json.gz"}}
++        for name, blob in (("kg-data.json", snap.json), ("kg-data.json.gz", snap.gz),
++                           ("kg-meta.json", json.dumps(meta, indent=1).encode("utf-8"))):
++            tmp = d / (name + ".tmp")
++            tmp.write_bytes(blob)
++            os.replace(tmp, d / name)
++        snap.static = {"json": f"{STATIC_URL}/kg-data.json", "gz": f"{STATIC_URL}/kg-data.json.gz",
++                       "meta": f"{STATIC_URL}/kg-meta.json"}
++        return snap.static
++    except Exception as exc:
++        log.info("knowledge graph not published as static files (%s); the page embeds it", exc)
++        snap.static = None
++        return None
++
++
++_lock = threading.Lock()
++_snap: Optional[Snapshot] = None
++_checked_at = 0.0
++CHECK_SECONDS = 20.0
++
++
++def _connect():
++    from agent import agdb
++    return agdb.connect()
++
++
++def _rebuild(conn, fp: str) -> Snapshot:
++    t0 = time.time()
++    data = build(conn)
++    raw, gz = encode(data)
++    snap = Snapshot(fingerprint=fp, built_at=datetime.now(timezone.utc),
++                    seconds=round(time.time() - t0, 2), counts=data["counts"], json=raw, gz=gz)
++    publish(snap)
++    c = data["counts"]
++    log.info("knowledge graph rebuilt in %.1fs: %s rows, %s materials, %s properties, "
++             "%s sources (%.1f MB json, %.1f MB gz)", snap.seconds, f"{c['rows']:,}",
++             f"{c['materials']:,}", f"{c['properties']:,}", f"{c['sources']:,}",
++             len(raw) / 1e6, len(gz) / 1e6)
++    return snap
++
++
++def current(force: bool = False) -> Snapshot:
++    """The graph for the database as it is now.
++
++    Cached per process. The fingerprint is re-read at most every
++    CHECK_SECONDS; the graph is rebuilt only when it changed. While another
++    thread is rebuilding, callers get the previous graph instead of waiting.
++    """
++    global _snap, _checked_at
++    now = time.time()
++    if _snap is not None and not force and now - _checked_at < CHECK_SECONDS:
++        return _snap
++    if not _lock.acquire(blocking=_snap is None):
++        return _snap                      # a rebuild is running; serve the last one
++    try:
++        now = time.time()
++        if _snap is not None and not force and now - _checked_at < CHECK_SECONDS:
++            return _snap
++        conn = _connect()
++        try:
++            fp = fingerprint(conn)
++            if _snap is None or force or fp != _snap.fingerprint:
++                _snap = _rebuild(conn, fp)
++            elif _snap.static is None or not (static_dir() / "kg-data.json").exists():
++                publish(_snap)            # e.g. the files were cleared
++            _checked_at = time.time()
++        finally:
++            conn.close()
++        return _snap
++    finally:
++        _lock.release()
++
++
++def refresh() -> bool:
++    """Scheduler entry: rebuild if the database changed. True when it did."""
++    global _checked_at
++    before = _snap.fingerprint if _snap is not None else None
++    _checked_at = 0.0
++    snap = current()
++    return snap.fingerprint != before
++
++
++def reset() -> None:
++    """Drop the cached graph (tests)."""
++    global _snap, _checked_at
++    _snap, _checked_at = None, 0.0
++
++
++# ---------------------------------------------------------------------------
++# Neo4j export
++# ---------------------------------------------------------------------------
++_LABEL = {"M": "Material", "P": "Polymer", "F": "Fiber", "R": "Property", "S": "Source",
++          "U": "Manufacturer", "C": "Category", "K": "Process"}
++
++_CYPHER = """// AIM composites knowledge graph: load into Neo4j 5
++// Put nodes.csv and relationships.csv in the database's import folder, then run this file.
++CREATE CONSTRAINT node_id IF NOT EXISTS FOR (n:Node) REQUIRE n.id IS UNIQUE;
++
++LOAD CSV WITH HEADERS FROM 'file:///nodes.csv' AS r
++CALL { WITH r
++  CREATE (n:Node {id: r.id, name: r.name})
++  SET n.kind = r.label, n.material_class = r.material_class, n.abbreviation = r.abbreviation,
++      n.trade_grade = r.trade_grade, n.matrix_as_reported = r.matrix_as_reported,
++      n.fiber_as_reported = r.fiber_as_reported, n.manufacturer_as_reported = r.manufacturer_as_reported,
++      n.category = r.category, n.lane = r.lane, n.pdf_filename = r.pdf_filename, n.doi = r.doi,
++      n.year = r.year, n.value = r.value, n.value_si = toFloatOrNull(r.value_si),
++      n.unit_canonical = r.unit_canonical, n.test_condition = r.test_condition, n.status = r.status,
++      n.page = r.page, n.process_type = r.process_type, n.process_conditions = r.process_conditions,
++      n.measurements = toIntegerOrNull(r.measurements), n.verified = toIntegerOrNull(r.verified)
++} IN TRANSACTIONS OF 5000 ROWS;
++
++MATCH (n:Node) WHERE n.kind = 'Material' SET n:Material;
++MATCH (n:Node) WHERE n.kind = 'Polymer' SET n:Polymer;
++MATCH (n:Node) WHERE n.kind = 'Fiber' SET n:Fiber;
++MATCH (n:Node) WHERE n.kind = 'Property' SET n:Property;
++MATCH (n:Node) WHERE n.kind = 'Source' SET n:Source;
++MATCH (n:Node) WHERE n.kind = 'Manufacturer' SET n:Manufacturer;
++MATCH (n:Node) WHERE n.kind = 'Category' SET n:Category;
++MATCH (n:Node) WHERE n.kind = 'Process' SET n:Process;
++MATCH (n:Node) WHERE n.kind = 'Measurement' SET n:Measurement;
++
++LOAD CSV WITH HEADERS FROM 'file:///relationships.csv' AS r
++CALL { WITH r
++  MATCH (a:Node {id: r.start}), (b:Node {id: r.end})
++  CALL apoc.create.relationship(a, r.type, {}, b) YIELD rel
++  RETURN count(*) AS c
++} IN TRANSACTIONS OF 5000 ROWS RETURN count(*);
++// Without APOC: run one MERGE per relationship type, e.g.
++//   LOAD CSV WITH HEADERS FROM 'file:///relationships.csv' AS r WITH r WHERE r.type = 'HAS_MEASUREMENT'
++//   MATCH (a:Node {id: r.start}), (b:Node {id: r.end}) CREATE (a)-[:HAS_MEASUREMENT]->(b);
++
++// Examples
++// 1. Verified tensile strength of every carbon fiber / PEEK composite, with its source and page
++// MATCH (p:Polymer {name:'PEEK'})<-[:HAS_MATRIX]-(m:Material)-[:HAS_FIBER]->(:Fiber {name:'Carbon fiber'}),
++//       (m)-[:HAS_MEASUREMENT]->(x:Measurement {status:'ok'})-[:OF_PROPERTY]->(:Property {name:'Tensile strength'}),
++//       (x)-[:REPORTED_IN]->(s:Source)
++// RETURN m.name, x.value, x.test_condition, s.name, s.doi, x.page ORDER BY x.value_si DESC;
++// 2. Which processing routes were used for a matrix family
++// MATCH (:Polymer {name:'PEEK'})<-[:HAS_MATRIX|IS_A]-(m:Material)-[:HAS_MEASUREMENT]->(x)-[:MADE_WITH]->(k:Process)
++// RETURN k.name, count(DISTINCT m) AS materials, count(x) AS values ORDER BY values DESC;
++"""
++
++
++def neo4j_zip(data: dict) -> bytes:
++    """nodes.csv + relationships.csv + load script, with one Measurement node
++    per value (the full graph, not the aggregated edges)."""
++    nodes, status = data["nodes"], data["status"]
++    nid = lambda i: f"{nodes[i]['t']}{i}"  # noqa: E731
++    nbuf, rbuf = io.StringIO(), io.StringIO()
++    nw, rw = csv.writer(nbuf), csv.writer(rbuf)
++    nw.writerow(["id", "label", "name", "material_class", "abbreviation", "trade_grade",
++                 "matrix_as_reported", "fiber_as_reported", "manufacturer_as_reported",
++                 "category", "lane", "pdf_filename", "doi", "year", "measurements", "verified",
++                 "value", "value_si", "unit_canonical", "test_condition", "status", "page",
++                 "process_type", "process_conditions"])
++    for i, n in enumerate(nodes):
++        nw.writerow([nid(i), _LABEL.get(n["t"], n["t"]), n.get("l", ""), n.get("c", ""),
++                     n.get("ab", ""), n.get("g", ""), n.get("mx", ""), n.get("fb", ""),
++                     n.get("mf", ""), n.get("sec", ""), n.get("lane", ""), n.get("f", ""),
++                     n.get("doi", ""), n.get("yr", ""), n.get("n", ""), n.get("v", ""),
++                     "", "", "", "", "", "", "", ""])
++    rw.writerow(["start", "end", "type"])
++    for e in data["edges"]:
++        if e[2] in ("HAS_MATRIX", "HAS_FIBER", "IS_A", "MADE_BY", "IN_CATEGORY"):
++            rw.writerow([nid(e[0]), nid(e[1]), e[2]])
++    for j, m in enumerate(data["meas"]):
++        xid = f"X{j}"
++        k = m[9] if len(m) > 9 else None
++        nw.writerow([xid, "Measurement", f"{nodes[m[1]]['l']}: {m[3]}", "", "", "", "", "", "",
++                     "", "", "", "", "", "", "", m[3], "" if m[7] is None else m[7], m[8], m[4],
++                     status[m[5]] if m[5] < len(status) else "", m[6],
++                     nodes[k]["l"] if k is not None else "", m[10] if len(m) > 10 else ""])
++        rw.writerow([nid(m[0]), xid, "HAS_MEASUREMENT"])
++        rw.writerow([xid, nid(m[1]), "OF_PROPERTY"])
++        rw.writerow([xid, nid(m[2]), "REPORTED_IN"])
++        if k is not None:
++            rw.writerow([xid, nid(k), "MADE_WITH"])
++    out = io.BytesIO()
++    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
++        z.writestr("nodes.csv", nbuf.getvalue())
++        z.writestr("relationships.csv", rbuf.getvalue())
++        z.writestr("load_neo4j.cypher", _CYPHER)
++        z.writestr("README.txt",
++                   "AIM composites knowledge graph, generated %s from the live agent database.\n"
++                   "%s measured values, %s materials, %s properties, %s source documents.\n"
++                   "Families (Polymer, Fiber nodes) and merged property names are inferred by "
++                   "rules in agent/kg.py, not by the extraction agent.\n"
++                   % (data.get("generated_at", ""), f"{data['counts']['values']:,}",
++                      f"{data['counts']['materials']:,}", f"{data['counts']['properties']:,}",
++                      f"{data['counts']['sources']:,}"))
++    return out.getvalue()
++
++
++# ---------------------------------------------------------------------------
++# the explorer page (one HTML template for the Space and for a standalone file)
++# ---------------------------------------------------------------------------
++_TEMPLATE = Path(__file__).resolve().parent / "kg_explorer.html"
++_BOOT_MARK = "/*__KG_BOOT__*/"
++
++
++def explorer_html(*, data_url: str = "", gz_url: str = "", meta_url: str = "",
++                  inline_gz: Optional[bytes] = None, theme: str = "dark", live: bool = True,
++                  embedded: bool = True, title: str = "AIM Composites Knowledge Graph",
++                  poll_seconds: int = 60) -> str:
++    """The explorer with its boot configuration filled in. Give it URLs to
++    fetch the data from, or `inline_gz` to embed the data in the page. With
++    `meta_url` the open page checks that small file every `poll_seconds` and
++    swaps in the new graph when the database has changed."""
++    boot = {"dataUrl": data_url, "gzUrl": gz_url, "metaUrl": meta_url, "theme": theme,
++            "live": live, "embedded": embedded, "title": title, "pollSeconds": poll_seconds,
++            "inline": base64.b64encode(inline_gz).decode("ascii") if inline_gz else ""}
++    html = _TEMPLATE.read_text(encoding="utf-8")
++    return html.replace(_BOOT_MARK, "window.KG_BOOT = " + json.dumps(boot) + ";", 1)
++
++
++def _main() -> int:
++    import argparse
++    ap = argparse.ArgumentParser(description="Export the knowledge graph from the configured database")
++    ap.add_argument("--out", default="kg_export")
++    ap.add_argument("--no-neo4j", action="store_true")
++    args = ap.parse_args()
++    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
++    out = Path(args.out)
++    out.mkdir(parents=True, exist_ok=True)
++    os.environ.setdefault("AGENT_KG_STATIC_DIR", str(out))
++    snap = current(force=True)
++    (out / "explorer.html").write_text(
++        explorer_html(inline_gz=snap.gz, theme="auto", live=False, embedded=False), encoding="utf-8")
++    if not args.no_neo4j:
++        (out / "aim-kg-neo4j.zip").write_bytes(snap.neo4j_zip())
++    print(json.dumps(snap.counts, indent=1))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(_main())
+diff --git a/agent/kg_explorer.html b/agent/kg_explorer.html
+new file mode 100644
+index 0000000..cfb0050
+--- /dev/null
++++ b/agent/kg_explorer.html
+@@ -0,0 +1,722 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<title>AIM Composites Knowledge Graph</title>
++<style>
++/* Three-pane workbench: find on the left, the graph in the middle, the evidence table on the right. */
++:root {
++  --bg: #f3f5f8; --panel: #ffffff; --panel-2: #f7f9fb; --line: #dbe1e9; --line-2: #c5cdd8;
++  --fg: #17202b; --fg-2: #4c5969; --fg-3: #77838f;
++  --accent: #1c5cab; --accent-soft: #e4eefb;
++  --m: #2a78d6; --p: #eb6834; --f: #1baf7a; --r: #eda100; --s: #e87ba4; --u: #008300; --c: #8a94a0; --k: #4a3aa7;
++  --ok: #0f7a4d; --ok-soft: #e1f3ea; --warn: #9a5b00; --warn-soft: #fbeed6;
++  --edge: #b5bfcc; --edge-hi: #44566b; --ring: rgba(23,32,43,0.10); --ring-fill: rgba(23,32,43,0.025);
++  --display: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
++  --body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
++  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
++  color-scheme: light;
++}
++:root[data-theme="dark"] {
++  --bg: #0e0e0e; --panel: #151515; --panel-2: #1c1c1b; --line: rgba(255,255,255,0.12); --line-2: rgba(255,255,255,0.22);
++  --fg: #f3f3f1; --fg-2: #c2c1bb; --fg-3: #8f8e88;
++  --accent: #6da7ec; --accent-soft: rgba(57,135,229,0.18);
++  --m: #3987e5; --p: #d95926; --f: #199e70; --r: #c98500; --s: #d55181; --u: #2a9a2a; --c: #8f8e88; --k: #9085e9;
++  --ok: #5fd35f; --ok-soft: rgba(12,163,12,0.16); --warn: #fab219; --warn-soft: rgba(250,178,25,0.14);
++  --edge: #4a4a45; --edge-hi: #c2c1bb; --ring: rgba(255,255,255,0.10); --ring-fill: rgba(255,255,255,0.022);
++  color-scheme: dark;
++}
++* { box-sizing: border-box; }
++html, body { height: 100%; margin: 0; }
++body { background: var(--bg); color: var(--fg); font: 14px/1.45 var(--body); display: flex; flex-direction: column; }
++button, input { font: inherit; color: inherit; }
++button { cursor: pointer; }
++[hidden] { display: none !important; }
++:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
++
++header { padding: 10px 16px 9px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; }
++h1 { font: 700 18px/1.15 var(--display); margin: 0; letter-spacing: -0.01em; }
++.sub { color: var(--fg-2); font-size: 12.5px; }
++.sub b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
++.head-main { flex: 1 1 300px; min-width: 0; display: grid; gap: 2px; }
++.toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg-2); }
++.toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
++.live { display: inline-flex; align-items: center; gap: 6px; }
++.live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
++.grown { color: var(--ok); font-weight: 600; }
++
++main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 270px minmax(0, 1fr) minmax(320px, 440px); gap: 0; }
++.pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
++#find { border-right: 1px solid var(--line); }
++#detail { border-left: 1px solid var(--line); }
++.pane-pad { padding: 12px 14px; }
++.label { font: 600 11px/1 var(--body); letter-spacing: 0.07em; text-transform: uppercase; color: var(--fg-3); }
++
++#q { width: 100%; padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel-2); }
++.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
++.chip { border: 1px solid var(--line-2); background: transparent; border-radius: 999px; padding: 3px 9px 3px 7px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); }
++.chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); }
++.sw { width: 10px; height: 10px; flex: none; display: inline-block; }
++.sw.M { background: var(--m); border-radius: 50%; }
++.sw.P { background: var(--p); border-radius: 2px; }
++.sw.F { background: var(--f); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
++.sw.R { background: var(--r); transform: rotate(45deg) scale(0.82); }
++.sw.S { background: transparent; border: 2.5px solid var(--s); border-radius: 2px; }
++.sw.U { background: var(--u); clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%); }
++.sw.C { background: var(--c); border-radius: 50%; }
++.sw.K { background: transparent; border: 2.5px solid var(--k); border-radius: 50%; }
++#results { flex: 1 1 auto; overflow: auto; border-top: 1px solid var(--line); }
++.res { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 8px; align-items: center; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 7px 14px; }
++.res:hover, .res.cur { background: var(--accent-soft); }
++.res .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.res .t small { color: var(--fg-3); }
++.res .n { font-size: 12px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
++.hint { color: var(--fg-3); font-size: 12.5px; padding: 10px 14px; }
++
++#stage { position: relative; background: var(--bg); min-height: 0; display: flex; flex-direction: column; }
++.bar { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
++.btn { border: 1px solid var(--line-2); background: var(--panel-2); border-radius: 6px; padding: 5px 10px; font-size: 12.5px; }
++.btn:hover { border-color: var(--accent); }
++.btn:disabled { opacity: 0.45; cursor: default; }
++.btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
++#crumb { font-size: 13px; color: var(--fg-2); min-width: 0; flex: 1 1 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++#crumb b { color: var(--fg); font-weight: 600; }
++#canvasWrap { flex: 1 1 auto; min-height: 0; position: relative; }
++canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
++#tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 9px; font-size: 12.5px; max-width: 300px; box-shadow: 0 4px 14px rgba(0,0,0,0.22); z-index: 3; }
++#tip .k { color: var(--fg-3); font-size: 11.5px; }
++#legend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12px; color: var(--fg-2); }
++#legend span { display: inline-flex; align-items: center; gap: 6px; }
++#note { position: absolute; left: 12px; bottom: 10px; font-size: 12px; color: var(--fg-2); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; max-width: calc(100% - 24px); }
++
++#detailBody { flex: 1 1 auto; overflow: auto; }
++.d-head { padding: 14px 14px 10px; border-bottom: 1px solid var(--line); }
++.d-type { display: inline-flex; align-items: center; gap: 6px; font: 600 11px/1 var(--body); letter-spacing: 0.07em; text-transform: uppercase; color: var(--fg-3); }
++.d-title { font: 600 17px/1.2 var(--display); margin: 6px 0 4px; overflow-wrap: anywhere; }
++.facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; font-size: 13px; margin: 8px 0 0; }
++.facts dt { color: var(--fg-3); }
++.facts dd { margin: 0; overflow-wrap: anywhere; }
++.link, a.ext { border: 0; background: transparent; padding: 0; color: var(--accent); text-align: left; text-decoration: underline; text-decoration-color: transparent; }
++.link:hover, a.ext:hover { text-decoration-color: currentColor; }
++.sec { padding: 12px 14px 4px; }
++.sec h3 { font: 600 11px/1 var(--body); letter-spacing: 0.07em; text-transform: uppercase; color: var(--fg-3); margin: 0 0 8px; display: flex; justify-content: space-between; gap: 8px; }
++.tbl-wrap { overflow-x: auto; }
++table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
++table.wide { min-width: 640px; }
++th { text-align: left; font-weight: 500; color: var(--fg-3); padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line-2); white-space: nowrap; }
++td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
++td.v { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; overflow-wrap: normal; }
++td.c { color: var(--fg-2); }
++td.src { color: var(--fg-2); white-space: nowrap; overflow-wrap: normal; }
++td.nm { min-width: 104px; }
++td.pr small { color: var(--fg-3); display: block; }
++.pill { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
++.pill.ok { background: var(--ok-soft); color: var(--ok); }
++.pill.fl { background: var(--warn-soft); color: var(--warn); }
++.more { margin: 8px 0 14px; }
++.stat-row { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--fg-2); margin-top: 6px; }
++.stat-row b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
++.list-btn { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 8px; align-items: center; width: 100%; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; padding: 5px 0; font-size: 13px; }
++.list-btn:hover { background: var(--accent-soft); }
++.list-btn .n { font-size: 12px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
++#loading { padding: 40px 16px; color: var(--fg-2); }
++
++body.embedded h1 { display: none; }
++body.embedded header { padding: 8px 14px; }
++body.embedded main { grid-template-columns: 250px minmax(0, 1fr) minmax(300px, 400px); }
++body.embedded { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
++@media (max-width: 1050px) {
++  html, body { height: auto; }
++  main { display: flex; flex-direction: column; }
++  #find, #detail { border: 0; border-bottom: 1px solid var(--line); }
++  #results { max-height: 240px; }
++  #canvasWrap { height: 460px; flex: none; }
++  #detailBody { overflow: visible; }
++  #stage { order: 2; } #find { order: 1; } #detail { order: 3; }
++}
++@media (max-width: 480px) { #canvasWrap { height: 360px; } }
++</style>
++</head>
++<body>
++<header>
++  <div class="head-main">
++    <h1 id="title">AIM Composites Knowledge Graph</h1>
++    <div class="sub" id="summary">Loading the graph…</div>
++  </div>
++  <label class="toggle" for="okOnly"><input type="checkbox" id="okOnly"> Verified values only</label>
++</header>
++
++<main>
++  <section class="pane" id="find" aria-label="Find a node">
++    <div class="pane-pad">
++      <label class="label" for="q">Find</label>
++      <input id="q" type="search" placeholder="PEEK, tensile strength, Hexcel…" autocomplete="off" style="margin-top:6px">
++      <div class="chips" id="chips" role="group" aria-label="Filter by type"></div>
++    </div>
++    <div id="results"></div>
++  </section>
++
++  <section id="stage" aria-label="Graph">
++    <div class="bar">
++      <button class="btn" id="back" disabled>Back</button>
++      <button class="btn" id="mapBtn">Whole database</button>
++      <button class="btn" id="pairsBtn">Matrix and fiber pairs</button>
++      <div id="crumb"></div>
++      <button class="btn" id="locate" hidden>Show on the map</button>
++    </div>
++    <div id="canvasWrap">
++      <canvas id="cv" aria-label="Graph view. The same information is listed in the panel beside it."></canvas>
++      <div id="tip" hidden></div>
++      <div id="note" hidden></div>
++    </div>
++    <div id="legend"></div>
++  </section>
++
++  <section class="pane" id="detail" aria-label="Details">
++    <div id="detailBody"><div id="loading">Loading the graph…</div></div>
++  </section>
++</main>
++
++<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
++<script>
++/*__KG_BOOT__*/
++(() => {
++const BOOT = window.KG_BOOT || { dataUrl: 'kg-data.json', theme: 'auto', live: false, embedded: false };
++const mqDark = matchMedia('(prefers-color-scheme: dark)');
++function applyTheme() { const t = BOOT.theme === 'auto' ? (mqDark.matches ? 'dark' : 'light') : (BOOT.theme || 'light'); document.documentElement.setAttribute('data-theme', t); }
++applyTheme();
++if (BOOT.title) { document.getElementById('title').textContent = BOOT.title; }
++if (BOOT.embedded) document.body.classList.add('embedded');
++
++const TYPE = { M: 'Material', P: 'Polymer family', F: 'Fiber family', R: 'Property', S: 'Source document', U: 'Manufacturer', C: 'Property category', K: 'Processing route' };
++const TYPE_PL = { M: 'Materials', P: 'Polymer families', F: 'Fiber families', R: 'Properties', S: 'Sources', U: 'Manufacturers', K: 'Processing routes' };
++const STATUS_NAME = { ok: 'verified', figure_estimate: 'graph estimate', unit_review: 'unit check', unverified: 'not found in text', out_of_range: 'out of range', empty_value: 'empty' };
++const REL = { HAS_MATRIX: 'matrix', HAS_FIBER: 'reinforcement', IS_A: 'is a', MADE_BY: 'made by', HAS_PROPERTY: 'has values for', REPORTED_IN: 'reported in', IN_CATEGORY: 'category', PROCESSED_BY: 'made by this route', CO: 'used together' };
++const WEIGHTED = { HAS_PROPERTY: 1, REPORTED_IN: 1, PROCESSED_BY: 1 };
++const HUB = 'PFU';
++const $ = id => document.getElementById(id);
++const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
++const fmt = n => Number(n || 0).toLocaleString('en-US');
++
++let D, N, adj, measBy = { m: [], p: [], s: [], k: [] }, okOnly = false, typeFilter = null, STATUS_LABEL = [], OK = 0;
++let view = { kind: 'map' }, history = [];
++let gNodes = [], gLinks = [], sim = null, transform = null, hover = null, colors = {}, autoFit = true;
++let mapNodes = [], mapEdges = [], mapReady = false, mapMoving = false, mapIdle = null;
++
++function fail(msg) { $('summary').textContent = msg; $('detailBody').innerHTML = '<div id="loading">' + esc(msg) + '</div>'; }
++async function gunzip(buf) {
++  const ds = new DecompressionStream('gzip');
++  const out = new Response(new Blob([buf]).stream().pipeThrough(ds));
++  return JSON.parse(await out.text());
++}
++async function loadData(fresh) {
++  const canGz = typeof DecompressionStream === 'function';
++  const url = u => fresh ? u.split('?')[0] + '?t=' + Date.now() : u;
++  if (BOOT.inline && !fresh) {
++    if (!canGz) throw new Error('this browser cannot unpack the embedded data');
++    const bin = atob(BOOT.inline), buf = new Uint8Array(bin.length);
++    for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
++    return gunzip(buf);
++  }
++  if (BOOT.gzUrl && canGz) {
++    try { const r = await fetch(url(BOOT.gzUrl), { cache: 'no-cache' }); if (r.ok) return await gunzip(await r.arrayBuffer()); } catch (e) { /* fall through to the plain file */ }
++  }
++  const r = await fetch(url(BOOT.dataUrl || 'kg-data.json'), { cache: 'no-cache' });
++  if (!r.ok) throw new Error('HTTP ' + r.status);
++  return r.json();
++}
++if (typeof d3 === 'undefined') fail('The drawing library (d3) could not be loaded from cdnjs.cloudflare.com. Check the network and reload.');
++else loadData().then(init).catch(e => fail('Could not load the graph data (' + (e && e.message || e) + ').'));
++
++let wired = false, rows0 = null, pollTimer = null;
++const nodeKey = n => n.t + '|' + (n.tb || '') + '|' + n.l;
++function init(data) { setData(data, false); startPolling(); }
++
++/* Load a graph. With keep = true (a newer graph arrived while the page was open) the current
++   view survives: the same node stays open, and the map keeps its zoom and position. */
++function setData(data, keep) {
++  const prevKey = keep && view.kind === 'node' && N ? nodeKey(N[view.i]) : null;
++  const prevKind = keep ? view.kind : null, prevT = keep ? transform : null;
++  D = data; N = D.nodes; measBy = { m: [], p: [], s: [], k: [] }; mapReady = false; hover = null;
++  STATUS_LABEL = (D.status || []).map(s => STATUS_NAME[s] || String(s).replace(/_/g, ' '));
++  OK = Math.max(0, (D.status || ['ok']).indexOf('ok'));
++  adj = N.map(() => []);
++  for (const e of D.edges) {
++    const [a, b, t, w = 1, wok = WEIGHTED[t] ? 0 : 1] = e;
++    adj[a].push({ o: b, t, w, wok, out: true }); adj[b].push({ o: a, t, w, wok, out: false });
++  }
++  N.forEach((n, i) => { n.i = i; });
++  D.meas.forEach((m, j) => {
++    (measBy.m[m[0]] ||= []).push(j); (measBy.p[m[1]] ||= []).push(j); (measBy.s[m[2]] ||= []).push(j);
++    if (m[9] != null) (measBy.k[m[9]] ||= []).push(j);
++  });
++  // older data files carry no material counts on families and manufacturers
++  if (!N.some(n => HUB.includes(n.t) && n.n)) {
++    N.forEach(n => { if (HUB.includes(n.t)) { n.n = 0; n.v = 0; } });
++    N.forEach(n => { if (n.t === 'M') for (const e of adj[n.i]) if (HUB.includes(N[e.o].t)) { N[e.o].n++; if (n.v) N[e.o].v++; } });
++  }
++  const cnt0 = t => N.filter(n => n.t === t).length;
++  const C = D.counts || {};
++  const total = C.rows ?? D.meas.length, ok = C.verified ?? D.meas.filter(m => m[5] === OK).length;
++  if (rows0 == null) rows0 = total;
++  const when = D.generated_at ? D.generated_at.replace('T', ' ').slice(0, 16) + ' UTC' : (D.snapshot || '');
++  const grown = keep && total !== rows0 ? ` · <span class="grown">${total > rows0 ? '+' : ''}${fmt(total - rows0)} values since this page was opened</span>` : '';
++  const fresh = BOOT.live
++    ? `<span class="live"><i></i>live from the database, rebuilt ${esc(when)}</span>`
++    : (when ? 'snapshot ' + esc(when) : '');
++  $('summary').innerHTML = `<b>${fmt(cnt0('M'))}</b> materials · <b>${fmt(cnt0('R'))}</b> properties · <b>${fmt(cnt0('S'))}</b> source documents · <b>${fmt(total)}</b> measured values, <b>${fmt(ok)}</b> verified${fresh ? ' · ' + fresh : ''}${grown}`;
++  const hasK = cnt0('K') > 0;
++  if (typeFilter === 'K' && !hasK) typeFilter = null;
++  const chipTypes = Object.keys(TYPE_PL).filter(t => t !== 'K' || hasK);
++  $('chips').innerHTML = chipTypes.map(t => `<button class="chip" data-t="${t}" aria-pressed="${t === typeFilter}"><i class="sw ${t}"></i>${TYPE_PL[t]}</button>`).join('');
++  $('legend').innerHTML = ['M', 'P', 'F', 'R', 'S', 'U'].concat(hasK ? ['K'] : []).map(t => `<span><i class="sw ${t}"></i>${TYPE[t]}</span>`).join('') + '<span style="color:var(--fg-3)">Size = number of values or materials. Click a node to open it.</span>';
++  if (!wired) { wire(); wired = true; }
++  history = [];
++  if (keep) {
++    let j = null;
++    if (prevKey) for (const n of N) if (nodeKey(n) === prevKey) { j = n.i; break; }
++    view = j != null ? { kind: 'node', i: j } : { kind: prevKind === 'pairs' ? 'pairs' : 'map' };
++  }
++  if (view.kind === 'map' && !N.some(n => n.x != null)) view = { kind: 'pairs' };   // data without map positions
++  search(); render();
++  if (keep && prevT && view.kind === 'map' && prevKind === 'map') { autoFit = false; setTransform(prevT); draw(); }
++}
++function wire() {
++  $('chips').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; typeFilter = typeFilter === b.dataset.t ? null : b.dataset.t; document.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', c.dataset.t === typeFilter)); search(); });
++  $('q').addEventListener('input', search);
++  $('okOnly').addEventListener('change', e => { okOnly = e.target.checked; mapReady = false; search(); render(); });
++  $('mapBtn').addEventListener('click', () => go({ kind: 'map' }));
++  $('pairsBtn').addEventListener('click', () => go({ kind: 'pairs' }));
++  $('locate').addEventListener('click', () => { if (view.kind === 'node') go({ kind: 'map', focus: view.i }); });
++  $('back').addEventListener('click', () => { if (history.length) { view = history.pop(); render(); } });
++  document.addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) go({ kind: 'node', i: +b.dataset.go }); });
++  setupCanvas(); readColors();
++  mqDark.addEventListener('change', () => { applyTheme(); readColors(); draw(); });
++}
++/* The page follows the database while it is open: a small file says when the graph was last
++   rebuilt; when that changes, the new graph is fetched and swapped in. */
++function startPolling() {
++  if (!BOOT.metaUrl || pollTimer) return;
++  const every = Math.max(15, BOOT.pollSeconds || 60) * 1000;
++  pollTimer = setInterval(async () => {
++    if (document.hidden || !D) return;
++    try {
++      const r = await fetch(BOOT.metaUrl.split('?')[0] + '?t=' + Date.now(), { cache: 'no-store' });
++      if (!r.ok) return;
++      const meta = await r.json();
++      if (!meta.generated_at || meta.generated_at === D.generated_at) return;
++      const data = await loadData(true);
++      if (data && data.generated_at !== D.generated_at) setData(data, true);
++    } catch (e) { /* keep showing the graph we have */ }
++  }, every);
++}
++
++const cnt = n => okOnly ? (n.v || 0) : (n.n || 0);
++const ew = e => WEIGHTED[e.t] ? (okOnly ? e.wok : e.w) : 1;
++function go(v) { history.push(view); if (history.length > 50) history.shift(); view = v; render(); }
++
++/* ---------- search ---------- */
++function search() {
++  const q = $('q').value.trim().toLowerCase();
++  let pool = N.filter(n => n.t !== 'C' && (!typeFilter || n.t === typeFilter) && cnt(n) > 0);
++  let res;
++  if (!q) res = pool.sort((a, b) => cnt(b) - cnt(a)).slice(0, 60);
++  else {
++    const hit = n => { const l = n.l.toLowerCase(); const extra = ((n.ab || '') + ' ' + (n.g || '') + ' ' + (n.mf || '') + ' ' + (n.doi || '') + ' ' + (n.f || '')).toLowerCase(); return l === q ? 4 : l.startsWith(q) ? 3 : l.includes(q) ? 2 : extra.includes(q) ? 1 : 0; };
++    res = pool.map(n => [hit(n), n]).filter(x => x[0]).sort((a, b) => b[0] - a[0] || cnt(b[1]) - cnt(a[1])).slice(0, 80).map(x => x[1]);
++  }
++  $('results').innerHTML = res.length ? res.map(n => `<button class="res${view.i === n.i ? ' cur' : ''}" data-go="${n.i}"><i class="sw ${n.t}"></i><span class="t">${esc(n.l)}${n.t === 'M' && (n.g || n.mf) ? ` <small>${esc([n.g, n.mf].filter(Boolean).join(' · '))}</small>` : ''}</span><span class="n">${fmt(cnt(n))}</span></button>`).join('')
++    : `<div class="hint">Nothing matches${okOnly ? ' among verified values. Untick “Verified values only” to include flagged rows.' : '.'}</div>`;
++  if (!q && res.length) $('results').insertAdjacentHTML('afterbegin', `<div class="hint">Most-connected ${typeFilter ? TYPE_PL[typeFilter].toLowerCase() : 'nodes'}. The number is ${typeFilter && HUB.includes(typeFilter) ? 'materials' : 'values or materials'}.</div>`);
++}
++
++/* ---------- graph building (pair map and single-node views) ---------- */
++function buildPairs() {
++  const co = new Map(), deg = new Map();
++  for (const n of N) {
++    if (n.t !== 'M' || n.c !== 'Composite' || !cnt(n)) continue;
++    let p = null, f = null;
++    for (const e of adj[n.i]) { if (e.t === 'HAS_MATRIX') p = e.o; if (e.t === 'HAS_FIBER') f = e.o; }
++    if (p != null) deg.set(p, (deg.get(p) || 0) + 1);
++    if (f != null) deg.set(f, (deg.get(f) || 0) + 1);
++    if (p != null && f != null) { const k = p + '|' + f; co.set(k, (co.get(k) || 0) + 1); }
++  }
++  const keep = new Set([...deg.entries()].filter(([, d]) => d >= 6).map(([i]) => i));
++  const nodes = [...keep].map(i => ({ i, size: deg.get(i) }));
++  const links = [...co.entries()].map(([k, w]) => { const [a, b] = k.split('|').map(Number); return { a, b, w, t: 'CO' }; }).filter(l => keep.has(l.a) && keep.has(l.b) && l.w >= 3);
++  return { nodes, links, note: 'Composites in the database, by matrix family and reinforcement. Line weight = number of composite materials that pair the two. Families with fewer than 6 composites are left out of this view.' };
++}
++function coFamilies(i) {
++  const c = new Map();
++  for (const e of adj[i]) { const m = N[e.o]; if (m.t !== 'M' || m.c !== 'Composite' || !cnt(m)) continue;
++    for (const e2 of adj[m.i]) if ((e2.t === 'HAS_MATRIX' || e2.t === 'HAS_FIBER') && e2.o !== i) c.set(e2.o, (c.get(e2.o) || 0) + 1); }
++  return [...c.entries()].sort((a, b) => b[1] - a[1]);
++}
++function buildEgo(i) {
++  const c = N[i], nodes = [{ i, size: Math.max(cnt(c), 1), center: true }], links = [], notes = [];
++  const add = (list, cap, t, wOf) => { const shown = list.slice(0, cap); for (const x of shown) { nodes.push({ i: x.o, size: Math.max(1, x.size) }); links.push({ a: i, b: x.o, w: wOf ? wOf(x) : 1, t: x.t || t }); }
++    if (list.length > cap) notes.push(`${cap} of ${fmt(list.length)} ${t}`); };
++  const nb = adj[i].map(e => ({ ...e, size: cnt(N[e.o]), wv: ew(e) })).filter(e => e.wv > 0 && (N[e.o].t === 'C' || cnt(N[e.o]) > 0 || HUB.includes(N[e.o].t)));
++  const by = t => nb.filter(e => N[e.o].t === t);
++  if (c.t === 'M') {
++    add(by('P'), 3, 'polymer families'); add(by('F'), 3, 'fiber families'); add(by('U'), 2, 'manufacturers');
++    add(by('K').sort((a, b) => b.wv - a.wv), 5, 'processing routes', x => x.wv);
++    add(by('S').sort((a, b) => b.wv - a.wv), 10, 'sources', x => x.wv);
++    add(by('R').sort((a, b) => b.wv - a.wv || b.size - a.size), 26, 'properties', x => x.wv);
++  } else if (c.t === 'P' || c.t === 'F') {
++    add(by('M').sort((a, b) => b.size - a.size), 36, 'materials');
++    const co = coFamilies(i).slice(0, 8);
++    for (const [o, w] of co) { nodes.push({ i: o, size: w }); links.push({ a: i, b: o, w, t: 'CO' }); }
++  } else if (c.t === 'R') {
++    add(by('M').sort((a, b) => b.wv - a.wv || b.size - a.size), 40, 'materials', x => x.wv); add(by('C'), 1, 'categories');
++  } else if (c.t === 'S' || c.t === 'K') {
++    add(by('M').sort((a, b) => b.wv - a.wv), 40, 'materials', x => x.wv);
++  } else if (c.t === 'U') {
++    add(by('M').sort((a, b) => b.size - a.size), 40, 'materials');
++  } else { add(by('R').sort((a, b) => b.size - a.size), 40, 'properties'); }
++  return { nodes, links, note: notes.length ? 'Showing ' + notes.join(', ') + '. The full list is in the panel.' : '' };
++}
++
++/* ---------- the whole-database map (positions come with the data) ---------- */
++const MAPR = { M: [1.5, 0.42, 8], S: [1.3, 0.30, 6], P: [4, 0.3, 9], F: [4, 0.3, 9], R: [2.5, 0.32, 13], C: [5, 0, 5], K: [3, 0.4, 12] };
++const MINPX = { M: 1.15, S: 1.15, P: 3.4, F: 3.4, R: 2.2, C: 2.6, K: 2.6 }, MAXPX = { M: 9, S: 6.5, P: 12, F: 12, R: 13, C: 7, K: 12 };
++const effR = (n, k) => Math.min(Math.max(n.r, MINPX[n.t] / k), MAXPX[n.t] / k);
++function buildMap() {
++  mapNodes = [];
++  for (const n of N) {
++    if (n.x == null) continue;
++    const c = cnt(n), isHub = n.t === 'P' || n.t === 'F' || n.t === 'C';
++    if (!c && !isHub) continue;
++    const [r0, k, cap] = MAPR[n.t] || [2, 0.3, 8];
++    mapNodes.push({ i: n.i, x: n.x, y: n.y, r: Math.min(cap, r0 + k * Math.sqrt(c)), t: n.t, size: c });
++  }
++  const on = new Map(mapNodes.map(m => [m.i, m]));
++  mapEdges = [];
++  for (const e of D.edges) {
++    const t = e[2];
++    if (t !== 'REPORTED_IN' && t !== 'HAS_FIBER' && t !== 'IN_CATEGORY') continue;
++    const a = on.get(e[0]), b = on.get(e[1]);
++    if (!a || !b) continue;
++    if (t === 'REPORTED_IN' && !(okOnly ? e[4] : e[3])) continue;
++    mapEdges.push({ a, b, t });
++  }
++  gNodes = mapNodes; gLinks = [];
++  mapReady = true;
++}
++function fitMap(focus) {
++  if (!W || !mapNodes.length) return;
++  if (focus != null) {
++    const n = N[focus];
++    if (n && n.x != null) { const k = 3.2; setTransform(d3.zoomIdentity.translate(W / 2 - k * n.x, H / 2 - k * n.y).scale(k)); return; }
++  }
++  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
++  for (const c of (D.clusters || [])) { x0 = Math.min(x0, c.x - c.r); x1 = Math.max(x1, c.x + c.r); y0 = Math.min(y0, c.y - c.r - 26); y1 = Math.max(y1, c.y + c.r); }
++  if (x0 > x1) for (const n of mapNodes) { x0 = Math.min(x0, n.x); x1 = Math.max(x1, n.x); y0 = Math.min(y0, n.y); y1 = Math.max(y1, n.y); }
++  const pad = 22, k = Math.min(4, (W - 2 * pad) / Math.max(x1 - x0, 1), (H - 2 * pad) / Math.max(y1 - y0, 1));
++  setTransform(d3.zoomIdentity.translate(W / 2 - k * (x0 + x1) / 2, H / 2 - k * (y0 + y1) / 2).scale(k));
++}
++function setTransform(t) { transform = t; d3.select(cv).property('__zoom', t); }
++function drawMap() {
++  const k = transform.k, tx = transform.x, ty = transform.y;
++  const vx0 = -tx / k, vy0 = -ty / k, vx1 = (W - tx) / k, vy1 = (H - ty) / k;
++  const inView = (x, y, m) => x > vx0 - m && x < vx1 + m && y > vy0 - m && y < vy1 + m;
++  const hi = hover ? new Set([hover.i]) : null;
++  if (hover) for (const e of adj[hover.i]) if (ew(e) > 0) hi.add(e.o);
++  // group and cluster outlines
++  ctx.lineWidth = 1 / k;
++  for (const c of (D.clusters || [])) {
++    if (!inView(c.x, c.y, c.r)) continue;
++    ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, 2 * Math.PI);
++    ctx.fillStyle = colors['ring-fill']; ctx.fill(); ctx.strokeStyle = colors.ring; ctx.stroke();
++  }
++  // edges (skipped while the view is moving on big graphs)
++  if (!(mapMoving && mapEdges.length > 15000)) {
++    ctx.lineWidth = 0.6 / k; ctx.strokeStyle = colors.edge;
++    ctx.globalAlpha = hover ? 0.05 : (mapEdges.length > 30000 ? 0.10 : 0.22);
++    ctx.beginPath();
++    for (const e of mapEdges) { if (e.t === 'HAS_FIBER') continue; ctx.moveTo(e.a.x, e.a.y); ctx.lineTo(e.b.x, e.b.y); }
++    ctx.stroke();
++    ctx.globalAlpha = hover ? 0.03 : 0.07; ctx.strokeStyle = colors.f;
++    ctx.beginPath();
++    for (const e of mapEdges) { if (e.t !== 'HAS_FIBER') continue; ctx.moveTo(e.a.x, e.a.y); ctx.lineTo(e.b.x, e.b.y); }
++    ctx.stroke();
++  }
++  if (hover) {
++    const h = N[hover.i]; let drawn = 0;
++    ctx.globalAlpha = 0.85; ctx.strokeStyle = colors['edge-hi']; ctx.lineWidth = 0.9 / k; ctx.beginPath();
++    for (const e of adj[hover.i]) { const o = N[e.o]; if (o.x == null || ew(e) <= 0 || drawn > 900) continue; ctx.moveTo(h.x, h.y); ctx.lineTo(o.x, o.y); drawn++; }
++    ctx.stroke();
++  }
++  // nodes
++  for (const n of mapNodes) {
++    if (!inView(n.x, n.y, 30)) continue;
++    const r = effR(n, k);
++    ctx.globalAlpha = !hi ? (n.t === 'S' ? 0.85 : 1) : (hi.has(n.i) ? 1 : 0.24);
++    if (r * k < 1.7 && (n.t === 'M' || n.t === 'S')) { ctx.fillStyle = colors[n.t.toLowerCase()]; ctx.fillRect(n.x - r, n.y - r, 2 * r, 2 * r); continue; }
++    shape(n.t, n.x, n.y, r);
++    if (n.t === 'S' || n.t === 'K') { ctx.fillStyle = colors.bg; ctx.fill(); ctx.lineWidth = Math.max(1.2 / k, r * 0.34); ctx.strokeStyle = colors[n.t.toLowerCase()]; ctx.stroke(); }
++    else { ctx.fillStyle = colors[n.t.toLowerCase()]; ctx.fill(); if (r * k > 3.5) { ctx.lineWidth = 1 / k; ctx.strokeStyle = colors.bg; ctx.stroke(); } }
++  }
++  if (view.focus != null && N[view.focus].x != null) { const f = N[view.focus]; ctx.globalAlpha = 1; ctx.beginPath(); ctx.arc(f.x, f.y, 11 / k + 4, 0, 2 * Math.PI); ctx.lineWidth = 2 / k; ctx.strokeStyle = colors.fg; ctx.stroke(); }
++  // labels: drawn in screen pixels, largest first, skipped when they would overlap
++  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.globalAlpha = 1; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
++  const taken = [];
++  const label = (s, wx, wy, o) => {
++    const size = o.size || 11.5; ctx.font = `${o.weight || 400} ${size}px system-ui, -apple-system, "Segoe UI", sans-serif`;
++    const w = ctx.measureText(s).width, sx = wx * k + tx + (o.dx || 0), sy = wy * k + ty + (o.dy || 0);
++    const x0 = o.align === 'left' ? sx : sx - w / 2, box = [x0 - 4, sy - size * 0.72, x0 + w + 4, sy + size * 0.72];
++    if (box[2] < 0 || box[0] > W || box[3] < 0 || box[1] > H) return false;
++    if (!o.force) for (const b of taken) if (box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]) return false;
++    taken.push(box);
++    if (o.pill) { ctx.globalAlpha = 0.74; ctx.fillStyle = colors.bg; ctx.beginPath(); ctx.roundRect ? ctx.roundRect(box[0], box[1], box[2] - box[0], box[3] - box[1], 4) : ctx.rect(box[0], box[1], box[2] - box[0], box[3] - box[1]); ctx.fill(); ctx.globalAlpha = 1; }
++    else { ctx.lineWidth = 3; ctx.strokeStyle = colors.bg; ctx.textAlign = 'left'; ctx.strokeText(s, x0, sy); }
++    ctx.textAlign = 'left'; ctx.fillStyle = o.color || colors.fg; ctx.fillText(s, x0, sy);
++    return true;
++  };
++  for (const g of (D.groups || [])) label(g.l.toUpperCase(), g.x, g.y - g.r, { dy: -12, size: 10.5, weight: 600, color: colors['fg-3'], force: true });
++  const cl = (D.clusters || []).filter(c => inView(c.x, c.y, c.r)).sort((a, b) => b.r - a.r);
++  for (const c of cl) {
++    const px = c.r * k; if (px < 9) continue;
++    let l = c.l; if (px < 46 && l.length > 20) l = l.slice(0, 19) + '…';
++    const hubR = c.hub != null ? Math.min(Math.max(7 * k, 3.4), 12) : 0;
++    label(l, c.x, c.y, { dy: hubR + 10, size: px > 70 ? 12.5 : 11.5, weight: 600, pill: true });
++  }
++  if (!mapMoving) {
++    const cand = [];
++    for (const n of mapNodes) {
++      if (n.t === 'P' || n.t === 'F' || n.t === 'C' || n.t === 'S') continue;
++      const rp = effR(n, k) * k, hot = hi && hi.has(n.i) && hi.size < 40;
++      if ((hot || (n.t === 'M' ? (k >= 2.2 && rp >= 3.4) : (rp >= 4.5 && k >= 0.9))) && inView(n.x, n.y, 0)) cand.push(n);
++    }
++    cand.sort((a, b) => b.size - a.size);
++    let nl = 0;
++    for (const n of cand) {
++      if (nl > 220) break;
++      let l = N[n.i].l; if (l.length > 30) l = l.slice(0, 29) + '…';
++      if (label(l, n.x, n.y, { dx: effR(n, k) * k + 5, align: 'left', size: 11, color: colors['fg-2'] })) nl++;
++    }
++  }
++  ctx.textAlign = 'left';
++}
++
++/* ---------- canvas ---------- */
++const cv = $('cv'), ctx = cv.getContext('2d'); let W = 0, H = 0, dpr = 1;
++function readColors() { const cs = getComputedStyle(document.documentElement); for (const k of ['m', 'p', 'f', 'r', 's', 'u', 'c', 'k', 'fg', 'fg-2', 'fg-3', 'bg', 'panel', 'edge', 'edge-hi', 'accent', 'ring', 'ring-fill']) colors[k] = cs.getPropertyValue('--' + k).trim(); }
++function resize() { const r = $('canvasWrap').getBoundingClientRect(); W = r.width; H = r.height; dpr = Math.min(devicePixelRatio || 1, 2); cv.width = W * dpr; cv.height = H * dpr; if (autoFit) { if (view.kind === 'map') fitMap(view.focus); else fit(); } draw(); }
++function setupCanvas() {
++  transform = d3.zoomIdentity;
++  new ResizeObserver(resize).observe($('canvasWrap'));
++  const zoom = d3.zoom().scaleExtent([0.02, 40]).filter(ev => !ev.button && !(view.kind !== 'map' && ev.type === 'mousedown' && pick(ev)))
++    .on('zoom', ev => { transform = ev.transform; if (ev.sourceEvent) { autoFit = false; if (view.kind === 'map') { mapMoving = true; clearTimeout(mapIdle); mapIdle = setTimeout(() => { mapMoving = false; draw(); }, 140); } } draw(); });
++  d3.select(cv).call(zoom).on('dblclick.zoom', null);
++  d3.select(cv).call(d3.drag().filter(ev => view.kind !== 'map' && !ev.button).subject(ev => { const n = pick(ev.sourceEvent); return n || null; })
++    .on('start', ev => { autoFit = false; if (!ev.active && sim) sim.alphaTarget(0.25).restart(); ev.subject.fx = ev.subject.x; ev.subject.fy = ev.subject.y; ev.subject._moved = false; })
++    .on('drag', ev => { const [x, y] = transform.invert(d3.pointer(ev.sourceEvent, cv)); ev.subject.fx = x; ev.subject.fy = y; ev.subject._moved = true; })
++    .on('end', ev => { if (!ev.active && sim) sim.alphaTarget(0); ev.subject.fx = ev.subject.fy = null; if (!ev.subject._moved && !ev.subject.center) go({ kind: 'node', i: ev.subject.i }); }));
++  let downAt = null;
++  cv.addEventListener('pointerdown', ev => { downAt = [ev.clientX, ev.clientY]; });
++  cv.addEventListener('click', ev => { if (view.kind !== 'map' || !downAt) return; if (Math.hypot(ev.clientX - downAt[0], ev.clientY - downAt[1]) > 4) return; const n = pick(ev); if (n) go({ kind: 'node', i: n.i }); });
++  cv.addEventListener('mousemove', ev => { const n = pick(ev); if (n !== hover) { hover = n; draw(); } tip(ev, n); });
++  cv.addEventListener('mouseleave', () => { hover = null; $('tip').hidden = true; draw(); });
++}
++function pick(ev) { const [px, py] = d3.pointer(ev, cv); const [x, y] = transform.invert([px, py]); let best = null, bd = 1e9; const slack = (view.kind === 'map' ? 4 : 6) / transform.k;
++  const isMap = view.kind === 'map';
++  for (const n of gNodes) { const d = Math.hypot(n.x - x, n.y - y) - (isMap ? effR(n, transform.k) : n.r); if (d < slack && d < bd) { bd = d; best = n; } } return best; }
++function tip(ev, n) {
++  const t = $('tip'); if (!n) { t.hidden = true; cv.style.cursor = 'grab'; return; }
++  cv.style.cursor = n.center ? 'grab' : 'pointer';
++  const d = N[n.i]; const l = gLinks.find(l => (l.source === n || l.target === n));
++  let rel = '';
++  if (!n.center && l) rel = l.t === 'CO' ? `Used together in ${fmt(l.w)} composite material${l.w > 1 ? 's' : ''}` : WEIGHTED[l.t] ? `${fmt(l.w)} value${l.w > 1 ? 's' : ''}` : REL[l.t];
++  const sub = d.t === 'M' ? [d.c, d.g, d.mf].filter(Boolean).join(' · ') : d.t === 'S' ? [d.lane, d.yr].filter(Boolean).join(' · ') : d.t === 'R' ? d.sec : '';
++  t.innerHTML = `<div class="k">${TYPE[d.t]}${sub ? ' · ' + esc(sub) : ''}</div><div><b>${esc(d.l)}</b></div>${rel && view.kind === 'node' ? `<div class="k">${esc(rel)}</div>` : ''}<div class="k">${HUB.includes(d.t) ? fmt(cnt(d)) + ' materials' : d.t === 'C' ? '' : fmt(cnt(d)) + ' values'}</div>`;
++  t.hidden = false; const r = $('canvasWrap').getBoundingClientRect(); let x = ev.clientX - r.left + 14, y = ev.clientY - r.top + 14;
++  if (x + 310 > r.width) x = Math.max(4, ev.clientX - r.left - t.offsetWidth - 14); if (y + t.offsetHeight > r.height) y = r.height - t.offsetHeight - 4; t.style.left = x + 'px'; t.style.top = y + 'px';
++}
++function shape(t, x, y, r) {
++  ctx.beginPath();
++  if (t === 'P' || t === 'S') { const s = r * 0.9; ctx.roundRect ? ctx.roundRect(x - s, y - s, 2 * s, 2 * s, Math.min(3, s / 2)) : ctx.rect(x - s, y - s, 2 * s, 2 * s); }
++  else if (t === 'F') { const s = r * 1.2; ctx.moveTo(x, y - s); ctx.lineTo(x + s, y + s * 0.8); ctx.lineTo(x - s, y + s * 0.8); ctx.closePath(); }
++  else if (t === 'R') { const s = r * 1.15; ctx.moveTo(x, y - s); ctx.lineTo(x + s, y); ctx.lineTo(x, y + s); ctx.lineTo(x - s, y); ctx.closePath(); }
++  else if (t === 'U') { for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k; ctx[k ? 'lineTo' : 'moveTo'](x + r * 1.1 * Math.cos(a), y + r * 1.1 * Math.sin(a)); } ctx.closePath(); }
++  else ctx.arc(x, y, r, 0, 2 * Math.PI);
++}
++function draw() {
++  if (!W || !transform) return;
++  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
++  ctx.translate(transform.x, transform.y); ctx.scale(transform.k, transform.k);
++  if (view.kind === 'map') { drawMap(); ctx.globalAlpha = 1; return; }
++  const hi = hover ? new Set([hover]) : null;
++  if (hover) for (const l of gLinks) { if (l.source === hover) hi.add(l.target); if (l.target === hover) hi.add(l.source); }
++  for (const l of gLinks) {
++    const on = !hover || l.source === hover || l.target === hover;
++    ctx.globalAlpha = on ? (hover ? 0.95 : 0.7) : 0.12; ctx.strokeStyle = hover && on ? colors['edge-hi'] : colors.edge; ctx.lineWidth = l.lw / transform.k;
++    ctx.setLineDash(l.t === 'CO' && view.kind === 'node' ? [4, 4] : []);
++    ctx.beginPath(); ctx.moveTo(l.source.x, l.source.y); ctx.lineTo(l.target.x, l.target.y); ctx.stroke();
++  }
++  ctx.setLineDash([]);
++  for (const n of gNodes) {
++    const d = N[n.i]; ctx.globalAlpha = !hi || hi.has(n) ? 1 : 0.25;
++    shape(d.t, n.x, n.y, n.r);
++    if (d.t === 'S' || d.t === 'K') { ctx.fillStyle = colors.bg; ctx.fill(); ctx.lineWidth = Math.max(2, n.r * 0.35); ctx.strokeStyle = colors[d.t.toLowerCase()]; ctx.stroke(); }
++    else { ctx.fillStyle = colors[d.t.toLowerCase()]; ctx.fill(); ctx.lineWidth = 2 / transform.k; ctx.strokeStyle = colors.bg; ctx.stroke(); }
++    if (n.center) { shape(d.t, n.x, n.y, n.r + 5); ctx.lineWidth = 2 / transform.k; ctx.strokeStyle = colors.fg; ctx.stroke(); }
++  }
++  const fs = 11.5 / transform.k; ctx.font = `${fs}px system-ui, -apple-system, "Segoe UI", sans-serif`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
++  const many = gNodes.length > 45;
++  for (const n of gNodes) {
++    if (many && !n.center && n.rank > 22 && !(hi && hi.has(n))) continue;
++    ctx.globalAlpha = !hi || hi.has(n) ? 1 : 0.2;
++    let t = N[n.i].t === 'M' && N[n.i].g && !n.center ? N[n.i].g : N[n.i].l; if (t.length > 26) t = t.slice(0, 25) + '…';
++    const x = n.x + n.r + 5 / transform.k, y = n.y;
++    ctx.lineWidth = 3 / transform.k; ctx.strokeStyle = colors.bg; ctx.lineJoin = 'round'; ctx.strokeText(t, x, y);
++    ctx.fillStyle = n.center ? colors.fg : colors['fg-2']; if (n.center) ctx.font = `600 ${fs + 1}px system-ui, -apple-system, "Segoe UI", sans-serif`;
++    ctx.fillText(t, x, y); if (n.center) ctx.font = `${fs}px system-ui, -apple-system, "Segoe UI", sans-serif`;
++  }
++  ctx.globalAlpha = 1;
++}
++function fit() {
++  if (!gNodes.length || !W) return;
++  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
++  for (const n of gNodes) { x0 = Math.min(x0, n.x - n.r); x1 = Math.max(x1, n.x + n.r + 130); y0 = Math.min(y0, n.y - n.r - 8); y1 = Math.max(y1, n.y + n.r + 8); }
++  const pad = 18, k = Math.min(1.25, (W - 2 * pad) / Math.max(x1 - x0, 1), (H - 2 * pad - 30) / Math.max(y1 - y0, 1));
++  setTransform(d3.zoomIdentity.translate(W / 2 - k * (x0 + x1) / 2, (H - 30) / 2 - k * (y0 + y1) / 2).scale(k));
++}
++function layout(g) {
++  if (sim) sim.stop();
++  const maxS = Math.max(...g.nodes.map(n => n.size), 1), maxW = Math.max(...g.links.map(l => l.w), 1);
++  const pairs = view.kind === 'pairs';
++  const rs = d3.scaleSqrt().domain([0, maxS]).range([4, pairs ? 26 : 15]);
++  gNodes = g.nodes.map((n, j) => { const a = j * 2.399963, r0 = 14 * Math.sqrt(j + 0.5); return { ...n, r: n.center ? 13 : rs(n.size), x: r0 * Math.cos(a), y: r0 * Math.sin(a) }; });
++  [...gNodes].sort((a, b) => b.size - a.size).forEach((n, k) => n.rank = k);
++  const byI = new Map(gNodes.map(n => [n.i, n]));
++  gLinks = g.links.map(l => ({ source: byI.get(l.a), target: byI.get(l.b), w: l.w, t: l.t, lw: 0.8 + 4 * Math.sqrt(l.w / maxW) }));
++  sim = d3.forceSimulation(gNodes)
++    .force('link', d3.forceLink(gLinks).distance(l => pairs ? 190 - 90 * Math.sqrt(l.w / maxW) : (l.target.rank % 2 ? 150 : 250)).strength(l => pairs ? 0.05 + 0.5 * (l.w / maxW) : 0.5))
++    .force('charge', d3.forceManyBody().strength(pairs ? -700 : -380))
++    .force('collide', d3.forceCollide().radius(n => n.r + (pairs ? 22 : 16)))
++    .force('x', d3.forceX(n => pairs ? (N[n.i].t === 'P' ? -170 : 170) : 0).strength(pairs ? 0.12 : 0.05))
++    .force('y', d3.forceY(0).strength(pairs ? 0.1 : 0.07))
++    .on('tick', () => { if (autoFit) fit(); draw(); });
++  autoFit = true;
++  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { sim.stop(); sim.tick(250); fit(); draw(); }
++}
++
++/* ---------- details ---------- */
++const nodeBtn = (i, extra = '') => `<button class="link" data-go="${i}">${esc(N[i].l)}</button>${extra}`;
++function pill(st) { return st === OK ? '<span class="pill ok">verified</span>' : `<span class="pill fl">${esc(STATUS_LABEL[st] || 'flagged')}</span>`; }
++function measTable(js, cols, limit = 120) {
++  js = js.filter(j => !okOnly || D.meas[j][5] === OK);
++  if (!js.length) return `<p class="hint" style="padding:0 0 12px">No ${okOnly ? 'verified ' : ''}values here${okOnly ? '. Untick “Verified values only” to see flagged rows.' : '.'}</p>`;
++  if (js.some(j => D.meas[j][9] != null) && !cols.includes('k')) cols = cols.slice(0, cols.indexOf('c') + 1).concat(['k'], cols.slice(cols.indexOf('c') + 1));
++  const head = { m: 'Material', p: 'Property', v: 'Value', c: 'Condition', k: 'Process', s: 'Source' };
++  const id = 'tb' + Math.random().toString(36).slice(2, 8);
++  const row = j => { const m = D.meas[j]; return '<tr>' + cols.map(k => k === 'm' ? `<td class="nm">${nodeBtn(m[0])}</td>` : k === 'p' ? `<td class="nm">${nodeBtn(m[1])}</td>` : k === 'v' ? `<td class="v">${esc(m[3])}${okOnly ? '' : '<br>' + pill(m[5])}</td>` : k === 'c' ? `<td class="c">${esc(m[4])}</td>` : k === 'k' ? `<td class="c pr">${m[9] != null ? nodeBtn(m[9]) + (m[10] ? `<small>${esc(m[10])}</small>` : '') : ''}</td>` : `<td class="src"><button class="link" data-go="${m[2]}" title="${esc(N[m[2]].l)}">${esc(N[m[2]].lane || 'source')}</button>${m[6] !== '' && m[6] != null ? ' p.' + esc(m[6]) : ''}</td>`).join('') + '</tr>'; };
++  window.__more = window.__more || {}; window.__more[id] = { js, row, at: limit };
++  return `<div class="tbl-wrap"><table${cols.includes('k') ? ' class="wide"' : ''}><thead><tr>${cols.map(k => `<th>${head[k]}</th>`).join('')}</tr></thead><tbody id="${id}">${js.slice(0, limit).map(row).join('')}</tbody></table></div>` +
++    (js.length > limit ? `<button class="btn more" data-more="${id}">Show more (${fmt(js.length - limit)} left)</button>` : '<div style="height:12px"></div>');
++}
++document.addEventListener('click', e => { const b = e.target.closest('[data-more]'); if (!b) return; const s = window.__more[b.dataset.more]; const next = s.js.slice(s.at, s.at + 300); $(b.dataset.more).insertAdjacentHTML('beforeend', next.map(s.row).join('')); s.at += 300; if (s.at >= s.js.length) b.remove(); else b.textContent = `Show more (${fmt(s.js.length - s.at)} left)`; });
++function nodeList(items, limit = 150) {
++  return items.slice(0, limit).map(([i, c]) => `<button class="list-btn" data-go="${i}"><i class="sw ${N[i].t}"></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(N[i].l)}${N[i].g ? ` <small style="color:var(--fg-3)">${esc(N[i].g)}</small>` : ''}</span><span class="n">${c}</span></button>`).join('') +
++    (items.length > limit ? `<p class="hint" style="padding:8px 0">${fmt(items.length - limit)} more. Use Find to narrow down.</p>` : '');
++}
++function numStats(js) {
++  const by = new Map(); for (const j of js) { const m = D.meas[j]; if ((okOnly && m[5] !== OK) || m[7] == null || !m[8]) continue; (by.get(m[8]) || by.set(m[8], []).get(m[8])).push(m[7]); }
++  let best = null; for (const [u, v] of by) if (!best || v.length > best[1].length) best = [u, v];
++  if (!best || best[1].length < 5) return '';
++  const v = best[1].sort((a, b) => a - b), q = p => v[Math.min(v.length - 1, Math.floor(p * (v.length - 1)))];
++  const f = x => Math.abs(x) >= 1000 || (Math.abs(x) < 0.01 && x !== 0) ? x.toExponential(2) : +x.toPrecision(3);
++  return `<div class="stat-row"><span>median <b>${f(q(0.5))}</b></span><span>middle half <b>${f(q(0.25))} to ${f(q(0.75))}</b></span><span>range <b>${f(v[0])} to ${f(v[v.length - 1])}</b></span><span>${fmt(v.length)} values, converted to SI base units (Pa, K, kg/m³…)</span></div>`;
++}
++function byProcess(js) {
++  const c = new Map(); for (const j of js) { const m = D.meas[j]; if (m[9] == null || (okOnly && m[5] !== OK)) continue; c.set(m[9], (c.get(m[9]) || 0) + 1); }
++  return [...c.entries()].sort((a, b) => b[1] - a[1]);
++}
++function detail() {
++  const el = $('detailBody');
++  if (view.kind !== 'node') {
++    const top = t => N.filter(n => n.t === t && cnt(n)).sort((a, b) => cnt(b) - cnt(a)).slice(0, 8).map(n => [n.i, fmt(cnt(n))]);
++    const C = D.counts || {}, withK = C.rows_with_process || 0;
++    const intro = view.kind === 'map'
++      ? `<p style="margin:6px 0 0;color:var(--fg-2)">Every dot is one material in the database. Materials sit around their matrix family (composites and neat polymers) or their fiber family; the ring around each family holds the documents that reported them. The most measured properties are grouped by category at the top; the ${fmt(N.filter(n => n.t === 'R').length - mapNodes.filter(n => n.t === 'R').length)} rarer ones are reachable through Find and through each material.</p>
++         <p style="margin:8px 0 0;color:var(--fg-2)">Scroll to zoom, drag to move, hover to see what a node is connected to, click to open it.</p>`
++      : `<p style="margin:6px 0 0;color:var(--fg-2)">Which matrix families and reinforcements are combined in the composites. Click any node, or search on the left.</p>`;
++    const kline = withK
++      ? `<p style="margin:8px 0 0;color:var(--fg-2)"><b style="color:var(--fg);font-variant-numeric:tabular-nums">${fmt(withK)}</b> values carry the processing route of their specimen.</p>`
++      : (C.rows != null ? `<p style="margin:8px 0 0;color:var(--fg-3)">No value carries a processing route yet. Routes appear here as the agent ingests documents with the current extraction prompt.</p>` : '');
++    el.innerHTML = `<div class="d-head"><div class="d-type">Start here</div><div class="d-title">${view.kind === 'map' ? 'The whole database as a graph' : 'Matrix and fiber pairs'}</div>${intro}
++      <p style="margin:8px 0 0;color:var(--fg-2)">Each material links to its matrix polymer, its reinforcement, its manufacturer, the properties measured on it and the documents that reported them. Every value keeps its test condition, source and page.</p>${kline}</div>
++      <div class="sec"><h3>Most common matrix families <span>materials</span></h3>${nodeList(top('P'))}</div>
++      <div class="sec"><h3>Most common reinforcements <span>materials</span></h3>${nodeList(top('F'))}</div>
++      <div class="sec"><h3>Most measured properties <span>values</span></h3>${nodeList(top('R'))}</div>
++      ${top('K').length ? `<div class="sec"><h3>Processing routes <span>values</span></h3>${nodeList(top('K'))}</div>` : ''}<div style="height:14px"></div>`;
++    return;
++  }
++  const n = N[view.i], nb = adj[n.i];
++  const fam = t => nb.filter(e => N[e.o].t === t).map(e => nodeBtn(e.o)).join(', ');
++  let h = `<div class="d-head"><div class="d-type"><i class="sw ${n.t}"></i>${TYPE[n.t]}${n.c ? ' · ' + esc(n.c) : ''}</div><div class="d-title">${esc(n.l)}</div>`;
++  const counts = `<div class="stat-row"><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div>`;
++  if (n.t === 'M') {
++    const routes = byProcess(measBy.m[n.i] || []).map(([k, c]) => nodeBtn(k, ` <span style="color:var(--fg-3)">(${fmt(c)})</span>`)).join(', ');
++    const f = [['Abbreviation', esc(n.ab)], ['Trade grade', esc(n.g)], ['Manufacturer', fam('U') || esc(n.mf)], ['Matrix family', fam('P')], ['Matrix as reported', n.c === 'Composite' ? esc(n.mx) : ''], ['Fiber family', fam('F')], ['Fiber as reported', esc(n.fb)], ['Processing routes', routes]].filter(x => x[1]);
++    h += `<dl class="facts">${f.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${counts}</div>`;
++    const js = (measBy.m[n.i] || []).slice().sort((a, b) => (N[D.meas[a][1]].sec || '').localeCompare(N[D.meas[b][1]].sec || '') || N[D.meas[a][1]].l.localeCompare(N[D.meas[b][1]].l));
++    h += `<div class="sec"><h3>Measured values</h3>${measTable(js, ['p', 'v', 'c', 's'])}</div>`;
++  } else if (n.t === 'R') {
++    const js = measBy.p[n.i] || [];
++    h += `<div class="stat-row"><span>category <b>${esc(n.sec)}</b></span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div>${numStats(js)}</div>`;
++    const sorted = js.slice().sort((a, b) => (D.meas[b][7] ?? -Infinity) - (D.meas[a][7] ?? -Infinity));
++    h += `<div class="sec"><h3>Values across materials <span>highest first</span></h3>${measTable(sorted, ['m', 'v', 'c', 's'])}</div>`;
++  } else if (n.t === 'S') {
++    const js = measBy.s[n.i] || [];
++    const doi = n.doi ? `<a class="ext" href="https://doi.org/${esc(encodeURI(n.doi))}" target="_blank" rel="noopener noreferrer">${esc(n.doi)}</a>` : '';
++    const f = [['DOI', doi], ['Year', esc(n.yr)], ['Found through', esc(n.lane)], ['File', n.f ? `<span style="font-family:var(--mono);font-size:12px">${esc(n.f)}</span>` : ''], ['Ingested', n.ing ? esc(n.ing) + ' UTC' : '']].filter(x => x[1]);
++    h += `<dl class="facts">${f.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${counts}</div>`;
++    h += `<div class="sec"><h3>Values from this document</h3>${measTable(js, ['m', 'p', 'v', 'c'])}</div>`;
++  } else if (n.t === 'K') {
++    const js = measBy.k[n.i] || [];
++    const mats = nb.filter(e => N[e.o].t === 'M' && ew(e) > 0).sort((a, b) => ew(b) - ew(a));
++    h += `<div class="stat-row"><span><b>${fmt(mats.length)}</b> materials</span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div></div>`;
++    h += `<div class="sec"><h3>Materials made by this route <span>values</span></h3>${nodeList(mats.map(e => [e.o, fmt(ew(e))]), 60)}</div>`;
++    h += `<div class="sec"><h3>Values measured on specimens made this way</h3>${measTable(js, ['m', 'p', 'v', 'c', 'k', 's'])}</div>`;
++  } else {
++    const mats = nb.filter(e => N[e.o].t === 'M' && cnt(N[e.o])).sort((a, b) => cnt(N[b.o]) - cnt(N[a.o]));
++    h += `<div class="stat-row"><span><b>${fmt(mats.length)}</b> materials</span></div></div>`;
++    if (n.t === 'P' || n.t === 'F') { const co = coFamilies(n.i).slice(0, 12); if (co.length) h += `<div class="sec"><h3>${n.t === 'P' ? 'Reinforced with' : 'Used in matrices'} <span>composites</span></h3>${nodeList(co.map(([i, w]) => [i, fmt(w)]))}</div>`; }
++    if (n.t === 'C') { const props = nb.filter(e => N[e.o].t === 'R' && cnt(N[e.o])).sort((a, b) => cnt(N[b.o]) - cnt(N[a.o])); h += `<div class="sec"><h3>Properties <span>values</span></h3>${nodeList(props.map(e => [e.o, fmt(cnt(N[e.o]))]))}</div>`; }
++    else h += `<div class="sec"><h3>Materials <span>values</span></h3>${nodeList(mats.map(e => [e.o, fmt(cnt(N[e.o]))]))}</div>`;
++    h += '<div style="height:14px"></div>';
++  }
++  el.innerHTML = h; el.scrollTop = 0;
++}
++
++/* timing hook for tests: how long one redraw takes, and how much is drawn */
++window.__kgStats = () => { const t = performance.now(); draw(); return { drawMs: +(performance.now() - t).toFixed(1), nodes: gNodes.length, mapEdges: mapEdges.length, values: D ? D.meas.length : 0, view: view.kind }; };
++
++function render() {
++  $('back').disabled = !history.length;
++  $('mapBtn').setAttribute('aria-pressed', view.kind === 'map'); $('pairsBtn').setAttribute('aria-pressed', view.kind === 'pairs');
++  $('mapBtn').hidden = !N.some(n => n.x != null);
++  $('locate').hidden = !(view.kind === 'node' && N[view.i].x != null);
++  hover = null; $('tip').hidden = true;
++  if (view.kind === 'map') {
++    if (sim) sim.stop();
++    if (!mapReady) buildMap(); else { gNodes = mapNodes; gLinks = []; }
++    $('crumb').innerHTML = '<b>Whole database</b>';
++    $('note').hidden = true;
++    autoFit = view.focus == null; fitMap(view.focus); draw();
++  } else {
++    const g = view.kind === 'pairs' ? buildPairs() : buildEgo(view.i);
++    $('crumb').innerHTML = view.kind === 'pairs' ? '<b>Matrix and fiber pairs</b>' : `${TYPE[N[view.i].t]}: <b>${esc(N[view.i].l)}</b>`;
++    $('note').hidden = !g.note; $('note').textContent = g.note || '';
++    layout(g);
++  }
++  detail();
++  document.querySelectorAll('.res').forEach(r => r.classList.toggle('cur', view.kind === 'node' && +r.dataset.go === view.i));
++}
++})();
++</script>
++</body>
++</html>
+diff --git a/agent/scheduler.py b/agent/scheduler.py
+index 62f461a..4852ff3 100644
+--- a/agent/scheduler.py
++++ b/agent/scheduler.py
+@@ -33,6 +33,7 @@ _lock = threading.Lock()
+ _scheduler: BackgroundScheduler | None = None
+ JOB_ID = "agent-cycle"
+ DISCOVERY_JOB_ID = "agent-discovery"
++KG_JOB_ID = "kg-refresh"
+ _cycle_seq = 0
+ 
+ 
+@@ -181,6 +182,8 @@ def _cycle_job() -> None:
+         run_cycle_guarded(trigger="schedule")
+     except Exception:
+         log.exception("scheduled cycle failed")
++    if float(getattr(C, "KG_REFRESH_MINUTES", 0) or 0) > 0:
++        _kg_job()   # the graph follows the database: rebuild right after a cycle
+     # A cycle that found the queue low asked for a pass: run it now, on this
+     # job's thread, so it never overlaps the next cycle (max_instances=1).
+     req = _discovery_requested()
+@@ -198,6 +201,30 @@ def _discovery_job() -> None:
+         log.exception("scheduled discovery pass failed")
+ 
+ 
++def _kg_job() -> None:
++    """Rebuild the knowledge graph if the tables changed (agent/kg.py). Reads
++    only; a failure here never touches a cycle."""
++    try:
++        from agent import kg
++        kg.refresh()
++    except Exception:
++        log.exception("knowledge-graph refresh failed")
++
++
++def _ensure_kg_job(sched: BackgroundScheduler) -> None:
++    minutes = float(getattr(C, "KG_REFRESH_MINUTES", 0) or 0)
++    job = sched.get_job(KG_JOB_ID)
++    if minutes <= 0:
++        if job is not None:
++            sched.remove_job(KG_JOB_ID)
++        return
++    if job is None:
++        from datetime import timedelta
++        sched.add_job(_kg_job, "interval", minutes=max(1.0, minutes), id=KG_JOB_ID,
++                      next_run_time=datetime.now(timezone.utc) + timedelta(seconds=20))
++        log.info("knowledge graph refresh every %.0f min", minutes)
++
++
+ def get_scheduler() -> BackgroundScheduler:
+     global _scheduler
+     with _lock:
+@@ -255,6 +282,10 @@ def sync_from_config() -> dict:
+     elif djob is not None:
+         sched.remove_job(DISCOVERY_JOB_ID)
+         log.info("discovery pass OFF")
++    try:
++        _ensure_kg_job(sched)
++    except Exception:
++        log.exception("could not schedule the knowledge-graph refresh")
+     return cfg
+ 
+ 
+diff --git a/app.py b/app.py
+index d7e721b..43e4f2b 100644
+--- a/app.py
++++ b/app.py
+@@ -33,6 +33,7 @@ pages = {
+         st.Page("page_files/Run_Control.py", title="Run Control", icon="🎛️"),
+         st.Page("page_files/Recently_Added.py", title="Recently Added", icon="🆕"),
+         st.Page("page_files/Database.py", title="Database", icon="🗄️"),
++        st.Page("page_files/Knowledge_Graph.py", title="Knowledge Graph", icon="🕸️"),
+         st.Page("page_files/Review_Queue.py", title="Review Queue", icon="🔍"),
+         st.Page("page_files/Logs.py", title="Runs & Logs", icon="📜"),
+     ]
+diff --git a/page_files/Knowledge_Graph.py b/page_files/Knowledge_Graph.py
+new file mode 100644
+index 0000000..0a1c702
+--- /dev/null
++++ b/page_files/Knowledge_Graph.py
+@@ -0,0 +1,160 @@
++"""Knowledge Graph — the whole database as one graph, always current.
++
++agent/kg.py reads every property row (flagged rows included) and builds the
++graph; this page shows it in an explorer (agent/kg_explorer.html) and offers
++the same data for download. Nothing is cached beyond a fingerprint check: when
++the tables change (a cycle ingests papers, a reviewer promotes a row, routes
++are added), the next view or the scheduler's refresh job rebuilds the graph.
++
++The explorer loads its data from /app/static/kg/ when Streamlit's static file
++serving is on and the files could be written (the Dockerfile makes that
++directory writable); otherwise the data is embedded in the page, so the page
++works either way.
++"""
++import os
++
++import streamlit as st
++
++from agent import kg, ui_theme as T
++from agent.ui_common import status_banner
++
++EXPLORER_HEIGHT = 880
++# How often the open page asks whether the graph was rebuilt (kg-meta.json).
++try:
++    POLL_SECONDS = int(os.environ.get("AGENT_KG_POLL_SECONDS", "") or 60)
++except ValueError:
++    POLL_SECONDS = 60
++
++# The explorer is a three-pane workbench: give this page more width than the
++# 1360 px the other pages use.
++st.html("""<style>
++[data-testid="stMainBlockContainer"] { max-width: 1800px; }
++</style>""")
++
++T.page_header("Knowledge Graph",
++              "Every material, property, source document and processing route "
++              "in the database as one graph. It is rebuilt from the live tables "
++              "whenever they change.")
++status_banner()
++
++try:
++    snap = kg.current()
++except Exception as exc:  # the database answered the banner but the build failed
++    st.error(f"The knowledge graph could not be built: {exc}")
++    st.stop()
++
++c = snap.counts
++if not c.get("rows"):
++    T.empty_state("🕸️", "The database is empty so far",
++                  "The graph appears here as soon as the agent has ingested its "
++                  "first document, and grows with every cycle.")
++    st.stop()
++
++@st.fragment(run_every=POLL_SECONDS)
++def _tiles() -> None:
++    """The counts, re-read on a timer so they follow the database like the
++    explorer below does (which swaps in a new graph on its own)."""
++    try:
++        now = kg.current()
++    except Exception:
++        now = snap
++    k = now.counts
++    n_proc = int(k.get("rows_with_process") or 0)
++    T.kpi_row([
++        {"label": "Materials", "value": k["materials"],
++         "help": "Distinct materials across Polymers, Fibers and Composites"},
++        {"label": "Properties", "value": k["properties"],
++         "help": "Property names after merging case, spelling and listed synonyms"},
++        {"label": "Source documents", "value": k["sources"]},
++        {"label": "Measured values", "value": k["rows"],
++         "delta": f"{k['verified']:,} verified · {k['flagged']:,} flagged",
++         "delta_kind": "flat",
++         "help": "Every property row in the database is in the graph; flagged rows "
++                 "keep their status and can be hidden with one switch."},
++        {"label": "With processing route", "value": n_proc,
++         "delta": (f"{100 * n_proc / k['rows']:.0f}% of values" if k["rows"] else None),
++         "delta_kind": "flat",
++         "help": "Values that carry the process type and conditions of their "
++                 "specimen (extracted since prompt 2.1)."},
++        {"label": "Rebuilt", "value": now.built_at.strftime("%H:%M UTC"),
++         "delta": now.built_at.strftime("%d %b %Y") + f" · {now.seconds:.1f} s",
++         "delta_kind": "flat",
++         "help": "The graph is rebuilt from the live tables whenever their row "
++                 "counts, verified counts or newest extraction time change: right "
++                 "after each cycle, and on a timer in between."},
++    ])
++
++
++_tiles()
++
++
++def _static_served() -> bool:
++    try:
++        return bool(snap.static) and bool(st.get_option("server.enableStaticServing"))
++    except Exception:
++        return False
++
++
++def _embed(html: str, height: int) -> None:
++    """st.iframe where it exists (Streamlit >= 1.50); components.v1.html before."""
++    if hasattr(st, "iframe"):
++        try:
++            st.iframe(html, height=height)
++            return
++        except Exception:
++            pass
++    import streamlit.components.v1 as components
++    components.html(html, height=height, scrolling=True)
++
++
++served = _static_served()
++if served:
++    ver = "?v=" + snap.version
++    page = kg.explorer_html(data_url=snap.static["json"] + ver, gz_url=snap.static["gz"] + ver,
++                            meta_url=snap.static["meta"], poll_seconds=POLL_SECONDS,
++                            theme="dark" if T.is_dark() else "light", live=True, embedded=True)
++else:
++    page = kg.explorer_html(inline_gz=snap.gz, theme="dark" if T.is_dark() else "light",
++                            live=True, embedded=True)
++_embed(page, EXPLORER_HEIGHT)
++
++with st.container(border=True):
++    T.card_title("Use the graph elsewhere", "regenerated with every rebuild")
++    stamp = snap.built_at.strftime("%Y%m%d_%H%M")
++    host = os.environ.get("SPACE_HOST", "").strip()
++    base = f"https://{host}" if host else ""
++    left, right = st.columns([3, 2])
++    with left:
++        if served:
++            url_json, url_gz = base + snap.static["json"], base + snap.static["gz"]
++            st.html(
++                '<div class="aim-note">The explorer data is published as a file that always '
++                'matches the database:<br>'
++                f'<a href="{T.esc(snap.static["json"])}" target="_blank" rel="noopener">'
++                f'{T.esc(url_json)}</a> ({len(snap.json) / 1e6:.1f} MB) · '
++                f'<a href="{T.esc(snap.static["gz"])}" target="_blank" rel="noopener">'
++                f'compressed</a> ({len(snap.gz) / 1e6:.1f} MB) · '
++                f'<a href="{T.esc(snap.static["meta"])}" target="_blank" rel="noopener">'
++                f'counts and build time</a></div>')
++        else:
++            st.download_button("Graph data (JSON)", data=snap.json,
++                               file_name=f"aim_kg_{stamp}.json", mime="application/json",
++                               key="kg_dl_json")
++        st.html('<div class="aim-note">Materials, properties, sources and values come from the '
++                'database as stored. Polymer and fiber <b>families</b> are assigned here by '
++                'pattern rules, and property names are merged only for case, spelling and a '
++                'short synonym list (agent/kg.py); expect some wrong assignments at the edges. '
++                'The map is computed from names and counts, not simulated: the same database '
++                'always gives the same picture, and it shifts only where families grow.</div>')
++    with right:
++        if st.session_state.get("kg_neo4j_for") == snap.version:
++            st.download_button("Download nodes.csv + relationships.csv (zip)",
++                               data=snap.neo4j_zip(), file_name=f"aim_kg_neo4j_{stamp}.zip",
++                               mime="application/zip", key="kg_dl_neo4j")
++        elif st.button("Prepare the Neo4j export", key="kg_prep_neo4j",
++                       help="One Measurement node per value, linked to its material, "
++                            "property, source and processing route; with a load script."):
++            st.session_state["kg_neo4j_for"] = snap.version
++            st.rerun()
++        st.html('<div class="aim-note">For Neo4j, Memgraph, NetworkX or pandas: the full graph '
++                'with one node per measured value.</div>')
+diff --git a/test_kg.py b/test_kg.py
+new file mode 100644
+index 0000000..14c79b4
+--- /dev/null
++++ b/test_kg.py
+@@ -0,0 +1,347 @@
++"""Knowledge graph (agent/kg.py) and its page, against the scratch Postgres.
++
++Run on a freshly rebuilt scratch database (team schema, no rows):
++    bash rebuild_scratch_db.sh <checkout> aim_scratch && python3 test_kg.py
++
++Covers: the family rules and property synonyms; a build on an empty database;
++a build on seeded rows (counts, merged properties, families, processing
++routes, an unknown status, DOI registry, one record per value); the layout
++(every material and source placed, deterministic, clusters do not overlap);
++the fingerprint cache (rebuild on insert and on promotion, not otherwise);
++the published files; the Neo4j export; the explorer page in both data modes;
++the scheduler job; and the Streamlit page with AppTest.
++"""
++import io
++import json
++import os
++import sys
++import tempfile
++import zipfile
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++STATIC = tempfile.mkdtemp(prefix="kg_static_")
++os.environ["AGENT_KG_STATIC_DIR"] = STATIC
++
++from agent import agdb, kg  # noqa: E402
++
++fails = []
++
++
++def check(name, cond, detail=""):
++    print(("PASS " if cond else "FAIL ") + name + (f"   [{detail}]" if detail and not cond else ""))
++    if not cond:
++        fails.append(name)
++
++
++# ---------------------------------------------------------------- pure rules
++check("family: PEKK wins over PEEK-like text", kg.family("PEKK 7002", kg.POLY) == "PEKK")
++check("family: polyetheretherketone -> PEEK", kg.family("Poly ether ether ketone (Victrex)", kg.POLY) == "PEEK")
++check("family: PA66 before PA6", kg.family("nylon 6,6", kg.POLY) == "PA66"
++      and kg.family("polyamide 6", kg.POLY) == "PA6")
++check("family: carbon fiber, not polycarbonate", kg.family("T700 carbon", kg.FIB) == "CF"
++      and kg.family("polycarbonate", kg.FIB) is None)
++check("family: nothing matches -> None", kg.family("mystery blend", kg.POLY) is None
++      and kg.family("", kg.FIB) is None)
++check("prop_canon: case, spelling, trailing abbreviation",
++      kg.prop_canon("  Glass Transition  Temperature (Tg) ") == "glass transition temperature"
++      and kg.prop_canon("Fibre volume fraction") == "fiber volume fraction")
++check("prop_canon: synonyms merge", len({kg.prop_canon(x) for x in
++      ("Tensile strength", "Ultimate Tensile Strength", "UTS")}) == 1
++      and kg.prop_canon("Young's modulus") == "tensile modulus (Young's)")
++check("source_meta: lane and title from a file name",
++      kg.source_meta("openalex_seawater_ageing_of_composites_3a0ffbf0.pdf")
++      == ("openalex", "Seawater ageing of composites"))
++check("source_meta: unknown prefix -> other", kg.source_meta("report.pdf")[0] == "other")
++check("doi: URL form normalized, junk dropped",
++      kg._doi("https://doi.org/10.1016/j.compositesb.2023.110001") == "10.1016/j.compositesb.2023.110001"
++      and kg._doi("n/a") == "")
++packed = kg._pack([("a", 50.0), ("b", 30.0), ("c", 30.0), ("d", 10.0)])
++radii = {"a": 50.0, "b": 30.0, "c": 30.0, "d": 10.0}
++overlap = [(i, j) for i in packed for j in packed if i < j and
++           ((packed[i][0] - packed[j][0]) ** 2 + (packed[i][1] - packed[j][1]) ** 2) ** 0.5
++           < radii[i] + radii[j]]
++check("pack: circles do not overlap", not overlap, str(overlap))
++check("pack: deterministic", packed == kg._pack([("d", 10.0), ("c", 30.0), ("a", 50.0), ("b", 30.0)]))
++
++# ------------------------------------------------------------- empty database
++conn = agdb.connect()
++agdb.ensure_agent_schema(conn)
++conn.commit()
++empty = kg.build(conn)
++check("empty database: builds, zero rows", empty["counts"]["rows"] == 0 and empty["nodes"] == []
++      and empty["meas"] == [] and empty["clusters"] == [])
++raw, gz = kg.encode(empty)
++check("empty database: encodes to valid JSON", json.loads(raw)["v"] == kg.FORMAT_VERSION and len(gz) > 0)
++
++# -------------------------------------------------------------------- seeding
++COLS = ("material_key, material_abbreviation, material_class, trade_grade, manufacturer, matrix, "
++        "fiber, section, property_name, test_condition, value, value_raw, unit, unit_canonical, "
++        "value_si, status, origin, source_pdf, page, extracted_at, process_type, "
++        "process_conditions, process_status")
++
++
++def ins(table, **kw):
++    row = dict(material_key=None, material_abbreviation=None, material_class=None, trade_grade=None,
++               manufacturer=None, matrix=None, fiber=None, section="Mechanical",
++               property_name=None, test_condition=None, value=None, value_raw=None, unit=None,
++               unit_canonical=None, value_si=None, status="ok", origin="text", source_pdf=None,
++               page=None, extracted_at="2026-10-01 12:00", process_type=None,
++               process_conditions=None, process_status=None)
++    row.update(kw)
++    names = [c.strip() for c in COLS.split(",")]
++    with conn.cursor() as cur:
++        cur.execute(f'INSERT INTO "{table}" ({COLS}) VALUES ({", ".join(["%s"] * len(names))})',
++                    [row[n] for n in names])
++
++
++S1 = "openalex_carbon_peek_laminates_for_aerostructures_aaaaaaaa.pdf"
++S2 = "datasheet_victrex_peek_450g_bbbbbbbb.pdf"
++S3 = "arxiv_mystery_blend_cccccccc.pdf"
++cf_peek = dict(material_key="cf/peek laminate", material_class="Composite", matrix="PEEK",
++               fiber="AS4 carbon fiber", manufacturer="Toray Advanced Composites, Inc.", source_pdf=S1)
++ins("Composites_materials", **cf_peek, property_name="Tensile Strength", value_raw="2100", unit="MPa",
++    unit_canonical="Pa", value_si=2.1e9, page=4, process_type="Autoclave",
++    process_conditions="385 °C; 0.7 MPa; 20 min", process_status="grounded")
++ins("Composites_materials", **cf_peek, property_name="ultimate tensile strength", value_raw="2050 MPa",
++    unit="MPa", unit_canonical="Pa", value_si=2.05e9, page=5, status="unverified",
++    process_type="Compression molding / hot press", process_status="grounded")
++ins("Composites_materials", **cf_peek, property_name="UTS", value_raw="~2000", unit="MPa",
++    status="figure_estimate", origin="figure", page=6)
++ins("Composites_materials", **cf_peek, property_name="Fibre volume fraction", value_raw="60", unit="%",
++    section="Physical", page=3, status="range_review")
++ins("Composites_materials", **cf_peek, property_name=None, value_raw="1")          # no property name
++ins("Polymers", material_key="victrex peek 450g", material_class="Polymer", trade_grade="450G",
++    manufacturer="Victrex plc", source_pdf=S2, property_name="Glass transition temperature (Tg)",
++    value_raw="143", unit="°C", unit_canonical="K", value_si=416.15, section="Thermal", page=1)
++ins("Polymers", material_key="victrex peek 450g", material_class="Polymer", trade_grade="450G",
++    manufacturer="Victrex plc", source_pdf=S2, property_name="Tensile strength", value_raw="98",
++    unit="MPa", unit_canonical="Pa", value_si=float("nan"), page=1)
++ins("Fibers", material_key="as4 carbon fiber", material_class="Fiber", source_pdf=S1,
++    property_name="Tensile modulus", value_raw="231", unit="GPa", unit_canonical="Pa",
++    value_si=2.31e11, page=2)
++ins("Composites_materials", material_key="mystery blend", material_class="Composite", source_pdf=S3,
++    property_name="Density", value_raw="1.3", unit="g/cm3", section="Physical", page=None)
++with conn.cursor() as cur:
++    cur.execute("INSERT INTO agent_doi_seen (doi, sha256, filename, title, url, year, source) VALUES "
++                "(%s, %s, %s, %s, %s, %s, %s)",
++                ("https://doi.org/10.1234/cfpeek.2024", "x1", S1,
++                 "Carbon/PEEK laminates for aerostructures", "https://example.org/1", "2024", "openalex"))
++    cur.execute("INSERT INTO sources (pdf_filename, pdf_sha1, ingested_at) VALUES (%s, %s, %s)",
++                (S1, "sha1-1", "2026-10-01T12:34:56"))
++conn.commit()
++
++d = kg.build(conn)
++c, nodes = d["counts"], d["nodes"]
++by = lambda t: [n for n in nodes if n["t"] == t]            # noqa: E731
++find = lambda t, label: next((i for i, n in enumerate(nodes) if n["t"] == t and n["l"] == label), None)  # noqa: E731
++check("counts: every row counted", c["rows"] == 9 and c["verified"] == 6 and c["flagged"] == 3,
++      json.dumps({k: c[k] for k in ("rows", "verified", "flagged")}))
++check("counts: one record per value with a property name", c["values"] == 8 and len(d["meas"]) == 8)
++check("materials: 4, with class and table", c["materials"] == 4
++      and {n["l"]: (n["c"], n["tb"]) for n in by("M")}["victrex peek 450g"] == ("Polymer", "Polymers"))
++props = sorted(n["l"] for n in by("R"))
++check("properties: spelling variants and synonyms merged", props == [
++    "Density", "Fiber volume fraction", "Glass transition temperature", "Tensile modulus (Young's)",
++    "Tensile strength"], str(props))
++ts = find("R", "Tensile strength")
++check("property counts: all values (4) and verified (2)", nodes[ts]["n"] == 4 and nodes[ts]["v"] == 2,
++      f"{nodes[ts]['n']}/{nodes[ts]['v']}")
++check("category from the rows", nodes[find("R", "Density")]["sec"] == "Physical"
++      and c["categories"] == 3)
++E = {(e[0], e[1], e[2]): e[3:] for e in d["edges"]}
++m_cf, m_vx, m_as4, m_my = (find("M", x) for x in ("cf/peek laminate", "victrex peek 450g",
++                                                   "as4 carbon fiber", "mystery blend"))
++peek, cf = find("P", "PEEK"), find("F", "Carbon fiber")
++check("families: composite -> HAS_MATRIX PEEK and HAS_FIBER carbon",
++      (m_cf, peek, "HAS_MATRIX") in E and (m_cf, cf, "HAS_FIBER") in E)
++check("families: neat polymer and bare fibre -> IS_A",
++      (m_vx, peek, "IS_A") in E and (m_as4, cf, "IS_A") in E)
++check("families: material counts on the hub", nodes[peek]["n"] == 2 and nodes[cf]["n"] == 2)
++check("families: unknown material has none", not any(e[0] == m_my and e[2] in
++      ("HAS_MATRIX", "HAS_FIBER", "IS_A") for e in d["edges"]) and c["polymer_families"] == 1)
++check("manufacturer: legal suffix dropped", find("U", "Toray Advanced Composites") is not None
++      and find("U", "Victrex") is not None)
++check("weighted edge: material -> property carries [all, verified]",
++      E[(m_cf, ts, "HAS_PROPERTY")] == [3, 1], str(E.get((m_cf, ts, "HAS_PROPERTY"))))
++auto = find("K", "Autoclave")
++check("processing routes: nodes, edges, count", c["process_types"] == 2 and c["rows_with_process"] == 2
++      and E[(m_cf, auto, "PROCESSED_BY")] == [1, 1])
++with_k = [m for m in d["meas"] if len(m) == 11]
++check("record: 11 fields with a route (type index, conditions), 9 without",
++      len(with_k) == 2 and all(len(m) == 9 for m in d["meas"] if len(m) != 11)
++      and any(m[9] == auto and m[10] == "385 °C; 0.7 MPa; 20 min" for m in with_k))
++check("status: unknown status kept under its own name", "range_review" in d["status"]
++      and d["status"][:6] == kg.STATUS and c["by_status"]["range_review"] == 1)
++rec = next(m for m in d["meas"] if m[1] == ts and m[0] == m_cf and m[5] == 0)
++check("record: value with unit, SI value, page", rec[3] == "2100 MPa" and rec[7] == 2.1e9 and rec[6] == 4)
++check("record: unit not repeated when already printed",
++      any(m[3] == "2050 MPa" for m in d["meas"]))
++check("record: NaN SI value becomes null (valid JSON)",
++      next(m for m in d["meas"] if m[0] == m_vx and m[1] == ts)[7] is None)
++s1 = next(n for n in by("S") if n["f"] == S1)
++s2 = next(n for n in by("S") if n["f"] == S2)
++check("source: title, DOI, year and lane from the registry",
++      s1["l"] == "Carbon/PEEK laminates for aerostructures" and s1["doi"] == "10.1234/cfpeek.2024"
++      and s1["yr"] == "2024" and s1["lane"] == "openalex" and s1["ing"] == "2026-10-01 12:34")
++check("source: title from the file name without a registry row",
++      s2["l"] == "Victrex peek 450g" and s2["lane"] == "datasheet" and "doi" not in s2)
++raw, gz = kg.encode(d)
++check("encode: strict JSON (no NaN), gzip round-trips",
++      json.loads(raw)["counts"]["rows"] == 9 and __import__("gzip").decompress(gz) == raw)
++
++# --------------------------------------------------------------------- layout
++check("layout: every material, source and family is on the map",
++      all("x" in n and "y" in n for n in nodes if n["t"] in "MSPF"))
++d2 = kg.build(conn)
++check("layout: same database -> same positions",
++      [(n["l"], n.get("x"), n.get("y")) for n in d["nodes"]] == [(n["l"], n.get("x"), n.get("y")) for n in d2["nodes"]])
++cl = d["clusters"]
++bad = [(a["l"], b["l"]) for i, a in enumerate(cl) for b in cl[i + 1:]
++       if a["g"] == b["g"] and ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5 < a["r"] + b["r"] - 1]
++check("layout: clusters of one group do not overlap", not bad, str(bad))
++check("layout: a cluster per family, per category and for the unknown material",
++      {x["l"] for x in cl} >= {"PEEK", "Carbon fiber", "Other composites", "Mechanical",
++                               "Processing routes"}, str(sorted(x["l"] for x in cl)))
++inside = all(((nodes[m]["x"] - k["x"]) ** 2 + (nodes[m]["y"] - k["y"]) ** 2) ** 0.5 <= k["r"]
++             for k in cl if k["l"] == "PEEK" for m in (m_cf, m_vx))
++check("layout: materials sit inside their family's cluster", inside)
++
++# ---------------------------------------------------------- cache + fingerprint
++kg.reset()
++kg._connect = lambda: agdb.connect()
++s_a = kg.current()
++check("cache: first call builds", s_a.counts["rows"] == 9 and s_a.seconds >= 0)
++check("cache: unchanged database -> same snapshot", kg.current() is s_a
++      and (setattr(kg, "_checked_at", 0.0) or kg.current() is s_a))
++ins("Fibers", material_key="as4 carbon fiber", material_class="Fiber", source_pdf=S1,
++    property_name="Density", value_raw="1.79", unit="g/cm3", section="Physical")
++conn.commit()
++check("cache: within the check interval the old graph is served", kg.current() is s_a)
++check("refresh: a new row -> rebuilt", kg.refresh() is True and kg.current().counts["rows"] == 10)
++s_b = kg.current()
++with conn.cursor() as cur:
++    cur.execute("UPDATE \"Composites_materials\" SET status = 'ok' WHERE status = 'unverified'")
++conn.commit()
++check("refresh: a promotion (status change) -> rebuilt",
++      kg.refresh() is True and kg.current().counts["verified"] == s_b.counts["verified"] + 1)
++check("refresh: nothing changed -> not rebuilt", kg.refresh() is False)
++
++# ---------------------------------------------------------------- published files
++snap = kg.current()
++files = sorted(os.listdir(STATIC))
++check("publish: json, gz and meta written", files == ["kg-data.json", "kg-data.json.gz", "kg-meta.json"],
++      str(files))
++meta = json.load(open(os.path.join(STATIC, "kg-meta.json")))
++check("publish: meta matches the snapshot", meta["counts"]["rows"] == snap.counts["rows"]
++      and meta["version"] == snap.version and snap.static["json"].endswith("/kg-data.json"))
++check("publish: file equals the snapshot bytes",
++      open(os.path.join(STATIC, "kg-data.json"), "rb").read() == snap.json)
++blocker = os.path.join(STATIC, "kg-meta.json")           # a file where a directory is needed
++os.environ["AGENT_KG_STATIC_DIR"] = os.path.join(blocker, "sub")
++check("publish: unwritable directory -> None, no exception", kg.publish(snap) is None and snap.static is None)
++os.environ["AGENT_KG_STATIC_DIR"] = STATIC
++kg.publish(snap)
++
++# ------------------------------------------------------------------ Neo4j export
++z = zipfile.ZipFile(io.BytesIO(snap.neo4j_zip()))
++names = sorted(z.namelist())
++nodes_csv = z.read("nodes.csv").decode("utf-8").splitlines()
++rels_csv = z.read("relationships.csv").decode("utf-8").splitlines()
++n_meas = snap.counts["values"]
++check("neo4j: nodes.csv, relationships.csv, load script", names == [
++    "README.txt", "load_neo4j.cypher", "nodes.csv", "relationships.csv"], str(names))
++check("neo4j: one Measurement node per value",
++      sum(1 for line in nodes_csv if ",Measurement," in line) == n_meas)
++check("neo4j: each value linked to material, property, source (and route)",
++      sum(1 for line in rels_csv if line.endswith(",HAS_MEASUREMENT")) == n_meas
++      and sum(1 for line in rels_csv if line.endswith(",MADE_WITH")) == snap.counts["rows_with_process"])
++
++# ----------------------------------------------------------------- explorer page
++page_url = kg.explorer_html(data_url="/app/static/kg/kg-data.json?v=1", gz_url="/app/static/kg/kg-data.json.gz?v=1",
++                            meta_url="/app/static/kg/kg-meta.json", theme="dark")
++page_inl = kg.explorer_html(inline_gz=snap.gz, theme="auto", live=False, embedded=False)
++boot = lambda html: json.loads(html.split("window.KG_BOOT = ", 1)[1].split(";\n", 1)[0])  # noqa: E731
++check("explorer: placeholder replaced by the boot config", "/*__KG_BOOT__*/" not in page_url
++      and boot(page_url)["dataUrl"].startswith("/app/static/kg/") and boot(page_url)["inline"] == ""
++      and boot(page_url)["metaUrl"] == "/app/static/kg/kg-meta.json")
++import base64, gzip  # noqa: E401,E402
++check("explorer: inline mode carries the whole graph",
++      json.loads(gzip.decompress(base64.b64decode(boot(page_inl)["inline"])))["counts"]["rows"]
++      == snap.counts["rows"] and boot(page_inl)["live"] is False)
++
++# ------------------------------------------------------------------ scheduler job
++from apscheduler.schedulers.background import BackgroundScheduler  # noqa: E402
++from agent import config as C, scheduler  # noqa: E402
++sched = BackgroundScheduler(timezone="UTC")
++C.KG_REFRESH_MINUTES = 10.0
++scheduler._ensure_kg_job(sched)
++job = sched.get_job(scheduler.KG_JOB_ID)
++check("scheduler: refresh job added, every 10 min",
++      job is not None and abs(job.trigger.interval.total_seconds() - 600) < 1)
++scheduler._ensure_kg_job(sched)
++check("scheduler: adding twice keeps one job", len(sched.get_jobs()) == 1)
++C.KG_REFRESH_MINUTES = 0
++scheduler._ensure_kg_job(sched)
++check("scheduler: 0 minutes removes the job", sched.get_job(scheduler.KG_JOB_ID) is None)
++C.KG_REFRESH_MINUTES = 10.0
++real_refresh, kg.refresh = kg.refresh, lambda: (_ for _ in ()).throw(RuntimeError("boom"))
++try:
++    scheduler._kg_job()
++    check("scheduler: a failing refresh never raises into the scheduler", True)
++except Exception:
++    check("scheduler: a failing refresh never raises into the scheduler", False)
++kg.refresh = real_refresh
++
++# --------------------------------------------------------------- Streamlit page
++from streamlit.testing.v1 import AppTest  # noqa: E402
++
++
++def html_text(at) -> str:
++    out = []
++    for kind in ("html", "markdown", "error"):
++        try:
++            out += [str(getattr(el, "value", "") or getattr(el, "body", "")) for el in at.get(kind)]
++        except Exception:
++            pass
++    return "\n".join(out)
++
++
++kg.reset()
++at = AppTest.from_file("page_files/Knowledge_Graph.py", default_timeout=180)
++at.run()
++check("page: renders without exception", not list(at.exception),
++      str(at.exception[0].value)[:300] if at.exception else "")
++txt = html_text(at)
++check("page: tiles show the live counts", "Measured values" in txt and ">10<" in txt
++      and "With processing route" in txt, txt[:400])
++try:
++    frames = list(at.get("iframe"))
++except Exception:
++    frames = []
++check("page: the explorer is embedded", len(frames) == 1, f"{len(frames)} iframe elements")
++check("page: Neo4j export is prepared on request",
++      any("Neo4j" in (b.label or "") for b in at.button))
++at = AppTest.from_file("app.py", default_timeout=180)
++at.run()
++check("app: navigation renders with the new page", not list(at.exception))
++
++with conn.cursor() as cur:
++    for t in ("Polymers", "Fibers", "Composites_materials"):
++        cur.execute(f'DELETE FROM "{t}"')
++conn.commit()
++kg.reset()
++at = AppTest.from_file("page_files/Knowledge_Graph.py", default_timeout=180)
++at.run()
++check("page: empty database -> empty state, no exception",
++      not list(at.exception) and "empty so far" in html_text(at))
++conn.close()
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+diff --git a/test_pages_smoke.py b/test_pages_smoke.py
+index 6986973..d809f7c 100644
+--- a/test_pages_smoke.py
++++ b/test_pages_smoke.py
+@@ -44,6 +44,7 @@ def text(at) -> str:
+ 
+ for page in ("app.py", "page_files/Dashboard.py", "page_files/Run_Control.py",
+              "page_files/Recently_Added.py", "page_files/Database.py",
++             "page_files/Knowledge_Graph.py",
+              "page_files/Review_Queue.py", "page_files/Logs.py"):
+     try:
+         at = run(page)
+diff --git a/test_process_e2e.py b/test_process_e2e.py
+index aef8760..8229829 100644
+--- a/test_process_e2e.py
++++ b/test_process_e2e.py
+@@ -243,7 +243,7 @@ try:
+     with conn.cursor() as cur:
+         cur.execute('SELECT property_name, status, process_type, process_name, process_conditions, '
+                     'process_quote, process_page, process_status, prompt_version '
+-                    'FROM "Composites_materials" ORDER BY id')
++                    'FROM "Composites_materials" ORDER BY ctid')
+         comp = {r[0]: r for r in cur.fetchall()}
+         cur.execute('SELECT property_name, process_type, process_status FROM "Fibers"')
+         fib = cur.fetchall()

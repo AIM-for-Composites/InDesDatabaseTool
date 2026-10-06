@@ -1,0 +1,1078 @@
+diff --git a/README.md b/README.md
+index 6f11dd0..8cc48d4 100644
+--- a/README.md
++++ b/README.md
+@@ -38,7 +38,7 @@ serves — by harvesting open-access literature **with DOI provenance**:
+   the publisher PDF, then Unpaywall by DOI, then the landing page's
+   `citation_pdf_url`.
+ * **ingest** — `extraction.py` (grounded, unit-aware Gemini extraction, prompt
+-  v2.0) via `batch_ingest.process_pdf` with the `pg_mirror` Postgres backend:
++  v2.1: every value also carries the processing route of its specimen) via `batch_ingest.process_pdf` with the `pg_mirror` Postgres backend:
+   every value is grounded in the PDF text, unit-normalized (`value_si`,
+   `unit_canonical`), classified, deduped at measurement grain, and inserted
+   with a `status` — flagged rows are quarantined for review, never dropped.
+@@ -57,7 +57,7 @@ interval, so the Space works autonomously while it is up — no viewers needed.
+ | **Recently Added** | newest ingested documents with DOI links + verified-row counts |
+ | **Review Queue** | all `status != 'ok'` rows with origin filter, the figure crops behind figure-estimate rows, CSV export, origin-scoped human promote-to-ok |
+ | **Runs & Logs** | cycle history (status chips, durations, live-refreshing while a cycle runs) with per-PDF results, event stream grouped per run |
+-| **Database** | material-first browser (one expander per material; 📈 marks figure-derived estimates) + raw-table browser (incl. the `figures` provenance table) with filters, pagination, CSV export |
++| **Database** | material-first browser (one expander per material with the process type and conditions of each property; 📈 marks figure-derived estimates) + raw-table browser (incl. the `figures` provenance table) with filters, pagination, CSV export |
+ 
+ UI: single light theme + design system in `agent/ui_theme.py` (tokens, CSS,
+ altair theme, KPI/pill/chip/empty-state components); pages compose those
+@@ -98,6 +98,44 @@ column (`cycle` / `discovery`) plus a `Queued` counter for passes.
+ 5. Open the Space → **Run Control** → unlock admin → *Run one cycle now* to
+    smoke-test → toggle **Autonomous crawling** ON.
+ 
++## Process type and conditions per property (prompt 2.1, Oct 2026)
++
++A composite's properties depend on how the part was made, so every property
++row carries the processing route of the specimen it was measured on:
++
++| Column | Content |
++|---|---|
++| `process_type` | route, normalized to `extraction.PROCESS_TYPE_ENUM` (injection molding, compression molding / hot press, autoclave, out-of-autoclave, automated fiber placement / tape laying, thermoforming / stamp forming, filament winding, pultrusion, extrusion / compounding, additive manufacturing, liquid molding, welding / joining, fiber spinning, film / solution casting, electrospinning, heat treatment / annealing, other) |
++| `process_name` | the route as the document names it |
++| `process_conditions` | processing parameters as printed, `; `-joined (temperature, pressure, hold time, cooling rate, nozzle/bed temperature, print speed, ...) |
++| `process_quote`, `process_page` | the verbatim sentence that names the route, and its page |
++| `process_status` | `grounded` / `grounded_off_page` (sentence found in the PDF text and every number of the conditions found on digit boundaries), `conditions_unverified` (sentence found, a number is not), `ungrounded` (sentence not found), `unchecked` (no text layer) |
++
++* The model returns the routes once per document (`processes`, ids `P1`,
++  `P2`, ...) and each property points at one through `process_id`, so the
++  output grows by one short field per property, not by a repeated paragraph.
++  The same route at two settings is two routes.
++* All six columns are NULL when the document does not say how the material
++  was made (most vendor datasheets, as-received constituents, values quoted
++  from other literature). The prompt forbids guessing.
++* The route is context, not a value: its check never changes a row's `status`.
++  An unverified route stays attached and marked (⚠ in the Database page).
++* `test_condition` is still the *test* condition (23 °C, 50% RH); the
++  `Processing` section still holds process settings a document reports as
++  values of their own.
++* Schema: the columns are appended to `migrate.EXTRA_COLUMNS`, so the boot
++  migration adds them to the three material tables (`ADD COLUMN IF NOT
++  EXISTS`); nothing is run by hand. The dedup grain is unchanged.
++* Rows stored before this change (prompt 2.0) keep an empty route. The
++  source PDFs are deleted after ingest, so filling them needs a re-download
++  pass; that is not part of this change.
++* Pages: Database (Process and Process conditions columns per material, a
++  Process filter, a "With processing route" tile, the columns in the raw
++  browser and its CSV), Review Queue (three process columns, also in the CSV),
++  Dashboard ("Processing routes" card: rows per route, share grounded).
++* Tests: `test_process_e2e.py` (parse, grounding, rows, boot migration of an
++  old database, a stubbed cycle into Postgres, the three pages).
++
+ ## Figure & graph mining (in-cycle)
+ 
+ Every ingested PDF also passes through `figures.py` (the same module the
+diff --git a/batch_ingest.py b/batch_ingest.py
+index 7dc1fb5..e35017b 100644
+--- a/batch_ingest.py
++++ b/batch_ingest.py
+@@ -271,6 +271,13 @@ def _row_values(row: PropertyRow) -> tuple:
+         "figure_link_signals": row.figure_link_signals or None,
+         "image_url": row.image_url or None,
+         "image": row.image or None,
++        # processing route (None when the document reports none for the row)
++        "process_type": row.process_type or None,
++        "process_name": row.process_name or None,
++        "process_conditions": row.process_conditions or None,
++        "process_quote": row.process_quote or None,
++        "process_page": row.process_page,
++        "process_status": row.process_status or None,
+     }
+     return tuple(mapping[c] for c in _INSERT_COLS)
+ 
+@@ -801,6 +808,8 @@ _REVIEW_COLUMNS = [
+     # never 'ok'); a reviewer opens the PNG behind figure_id and --promote is
+     # how one gets blessed.
+     "origin", "figure_id",
++    # processing route of the specimen, so a reviewer sees how it was made
++    "process_type", "process_conditions", "process_status",
+ ]
+ 
+ 
+diff --git a/extraction.py b/extraction.py
+index f339b33..a300b61 100644
+--- a/extraction.py
++++ b/extraction.py
+@@ -70,7 +70,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+ # both from Run Control each cycle; read them at call time via text_model() /
+ # vision_model(), never through a name imported at module load.
+ GEMINI_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "").strip()
+-PROMPT_VERSION = "2.0"
++PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
+ 
+ 
+ def text_model() -> str:
+@@ -139,6 +139,42 @@ SECTION_ENUM = [
+ 
+ MATERIAL_CLASS_ENUM = ["Polymer", "Fiber", "Composite"]
+ 
++# Processing route of the specimen a value was measured on (prompt 2.1). A
++# property of a composite depends on how the part was made, so every row
++# carries the route (process_type, normalized to this list), its name as
++# printed and the processing conditions as printed. "Other" keeps a route the
++# list does not cover; the printed name is always stored beside it.
++PROCESS_TYPE_ENUM = [
++    "Injection molding",
++    "Compression molding / hot press",
++    "Autoclave",
++    "Out-of-autoclave (vacuum bag / oven)",
++    "Automated fiber placement / tape laying",
++    "Thermoforming / stamp forming",
++    "Filament winding",
++    "Pultrusion",
++    "Extrusion / compounding",
++    "Additive manufacturing",
++    "Liquid molding (RTM / infusion)",
++    "Welding / joining",
++    "Fiber spinning",
++    "Film / solution casting",
++    "Electrospinning",
++    "Heat treatment / annealing",
++    "Other",
++]
++
++# process_status values (grounding of the route, independent of the row's
++# value status — the route is context for the value, never a value itself):
++#   ''                       no processing route reported for this row
++#   'grounded'               the quote naming the route is on the cited page
++#                            and every number in the conditions is in the PDF
++#   'grounded_off_page'      same, but the quote is on another page
++#   'conditions_unverified'  quote found, a number in the conditions is not
++#   'ungrounded'             the quote is not in the PDF text
++#   'unchecked'              no PDF text was available to check against
++PROCESS_STATUS_GROUNDED = ("grounded", "grounded_off_page")
++
+ 
+ # --- schema (Tasks 2/3/8) --------------------------------------------------
+ 
+@@ -157,13 +193,28 @@ _PROPERTY_SCHEMA: dict[str, Any] = {
+         "comments": {"type": "STRING"},
+         "source_quote": {"type": "STRING"},
+         "page": {"type": "INTEGER"},
++        "process_id": {"type": "STRING"},
+     },
+     "required": ["section", "property_name", "value_raw", "unit", "source_quote", "page"],
+ }
+ 
++_PROCESS_SCHEMA: dict[str, Any] = {
++    "type": "OBJECT",
++    "properties": {
++        "process_id": {"type": "STRING"},
++        "process_type": {"type": "STRING", "enum": PROCESS_TYPE_ENUM},
++        "process_name": {"type": "STRING"},
++        "process_conditions": {"type": "STRING"},
++        "source_quote": {"type": "STRING"},
++        "page": {"type": "INTEGER"},
++    },
++    "required": ["process_id", "process_type", "source_quote", "page"],
++}
++
+ EXTRACTION_SCHEMA: dict[str, Any] = {
+     "type": "OBJECT",
+     "properties": {
++        "processes": {"type": "ARRAY", "items": _PROCESS_SCHEMA},
+         "materials": {
+             "type": "ARRAY",
+             "items": {
+@@ -216,7 +267,31 @@ EXTRACTION_PROMPT = (
+     "- comments ('' if none)\n"
+     "- source_quote: the VERBATIM sentence or table cell from the PDF that states "
+     "this value. Copy it character-for-character; do not paraphrase.\n"
+-    "- page: the 1-based PDF page number the value appears on.\n\n"
++    "- page: the 1-based PDF page number the value appears on.\n"
++    "- process_id: the id of the processing route (see below) by which the "
++    "specimen this value was measured on was made; '' if the document does "
++    "not say.\n\n"
++    "PROCESSING ROUTES. Under `processes`, list every distinct manufacturing or "
++    "processing route by which the characterized materials or test specimens "
++    "were made, as the document states it (materials-and-methods or processing "
++    "section of a paper; processing notes of a datasheet). For each route:\n"
++    "- process_id: 'P1', 'P2', ...\n"
++    "- process_type: one of " + " | ".join(PROCESS_TYPE_ENUM) + "\n"
++    "- process_name: the route as the document names it (e.g. 'laser-assisted "
++    "automated tape placement with in-situ consolidation')\n"
++    "- process_conditions: the processing parameters EXACTLY as printed, joined "
++    "by '; ' (e.g. 'consolidation temperature 385 °C; pressure 1 MPa; hold 20 "
++    "min; cooling rate 5 °C/min' — or nozzle temperature, bed temperature, "
++    "layer height and print speed for printing; melt and mold temperature for "
++    "molding). Only values stated in the document; '' if none are given.\n"
++    "- source_quote: the VERBATIM sentence that names this route.\n"
++    "- page: the 1-based PDF page of that sentence.\n"
++    "The same route run at different settings (two cooling rates, two nozzle "
++    "temperatures) is two entries. Then give every property the process_id of "
++    "the route its specimen came from. Do NOT guess: when the document does "
++    "not state how a material was processed (a vendor datasheet without "
++    "processing notes, an as-received fiber or resin, a value quoted from "
++    "other literature), leave process_id ''.\n\n"
+     "Never invent values. If a value is not in the document, do not include it. "
+     "Respond ONLY with valid JSON following the schema."
+ )
+@@ -241,6 +316,8 @@ class Property:
+     comments: str = ""
+     source_quote: str = ""
+     page: Optional[int] = None
++    # id of the ProcessRoute (Extraction.processes) the specimen was made by
++    process_id: str = ""
+     # filled by verify_against_text() / canonicalization:
+     unit_canonical: str = ""
+     value_si: Optional[float] = None
+@@ -248,6 +325,21 @@ class Property:
+     flag_reason: str = ""
+ 
+ 
++@dataclasses.dataclass
++class ProcessRoute:
++    """One processing route a document reports (prompt 2.1); properties point
++    at it through ``Property.process_id``."""
++
++    process_id: str
++    process_type: str = ""
++    process_name: str = ""
++    process_conditions: str = ""
++    source_quote: str = ""
++    page: Optional[int] = None
++    # filled by verify_against_text(): see PROCESS_TYPE_ENUM's status note
++    status: str = ""
++
++
+ @dataclasses.dataclass
+ class Material:
+     material_name: str
+@@ -267,6 +359,8 @@ class Extraction:
+     model: str = dataclasses.field(default_factory=text_model)
+     prompt_version: str = PROMPT_VERSION
+     doc_status: str = "ok"  # "ok" | "scanned_no_text" | "empty_extraction"
++    # processing routes the document reports (prompt 2.1); see ProcessRoute
++    processes: list["ProcessRoute"] = dataclasses.field(default_factory=list)
+     # Gemini usage for the text call (0 when no call was made). tokens_out
+     # includes the model's thinking tokens, which are billed as output;
+     # tokens_thinking is that thinking share on its own (for cost analysis).
+@@ -369,6 +463,16 @@ class PropertyRow:
+     figure_link_signals: str = ""              # "figure_citation, page_confirm" / "page, tokens"
+     image_url: str = ""
+     image: bytes = dataclasses.field(default=b"", repr=False, compare=False)
++    # processing route of the specimen (prompt 2.1): normalized type, the
++    # name and conditions as printed, the quote + page that name the route,
++    # and how that quote grounded (see PROCESS_TYPE_ENUM's status note).
++    # All empty when the document reports no route for this value.
++    process_type: str = ""
++    process_name: str = ""
++    process_conditions: str = ""
++    process_quote: str = ""
++    process_page: Optional[int] = None
++    process_status: str = ""
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -791,6 +895,7 @@ def _extraction_from_json(raw: dict[str, Any]) -> Extraction:
+                 comments=(pj.get("comments") or "").strip(),
+                 source_quote=(pj.get("source_quote") or "").strip(),
+                 page=_as_int(pj.get("page")),
++                process_id=str(pj.get("process_id") or "").strip(),
+             )
+             # Fill structured numeric fields from value_raw if the model omitted them.
+             _fill_numeric(prop)
+@@ -808,7 +913,84 @@ def _extraction_from_json(raw: dict[str, Any]) -> Extraction:
+                 properties=props,
+             )
+         )
+-    return Extraction(materials=materials)
++    return Extraction(materials=materials, processes=_processes_from_json(raw))
++
++
++def _norm_process_type(ptype: Optional[str], name: str = "") -> str:
++    """Normalize a model-returned process type (or, failing that, the printed
++    route name) to PROCESS_TYPE_ENUM; 'Other' when nothing matches."""
++    for cand in ((ptype or "").strip(), (name or "").strip()):
++        if not cand:
++            continue
++        low = cand.lower()
++        for canon in PROCESS_TYPE_ENUM:
++            if low == canon.lower():
++                return canon
++        for keys, canon in _PROCESS_SYNONYMS:
++            if any(_process_key_in(k, low) for k in keys):
++                return canon
++    return "Other"
++
++
++def _process_key_in(key: str, low: str) -> bool:
++    """Substring match for word stems; whole-word match for short keys and
++    acronyms, so 'oven' does not fire on 'woven' or 'atl' on 'atlas'."""
++    if len(key) <= 4:
++        return re.search(r"(?<![a-z])" + re.escape(key) + r"(?![a-z])", low) is not None
++    return key in low
++
++
++# Ordered: the first hit wins, so the specific routes come before the generic
++# ones ('injection' before 'molding', 'out-of-autoclave' before 'autoclave').
++_PROCESS_SYNONYMS: list[tuple[tuple[str, ...], str]] = [
++    (("injection",), "Injection molding"),
++    (("out-of-autoclave", "out of autoclave", "ooa", "vacuum bag", "vbo", "oven"),
++     "Out-of-autoclave (vacuum bag / oven)"),
++    (("autoclave",), "Autoclave"),
++    (("fiber placement", "fibre placement", "tape placement", "tape laying",
++      "tape layup", "afp", "atp", "atl"), "Automated fiber placement / tape laying"),
++    (("thermoform", "stamp", "press forming", "diaphragm forming"),
++     "Thermoforming / stamp forming"),
++    (("filament wind",), "Filament winding"),
++    (("pultru",), "Pultrusion"),
++    (("additive", "3d print", "3d-print", "fused filament", "fused deposition",
++      "fff", "fdm", "material extrusion", "laser sinter", "sls", "powder bed"),
++     "Additive manufacturing"),
++    (("rtm", "resin transfer", "infusion", "liquid mold", "liquid mould"),
++     "Liquid molding (RTM / infusion)"),
++    (("weld", "joining", "bonding"), "Welding / joining"),
++    (("electrospin",), "Electrospinning"),
++    (("spinning", "spun"), "Fiber spinning"),
++    (("solution cast", "solvent cast", "film cast", "casting"), "Film / solution casting"),
++    (("anneal", "heat treat", "heat-treat"), "Heat treatment / annealing"),
++    (("compression", "hot press", "hot-press", "press consolidat", "press mold",
++      "press mould"), "Compression molding / hot press"),
++    (("extru", "compound"), "Extrusion / compounding"),
++]
++
++
++def _processes_from_json(raw: dict[str, Any]) -> list[ProcessRoute]:
++    """The top-level `processes` list as typed routes (absent in pre-2.1
++    responses -> []). Entries without an id, or repeating one, are dropped."""
++    out: list[ProcessRoute] = []
++    seen: set[str] = set()
++    for pj in raw.get("processes") or []:
++        if not isinstance(pj, dict):
++            continue
++        pid = str(pj.get("process_id") or "").strip()
++        if not pid or pid in seen:
++            continue
++        seen.add(pid)
++        name = (pj.get("process_name") or "").strip()
++        out.append(ProcessRoute(
++            process_id=pid,
++            process_type=_norm_process_type(pj.get("process_type"), name),
++            process_name=name,
++            process_conditions=(pj.get("process_conditions") or "").strip(),
++            source_quote=(pj.get("source_quote") or "").strip(),
++            page=_as_int(pj.get("page")),
++        ))
++    return out
+ 
+ 
+ def _as_float(v: Any) -> Optional[float]:
+@@ -1485,9 +1667,53 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
+ 
+             prop.status = status
+             prop.flag_reason = "; ".join(reasons)
++    verify_processes(extraction, norm_pages)
+     return extraction
+ 
+ 
++# How much of the route's quote must be found. Like the value fallback above,
++# a leading chunk: PDF text layers break long sentences across lines/columns.
++_PROCESS_QUOTE_CHUNK = 40
++
++
++def verify_processes(extraction: Extraction, norm_pages: list[str]) -> None:
++    """Ground each processing route in the PDF text (sets ``route.status``).
++
++    Deterministic, like the value check: the quote that names the route must
++    be in the text (cited page first, then anywhere), and every number in
++    ``process_conditions`` must occur in the text on digit boundaries. The
++    route is context for a value, so a failure here never changes a row's own
++    ``status`` — it is recorded in ``process_status`` and the route stays
++    attached, visibly unverified, instead of being dropped.
++    """
++    for route in getattr(extraction, "processes", None) or []:
++        if not norm_pages:
++            route.status = "unchecked"
++            continue
++        chunk = (route.source_quote or "")[:_PROCESS_QUOTE_CHUNK]
++        if not chunk.strip():
++            route.status = "ungrounded"
++            continue
++        page_idx = (route.page - 1) if route.page else None
++        on_page = (page_idx is not None and 0 <= page_idx < len(norm_pages)
++                   and _grounded(chunk, [norm_pages[page_idx]]))
++        if on_page:
++            status = "grounded"
++        elif _grounded(chunk, norm_pages):
++            status = "grounded_off_page"
++        else:
++            route.status = "ungrounded"
++            continue
++        for m in _NUM_RE.finditer(route.process_conditions or ""):
++            # Unsigned: in 'cooling rate -5', '5-10 °C/min' or 'min-1' the
++            # dash is a typographic choice, not part of what must be found.
++            tok = m.group(0).lstrip("+-")
++            if tok and not _grounded(tok, norm_pages):
++                status = "conditions_unverified"
++                break
++        route.status = status
++
++
+ # ---------------------------------------------------------------------------
+ # Classification (Task 5)
+ # ---------------------------------------------------------------------------
+@@ -1572,11 +1798,14 @@ def material_key(material: Material) -> str:
+ def to_rows(extraction: Extraction, source_pdf: str, source_sha1: str) -> list[PropertyRow]:
+     """Flatten an Extraction into PropertyRows, iterating materials x properties."""
+     rows: list[PropertyRow] = []
++    routes = {r.process_id: r for r in (getattr(extraction, "processes", None) or [])}
+     for material in extraction.materials:
+         mclass = classify_material(material)
+         mkey = material_key(material)
+         abbr = material.material_abbreviation or _autoabbr(material.material_name)
+         for prop in material.properties:
++            # an id the document-level list does not define resolves to no route
++            route = routes.get(getattr(prop, "process_id", "") or "")
+             rows.append(
+                 PropertyRow(
+                     material_name=material.material_name,
+@@ -1610,6 +1839,12 @@ def to_rows(extraction: Extraction, source_pdf: str, source_sha1: str) -> list[P
+                     flag_reason=prop.flag_reason,
+                     model=extraction.model,
+                     prompt_version=extraction.prompt_version,
++                    process_type=route.process_type if route else "",
++                    process_name=route.process_name if route else "",
++                    process_conditions=route.process_conditions if route else "",
++                    process_quote=route.source_quote if route else "",
++                    process_page=route.page if route else None,
++                    process_status=route.status if route else "",
+                 )
+             )
+     return rows
+diff --git a/migrate.py b/migrate.py
+index 03bd6da..f7db207 100644
+--- a/migrate.py
++++ b/migrate.py
+@@ -69,6 +69,18 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
+     ("figure_link_signals", "TEXT"),
+     ("image_url", "TEXT"),
+     ("image", "BLOB"),
++    # Processing route per property (prompt 2.1, additive): how the specimen
++    # behind a value was made. process_type is normalized to
++    # extraction.PROCESS_TYPE_ENUM; name / conditions are as printed;
++    # process_quote + process_page are the sentence that names the route and
++    # process_status says how that sentence grounded in the PDF text. All
++    # NULL when the document reports no route (and on every pre-2.1 row).
++    ("process_type", "TEXT"),
++    ("process_name", "TEXT"),
++    ("process_conditions", "TEXT"),
++    ("process_quote", "TEXT"),
++    ("process_page", "INTEGER"),
++    ("process_status", "TEXT"),
+ ]
+ 
+ TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")
+diff --git a/page_files/Dashboard.py b/page_files/Dashboard.py
+index 5ea3ea6..716dd21 100644
+--- a/page_files/Dashboard.py
++++ b/page_files/Dashboard.py
+@@ -218,6 +218,54 @@ else:
+             T.card_title("PDFs ingested per cycle", sub=sub)
+             T.chart(pdfs_chart, key="dash_chart_pdfs")
+ 
++# --- processing routes (prompt 2.1) -------------------------------------------
++# How the specimens behind the stored values were made. One query over the
++# three material tables; df_or_empty returns an empty frame on a database that
++# has not been migrated to the process_* columns yet, and the card is skipped.
++_PROC_UNION = " UNION ALL ".join(
++    f'SELECT process_type, process_status, source_pdf FROM "{t}"'
++    for t in ("Polymers", "Fibers", "Composites_materials"))
++proc = df_or_empty(
++    f"SELECT COALESCE(NULLIF(process_type, ''), '') AS process_type, "
++    f"       count(*) AS n_rows, "
++    f"       count(*) FILTER (WHERE process_status IN ('grounded', 'grounded_off_page')) AS grounded, "
++    f"       count(DISTINCT source_pdf) AS docs "
++    f"FROM ({_PROC_UNION}) t GROUP BY 1")
++if not proc.empty:
++    proc["n_rows"] = pd.to_numeric(proc["n_rows"], errors="coerce").fillna(0).astype(int)
++    proc["grounded"] = pd.to_numeric(proc["grounded"], errors="coerce").fillna(0).astype(int)
++    all_rows = int(proc["n_rows"].sum())
++    with_route = proc[proc["process_type"] != ""].sort_values("n_rows", ascending=False)
++    n_route = int(with_route["n_rows"].sum())
++    with st.container(border=True):
++        if n_route:
++            n_grounded = int(with_route["grounded"].sum())
++            T.card_title(
++                "Processing routes",
++                sub=(f"{n_route:,} of {all_rows:,} property rows "
++                     f"({100 * n_route / all_rows:.0f}%) carry the process type and "
++                     f"conditions of their specimen · {100 * n_grounded / n_route:.0f}% "
++                     f"of those grounded in the PDF text"))
++            proc_chart = alt.Chart(with_route).mark_bar().encode(
++                y=alt.Y("process_type:N", sort="-x", title=None,
++                        axis=alt.Axis(labelLimit=260)),
++                x=alt.X("n_rows:Q", title=None, axis=alt.Axis(format=",d", tickMinStep=1)),
++                tooltip=[alt.Tooltip("process_type:N", title="Process"),
++                         alt.Tooltip("n_rows:Q", title="Property rows", format=","),
++                         alt.Tooltip("grounded:Q", title="Route grounded", format=","),
++                         alt.Tooltip("docs:Q", title="Source documents", format=",")],
++            ).properties(height=max(120, 26 * len(with_route) + 30))
++            T.chart(proc_chart, key="dash_chart_process")
++        else:
++            T.card_title(
++                "Processing routes",
++                sub="process type and processing conditions per property")
++            st.html('<div class="aim-note">No row carries a processing route yet. '
++                    'The agent extracts the route of each specimen (process type, '
++                    'conditions as printed, the sentence that names it) from every '
++                    'document it ingests from now on; rows stored before this '
++                    'change keep an empty route.</div>')
++
+ # --- latest activity / recent cycles -----------------------------------------
+ events = df_or_empty(
+     "SELECT ts, level, node, message FROM agent_events ORDER BY id DESC LIMIT 10")
+diff --git a/page_files/Database.py b/page_files/Database.py
+index c6e82d4..ad65b8a 100644
+--- a/page_files/Database.py
++++ b/page_files/Database.py
+@@ -34,18 +34,23 @@ UNION_COLS = [
+     ("value_si", "double precision"), ("qualifier", "text"),
+     ("status", "text"), ("source_pdf", "text"), ("page", "integer"),
+     ("origin", "text"), ("figure_id", "text"),
++    # processing route of the specimen (prompt 2.1; NULL on older rows)
++    ("process_type", "text"), ("process_name", "text"),
++    ("process_conditions", "text"), ("process_status", "text"),
+     ("extracted_at", "text"),
+ ]
+ PREFERRED_COLS = [
+     "material_abbreviation", "material_key", "material_class", "trade_grade",
+     "manufacturer", "matrix", "fiber", "section", "property_name",
+-    "test_condition", "value", "value_raw", "unit", "unit_canonical",
+-    "value_si", "qualifier", "status", "origin", "source_pdf", "page", "doi_url",
++    "test_condition", "process_type", "process_conditions", "value", "value_raw",
++    "unit", "unit_canonical", "value_si", "qualifier", "status", "process_status",
++    "origin", "source_pdf", "page", "doi_url",
+     "extracted_at",
+ ]
+ SEARCH_COLS = [
+     "material_abbreviation", "material_key", "trade_grade", "manufacturer",
+     "matrix", "fiber", "section", "property_name", "test_condition",
++    "process_type", "process_name", "process_conditions",
+     "source_pdf", "english", "value", "value_raw", "doi_url",
+     "pdf_filename", "title", "doi", "url",
+     "caption", "figure_kind", "figure_id",
+@@ -83,6 +88,14 @@ PROP_COL_CONFIG = {
+     "Section": st.column_config.TextColumn("Section", width=105),
+     "Property": st.column_config.TextColumn("Property", width=215),
+     "Condition": st.column_config.TextColumn("Condition", width=100),
++    "Process": st.column_config.TextColumn(
++        "Process", width=250,
++        help="How the tested specimen was made (processing route, as the "
++             "source states it). ⚠ = the sentence naming the route, or a "
++             "number in its conditions, was not found in the PDF text."),
++    "Process conditions": st.column_config.TextColumn(
++        "Process conditions", width=230,
++        help="Processing parameters as printed in the source"),
+     "Value": st.column_config.TextColumn("Value", width=145),
+     "SI": st.column_config.TextColumn("SI", width=125,
+                                       help="Canonical SI value (when known)"),
+@@ -139,7 +152,8 @@ with tab_mat:
+         f"{CTE} SELECT count(DISTINCT (tbl, mat_key)) AS materials, "
+         f"count(*) AS props, "
+         f"count(*) FILTER (WHERE COALESCE(status,'ok')='ok') AS verified, "
+-        f"count(DISTINCT source_pdf) FILTER (WHERE source_pdf IS NOT NULL) AS docs "
++        f"count(DISTINCT source_pdf) FILTER (WHERE source_pdf IS NOT NULL) AS docs, "
++        f"count(*) FILTER (WHERE COALESCE(process_type,'') <> '') AS with_process "
+         f"FROM u")
+     n_mat = 0
+     if not totals.empty:
+@@ -157,16 +171,25 @@ with tab_mat:
+              "delta_kind": "warn" if n_flagged else "up",
+              "help": "Grounded in the PDF, unit-sane and plausible"},
+             {"label": "Source documents", "value": int(totals["docs"].iloc[0])},
++            {"label": "With processing route",
++             "value": int(totals["with_process"].iloc[0]),
++             "delta": (f"{100 * int(totals['with_process'].iloc[0]) / n_props:.0f}% of rows"
++                       if n_props else None),
++             "delta_kind": "flat",
++             "help": "Rows that carry the process type and conditions of the "
++                     "specimen. Extracted since prompt 2.1; a row stays empty "
++                     "when its source does not say how the material was made."},
+         ])
+     else:
+         T.kpi_row([{"label": "Materials", "value": "—"},
+                    {"label": "Property rows", "value": "—"},
+                    {"label": "Verified", "value": "—"},
+-                   {"label": "Source documents", "value": "—"}])
++                   {"label": "Source documents", "value": "—"},
++                   {"label": "With processing route", "value": "—"}])
+ 
+     with st.container(border=True):
+         T.card_title("Find materials", "search, filter and sort the material list")
+-        f1, f2, f3, f4 = st.columns([3, 2, 2, 2])
++        f1, f2, f3, f5, f4 = st.columns([3, 2, 2, 2, 2])
+         m_search = f1.text_input(
+             "Search materials", key="mat_search",
+             placeholder="name, key, grade, manufacturer, matrix, fiber…")
+@@ -180,6 +203,16 @@ with tab_mat:
+             "Has property",
+             ["(any)"] + (props_all["property_name"].tolist() if not props_all.empty else []),
+             key="mat_prop")
++        procs_all = df_or_empty(
++            f"{CTE} SELECT process_type, count(*) AS n FROM u "
++            f"WHERE COALESCE(process_type, '') <> '' "
++            f"GROUP BY 1 ORDER BY n DESC, 1 LIMIT 50")
++        m_proc = f5.selectbox(
++            "Process",
++            ["(any)"] + (procs_all["process_type"].tolist() if not procs_all.empty else []),
++            key="mat_proc",
++            help="Materials with at least one property measured on a "
++                 "specimen made by this processing route")
+         m_sort = f4.selectbox("Sort by", ["Most properties", "Name A→Z",
+                                           "Recently updated"], key="mat_sort")
+ 
+@@ -197,6 +230,10 @@ with tab_mat:
+             where.append("(tbl, mat_key) IN "
+                          "(SELECT tbl, mat_key FROM u WHERE property_name = %s)")
+             params.append(m_prop)
++        if m_proc != "(any)":
++            where.append("(tbl, mat_key) IN "
++                         "(SELECT tbl, mat_key FROM u WHERE process_type = %s)")
++            params.append(m_proc)
+         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+ 
+         order_sql = {"Most properties": "props DESC, display_name ASC",
+@@ -224,6 +261,7 @@ with tab_mat:
+         f"  string_agg(DISTINCT NULLIF(manufacturer,''), ', ') AS makers, "
+         f"  string_agg(DISTINCT NULLIF(matrix,''), ', ') AS matrices, "
+         f"  string_agg(DISTINCT NULLIF(fiber,''), ', ') AS fibers, "
++        f"  string_agg(DISTINCT NULLIF(process_type,''), ', ') AS processes, "
+         f"  count(*) AS props, count(DISTINCT property_name) AS distinct_props, "
+         f"  count(*) FILTER (WHERE COALESCE(status,'ok')='ok') AS verified, "
+         f"  count(DISTINCT source_pdf) FILTER (WHERE source_pdf IS NOT NULL) AS docs, "
+@@ -308,6 +346,8 @@ with tab_mat:
+                     meta.append(("matrix", _s(m["matrices"]), "muted"))
+                 if _s(m["fibers"]):
+                     meta.append(("fiber", _s(m["fibers"]), "muted"))
++                if _s(m["processes"]):
++                    meta.append(("process", _s(m["processes"]), "muted"))
+                 if meta:
+                     st.html(T.chips_html(meta))
+ 
+@@ -338,10 +378,23 @@ with tab_mat:
+                 src = src.astype(str) + pg.map(
+                     lambda p: f" · p.{int(p)}" if pd.notna(p) else "")
+ 
++                # Processing route: normalized type, with the printed name
++                # when it says more; ⚠ when the route did not ground.
++                def _col(name):
++                    return rows.get(name, pd.Series("", index=rows.index)).fillna("").astype(str)
++                p_type, p_name, p_stat = _col("process_type"), _col("process_name"), _col("process_status")
++                proc_col = [
++                    "" if not t_ else
++                    (t_ + (f" ({n_})" if n_ and n_.lower() not in t_.lower() else "")
++                     + ("" if s_ in ("grounded", "grounded_off_page") else " ⚠"))
++                    for t_, n_, s_ in zip(p_type, p_name, p_stat)]
++
+                 out = pd.DataFrame({
+                     "Section": rows.get("section", pd.Series("", index=rows.index)).fillna(""),
+                     "Property": rows["property_name"].fillna(""),
+                     "Condition": rows.get("test_condition", pd.Series("", index=rows.index)).fillna(""),
++                    "Process": proc_col,
++                    "Process conditions": _col("process_conditions"),
+                     "Value": value_col,
+                     "SI": si,
+                     "": [("✓" if _s(st_) in ("", "ok") else
+@@ -355,6 +408,9 @@ with tab_mat:
+                 })
+                 if (out["Section"] == "").all():
+                     out = out.drop(columns=["Section"])
++                # Rows from before prompt 2.1, or sources that state no route.
++                if (out["Process"] == "").all():
++                    out = out.drop(columns=["Process", "Process conditions"])
+                 st.dataframe(
+                     out,
+                     column_config={k: v for k, v in PROP_COL_CONFIG.items()
+@@ -365,7 +421,10 @@ with tab_mat:
+         st.html('<div class="aim-note">✓ = verified (grounded in the PDF, '
+                 'unit-sane, plausible) · 🚩 = flagged, quarantined in the '
+                 'Review Queue · 📈 = figure-derived estimate (read off a '
+-                'plot/table image; quarantined until promoted).</div>')
++                'plot/table image; quarantined until promoted). '
++                'Process = how the tested specimen was made, with its '
++                'processing conditions as printed in the source; empty when '
++                'the source does not say.</div>')
+ 
+ # ===========================================================================
+ # RAW TABLES — classic row-level browser
+diff --git a/page_files/Review_Queue.py b/page_files/Review_Queue.py
+index dd9efcb..9244215 100644
+--- a/page_files/Review_Queue.py
++++ b/page_files/Review_Queue.py
+@@ -99,7 +99,10 @@ _WANT = (("source_pdf", "text"), ("page", "integer"), ("status", "text"),
+          ("property_name", "text"), ("value_raw", "text"), ("unit", "text"),
+          ("unit_canonical", "text"), ("value_si", "double precision"),
+          ("test_condition", "text"), ("source_quote", "text"),
+-         ("origin", "text"), ("figure_id", "text"))
++         ("origin", "text"), ("figure_id", "text"),
++         # processing route of the specimen (prompt 2.1; NULL on older rows)
++         ("process_type", "text"), ("process_conditions", "text"),
++         ("process_status", "text"))
+ 
+ 
+ def _queue_select(table: str, have: dict) -> str:
+@@ -216,7 +219,8 @@ with st.container(border=True):
+     show = view.drop(columns=[c for c in ("id",) if c in view.columns])
+     _ORDER = ["status", "origin", "flag_reason", "material_name", "section",
+               "property_name", "value_raw", "unit", "value_si", "unit_canonical",
+-              "test_condition", "source_pdf", "page", "table_name", "material_key",
++              "test_condition", "process_type", "process_conditions", "process_status",
++              "source_pdf", "page", "table_name", "material_key",
+               "source_quote"]
+     order = [c for c in _ORDER if c in show.columns] + [c for c in show.columns if c not in _ORDER]
+     styled = show.style
+@@ -250,6 +254,14 @@ with st.container(border=True):
+             "value_si": st.column_config.Column("Value (SI)", width=120, alignment="right"),
+             "unit_canonical": st.column_config.Column("SI unit", width=80),
+             "test_condition": st.column_config.Column("Test condition", width=140),
++            "process_type": st.column_config.Column(
++                "Process", width=150,
++                help="How the tested specimen was made, as the source states it"),
++            "process_conditions": st.column_config.Column("Process conditions", width=220),
++            "process_status": st.column_config.Column(
++                "Process check", width=120,
++                help="grounded = the sentence naming the route and every number "
++                     "in its conditions are in the PDF text"),
+             "source_pdf": st.column_config.Column("Source PDF", width=170),
+             "page": st.column_config.Column("Page", width=60, alignment="right"),
+             "table_name": st.column_config.Column("Table", width=160),
+diff --git a/test_process_e2e.py b/test_process_e2e.py
+new file mode 100644
+index 0000000..aef8760
+--- /dev/null
++++ b/test_process_e2e.py
+@@ -0,0 +1,314 @@
++"""Processing route per property (prompt 2.1): parse -> ground -> rows -> Postgres -> pages.
++
++Unit part (no DB): the model JSON's top-level `processes` list resolves onto
++each property through `process_id`; the route is grounded deterministically
++(quote on the cited page / elsewhere / not at all, numbers of the conditions
++in the PDF text) and never changes a row's own status.
++
++E2E part (local Postgres, network + Gemini stubbed): a database that predates
++the process_* columns is migrated at boot, a cycle stores the route on every
++row, and the Database / Review Queue / Dashboard pages show it.
++"""
++import os
++import sys
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test_process")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++
++import fitz
++import pdf_crawler
++import extraction as E
++import batch_ingest
++import migrate
++from agent import agdb, config as C, orchestrator
++
++C.GEMINI_API_KEY = "test-key-not-used"
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++# --- a two-page "paper": processing on page 1, results on page 2 ------------
++Q_PRESS = "Laminates were consolidated in a hot press at 385 C and 1 MPa for 20 min."
++Q_AFP = "A second panel was made by laser-assisted automated tape placement at 8 m/min."
++Q_MOD = "The tensile modulus of the pressed CF/PEEK laminate was 24.5 GPa."
++Q_STR = "The AFP panel reached an interlaminar shear strength of 87 MPa."
++Q_FIB = "The as-received carbon fiber has a density of 1.79 g/cm3."
++
++
++def make_pdf() -> bytes:
++    doc = fitz.open()
++    p1 = doc.new_page()
++    p1.insert_text((72, 100), "Carbon fiber PEEK thermoplastic composite laminates")
++    p1.insert_text((72, 130), Q_PRESS)
++    p1.insert_text((72, 150), Q_AFP)
++    p2 = doc.new_page()
++    p2.insert_text((72, 100), Q_MOD)
++    p2.insert_text((72, 120), Q_STR)
++    p2.insert_text((72, 140), Q_FIB)
++    data = doc.tobytes()
++    doc.close()
++    return data
++
++
++PDF = make_pdf()
++PAGES = E.pdf_page_texts(PDF)
++
++RAW = {
++    "processes": [
++        {"process_id": "P1", "process_type": "Compression molding / hot press",
++         "process_name": "hot press consolidation",
++         "process_conditions": "385 C; 1 MPa; 20 min", "source_quote": Q_PRESS, "page": 1},
++        # type missing from the enum -> normalized from the printed name;
++        # quote cited on the wrong page -> grounded_off_page
++        {"process_id": "P2", "process_type": "tape placement (laser)",
++         "process_name": "laser-assisted automated tape placement",
++         "process_conditions": "8 m/min", "source_quote": Q_AFP, "page": 2},
++        # a number the PDF does not contain -> conditions_unverified
++        {"process_id": "P3", "process_type": "Autoclave", "process_name": "autoclave",
++         "process_conditions": "400 C; 0.7 MPa", "source_quote": Q_PRESS, "page": 1},
++        # a sentence the PDF does not contain -> ungrounded
++        {"process_id": "P4", "process_type": "Injection molding",
++         "process_name": "injection molding", "process_conditions": "",
++         "source_quote": "Specimens were injection molded at 400 C.", "page": 1},
++        {"process_id": "P1", "process_type": "Pultrusion", "source_quote": "dup id", "page": 1},
++    ],
++    "materials": [
++        {"material_name": "Carbon fiber reinforced PEEK", "material_abbreviation": "CF/PEEK",
++         "material_class": "Composite", "matrix": "PEEK", "fiber": "Carbon",
++         "properties": [
++             {"section": "Mechanical", "property_name": "Tensile modulus", "value_raw": "24.5",
++              "unit": "GPa", "source_quote": Q_MOD, "page": 2, "process_id": "P1"},
++             {"section": "Mechanical", "property_name": "Interlaminar shear strength",
++              "value_raw": "87", "unit": "MPa", "source_quote": Q_STR, "page": 2,
++              "process_id": "P2"},
++             {"section": "Mechanical", "property_name": "Flexural modulus", "value_raw": "24.5",
++              "unit": "GPa", "source_quote": Q_MOD, "page": 2, "process_id": "P3"},
++             {"section": "Mechanical", "property_name": "Compressive modulus", "value_raw": "24.5",
++              "unit": "GPa", "source_quote": Q_MOD, "page": 2, "process_id": "P4"},
++             {"section": "Mechanical", "property_name": "Shear modulus", "value_raw": "24.5",
++              "unit": "GPa", "source_quote": Q_MOD, "page": 2, "process_id": "P9"},
++         ]},
++        {"material_name": "Carbon fiber", "material_abbreviation": "CF", "material_class": "Fiber",
++         "properties": [
++             {"section": "Physical", "property_name": "Density", "value_raw": "1.79",
++              "unit": "g/cm3", "source_quote": Q_FIB, "page": 2},
++         ]},
++    ],
++}
++
++# ---------------------------------------------------------------------------
++# unit: schema / prompt / parse / ground / rows
++# ---------------------------------------------------------------------------
++check("prompt version bumped to 2.1", E.PROMPT_VERSION == "2.1")
++check("schema: top-level processes + process_id on properties",
++      "processes" in E.EXTRACTION_SCHEMA["properties"]
++      and "process_id" in E._PROPERTY_SCHEMA["properties"]
++      and E.EXTRACTION_SCHEMA["required"] == ["materials"]
++      and "process_id" not in E._PROPERTY_SCHEMA["required"])
++check("prompt asks for the route and forbids guessing",
++      "PROCESSING ROUTES" in E.EXTRACTION_PROMPT and "Do NOT guess" in E.EXTRACTION_PROMPT)
++
++ext = E._extraction_from_json(RAW)
++check("4 routes parsed, duplicate id dropped", [r.process_id for r in ext.processes] == ["P1", "P2", "P3", "P4"])
++check("off-enum type normalized from the printed name",
++      ext.processes[1].process_type == "Automated fiber placement / tape laying")
++check("'woven ... hot pressing' is not read as oven",
++      E._norm_process_type("", "woven fabric hot pressing") == "Compression molding / hot press")
++check("unknown route -> Other", E._norm_process_type("", "proprietary method") == "Other")
++
++E.verify_against_text(ext, PAGES)
++st = {r.process_id: r.status for r in ext.processes}
++check("P1 grounded on the cited page", st["P1"] == "grounded")
++check("P2 grounded off page", st["P2"] == "grounded_off_page")
++check("P3 conditions_unverified (400 C is not in the PDF)", st["P3"] == "conditions_unverified")
++check("P4 ungrounded (sentence not in the PDF)", st["P4"] == "ungrounded")
++
++rows = E.to_rows(ext, "paper.pdf", "sha")
++by = {r.property_name: r for r in rows}
++r1 = by["Tensile modulus"]
++check("row carries type, name, conditions, quote, page, status",
++      (r1.process_type, r1.process_name, r1.process_conditions, r1.process_quote,
++       r1.process_page, r1.process_status)
++      == ("Compression molding / hot press", "hot press consolidation",
++          "385 C; 1 MPa; 20 min", Q_PRESS, 1, "grounded"))
++check("each property gets its own route",
++      by["Interlaminar shear strength"].process_type == "Automated fiber placement / tape laying")
++check("an undefined process_id resolves to no route",
++      (by["Shear modulus"].process_type, by["Shear modulus"].process_status) == ("", ""))
++check("no process_id -> empty route (as-received fiber)",
++      (by["Density"].process_type, by["Density"].process_conditions, by["Density"].process_page)
++      == ("", "", None))
++check("an unverified route never changes the row's value status",
++      by["Flexural modulus"].status == "ok" and by["Compressive modulus"].status == "ok")
++
++old = E._extraction_from_json({"materials": [RAW["materials"][1]]})
++E.verify_against_text(old, PAGES)
++check("pre-2.1 response (no processes) still parses, routes empty",
++      old.processes == [] and E.to_rows(old, "p.pdf", "s")[0].process_type == "")
++
++no_text = E._extraction_from_json(RAW)
++E.verify_against_text(no_text, [])
++check("no PDF text -> route 'unchecked'", {r.status for r in no_text.processes} == {"unchecked"})
++
++cols = [c for c, _ in migrate.EXTRA_COLUMNS]
++PROC_COLS = ["process_type", "process_name", "process_conditions", "process_quote",
++             "process_page", "process_status"]
++check("migration columns appended in order", cols[-6:] == PROC_COLS)
++vals = dict(zip(batch_ingest._INSERT_COLS, batch_ingest._row_values(r1)))
++check("insert mapping carries the route", vals["process_type"] == r1.process_type
++      and vals["process_page"] == 1 and vals["process_status"] == "grounded")
++vals0 = dict(zip(batch_ingest._INSERT_COLS, batch_ingest._row_values(by["Density"])))
++check("empty route is stored as NULL", all(vals0[c] is None for c in PROC_COLS))
++
++# SQLite path (batch_ingest without --pg)
++import tempfile
++from pathlib import Path
++with tempfile.TemporaryDirectory() as td:
++    sconn = batch_ingest.init_db(Path(td) / "t.sqlite")
++    scols = {r[1] for r in sconn.execute("PRAGMA table_info(Composites_materials)")}
++    check("SQLite: process_* columns added by init_db", set(PROC_COLS) <= scols)
++    sconn.close()
++
++# ---------------------------------------------------------------------------
++# e2e: old database -> boot migration -> cycle -> rows -> pages
++# ---------------------------------------------------------------------------
++
++
++def fake_search_openalex(query, limit):
++    yield pdf_crawler.Candidate(
++        title="Hot press and tape placement of carbon fiber PEEK thermoplastic composite laminates",
++        pdf_url="https://example.org/cf_peek_process.pdf", source="openalex",
++        query=query, doi="10.9999/aim.test.process", year="2026",
++        abstract="thermoplastic composite carbon fiber PEEK hot press tape placement tensile modulus")
++
++
++def fake_download(cand, pdf_dir, state):
++    import hashlib
++    if cand.pdf_url in state.seen_urls:
++        return None
++    state.seen_urls.add(cand.pdf_url)
++    sha = hashlib.sha256(PDF).hexdigest()
++    state.seen_hashes.add(sha)
++    fname = f"{cand.source}_{pdf_crawler.slugify(cand.title)}_{sha[:8]}.pdf"
++    (pdf_dir / fname).write_bytes(PDF)
++    return {"filename": fname, "title": cand.title, "doi": cand.doi,
++            "url": cand.pdf_url, "year": cand.year, "source": cand.source,
++            "sha256": sha, "query": cand.query, "bytes": len(PDF)}
++
++
++def fake_extract(pdf_bytes, filename, api_key):
++    return E._extraction_from_json(RAW)
++
++
++pdf_crawler.search_openalex = fake_search_openalex
++pdf_crawler.search_arxiv = lambda query, limit: iter(())
++pdf_crawler.download_pdf = fake_download
++batch_ingest.extract_from_pdf = fake_extract
++
++# A database from before this change: drop the process_* columns.
++conn = agdb.connect()
++with conn.cursor() as cur:
++    for t in ("Polymers", "Fibers", "Composites_materials"):
++        for c in PROC_COLS:
++            cur.execute(f'ALTER TABLE "{t}" DROP COLUMN IF EXISTS {c}')
++conn.commit()
++import pg_mirror
++check("precondition: columns absent before boot",
++      "process_type" not in pg_mirror.existing_columns(conn, "Composites_materials"))
++conn.close()
++
++orchestrator.bootstrap()
++conn = agdb.connect()
++have = pg_mirror.existing_columns(conn, "Composites_materials")
++check("boot migration added the process_* columns", set(PROC_COLS) <= set(have))
++conn.close()
++
++m1 = orchestrator.run_cycle(trigger="test")
++print("cycle metrics:", {k: m1.get(k) for k in ("downloaded", "rows_inserted", "rows_flagged")})
++
++conn = agdb.connect()
++try:
++    with conn.cursor() as cur:
++        cur.execute('SELECT property_name, status, process_type, process_name, process_conditions, '
++                    'process_quote, process_page, process_status, prompt_version '
++                    'FROM "Composites_materials" ORDER BY id')
++        comp = {r[0]: r for r in cur.fetchall()}
++        cur.execute('SELECT property_name, process_type, process_status FROM "Fibers"')
++        fib = cur.fetchall()
++    check("cycle inserted 6 rows", m1.get("rows_inserted") == 6)
++    tm = comp.get("Tensile modulus")
++    check("Postgres row: route stored with the value",
++          tm is not None and tm[1] == "ok" and tm[2:8] == (
++              "Compression molding / hot press", "hot press consolidation",
++              "385 C; 1 MPa; 20 min", Q_PRESS, 1, "grounded"))
++    check("Postgres row: second route on its own property",
++          comp["Interlaminar shear strength"][2] == "Automated fiber placement / tape laying"
++          and comp["Interlaminar shear strength"][7] == "grounded_off_page")
++    check("Postgres row: unverified routes kept and marked",
++          comp["Flexural modulus"][7] == "conditions_unverified"
++          and comp["Compressive modulus"][7] == "ungrounded")
++    check("Postgres row: no route -> NULLs", fib == [("Density", None, None)])
++    check("rows stamped prompt 2.1", all(r[8] == "2.1" for r in comp.values()))
++finally:
++    conn.close()
++
++# --- pages --------------------------------------------------------------------
++from streamlit.testing.v1 import AppTest  # noqa: E402
++
++
++def run(path):
++    at = AppTest.from_file(path, default_timeout=180)
++    at.run()
++    return at
++
++
++def page_text(at) -> str:
++    parts = []
++    for kind in ("html", "markdown", "caption"):
++        try:
++            for el in at.get(kind):
++                parts.append(str(getattr(el, "value", "") or getattr(el, "body", "")))
++        except Exception:
++            pass
++    return "\n".join(parts)
++
++
++at = run("page_files/Database.py")
++check("Database: renders", not list(at.exception))
++labels = [s.label for s in at.selectbox]
++check("Database: Process filter lists the stored routes",
++      "Process" in labels and "Compression molding / hot press"
++      in at.selectbox[labels.index("Process")].options)
++dfs = [d.value for d in at.dataframe]
++with_proc = [d for d in dfs if "Process" in d.columns]
++without = [d for d in dfs if "Property" in d.columns and "Process" not in d.columns]
++check("Database: property table shows Process + Process conditions",
++      bool(with_proc) and "Process conditions" in with_proc[0].columns)
++if with_proc:
++    cells = list(with_proc[0]["Process"])
++    check("Database: grounded route plain, unverified route marked",
++          any(c.startswith("Compression molding / hot press") and "⚠" not in c for c in cells)
++          and any(c.startswith("Injection molding") and c.endswith("⚠") for c in cells))
++check("Database: material without a route has no Process column", bool(without))
++check("Database: KPI 'With processing route' shown", "With processing route" in page_text(at))
++
++at = run("page_files/Review_Queue.py")
++check("Review Queue: renders", not list(at.exception))
++at = run("page_files/Dashboard.py")
++check("Dashboard: renders with the Processing routes card",
++      not list(at.exception) and "Processing routes" in page_text(at))
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+index 21d9a01..bc10c43 100644
+--- a/test_review_queue_page.py
++++ b/test_review_queue_page.py
+@@ -49,7 +49,10 @@ def check(name, cond):
+ 
+ # Columns the live tables gained only through migrations after 1 Sep 2026
+ # (figure stage: origin/figure_id; figure linking: the three link columns).
+-POST_SEP1 = ("origin", "figure_id", "figure_ref", "figure_link_score", "figure_link_signals")
++POST_SEP1 = ("origin", "figure_id", "figure_ref", "figure_link_score", "figure_link_signals",
++             # processing route per property (prompt 2.1, Oct 2026)
++             "process_type", "process_name", "process_conditions", "process_quote",
++             "process_page", "process_status")
+ 
+ 
+ def rebuild(conn, hardening: bool, with_origin: bool):

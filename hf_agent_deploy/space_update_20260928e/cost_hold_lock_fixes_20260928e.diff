@@ -1,0 +1,579 @@
+diff --git a/README.md b/README.md
+index a4a97f5..f57e39c 100644
+--- a/README.md
++++ b/README.md
+@@ -245,6 +245,26 @@ default), `AGENT_FIGURE_MINING` (off = harvest+classify only),
+   on disk for the next cycle`, and the run ends `error` only if nothing was
+   ingested at all. The next cycle adopts the kept PDFs (or the boot repair
+   re-queues them after a restart). Raise the cap at ai.studio/spend.
++  While the refusal lasts the agent is on a **budget hold** (`agent_state
++  gemini_budget_hold`): cycles download nothing and probe with one kept PDF
++  (or one fresh download if the disk was wiped); the first successful
++  extraction lifts the hold and downloads resume next cycle. Adoption of
++  kept PDFs is capped per cycle at the download cap, so a backlog is worked
++  off over several cycles.
++* **Cost (28 Sep)**: Gemini's thinking tokens are billed as output at 8× the
++  input price, and with no `thinkingConfig` the model thinks with an
++  unbounded dynamic budget: a 25-paper cycle cost $2.02, $1.86 of it output
++  (~30k tokens per PDF for a ~4k-token extraction). `gemini_thinking`
++  (Run Control → Gemini cost; env `GEMINI_THINKING`; default `low`) is
++  applied to every Gemini call — `dynamic` | `low` | `minimal` | `high` |
++  `off` | an integer budget; a model that rejects the option gets the call
++  repeated without it and the option is dropped for the process. Figure
++  *mining* (one thinking vision call per mineable figure, into quarantined
++  `figure_estimate` rows) is off by default; harvest + classify (one call per
++  PDF) and figure linking stay on. Both defaults are applied once to a stored
++  config at boot (`cost defaults applied: …` event) and can be changed back in
++  Run Control. Expected: roughly a third of the previous bill per paper —
++  watch the Cost column, and rows per paper / flagged share for recall.
+ * **Ephemeral disk**: PDFs live under `/tmp` only until ingested; provenance
+   (DOI, sha256, title, URL, query) is durable in `agent_doi_seen`.
+ * **Safety**: agent bookkeeping is in namespaced `agent_*` tables; controls
+diff --git a/agent/config.py b/agent/config.py
+index 24d8803..31a611b 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -122,7 +122,16 @@ DEFAULTS = {
+     # quarantined: origin='figure', status='figure_estimate', never published
+     # until a human promotes them in the Review Queue.
+     "figures_enabled": _b("AGENT_FIGURES", True),
+-    "figure_mining": _b("AGENT_FIGURE_MINING", True),   # False = harvest+classify only
++    # Mining (reading values off plots) is one thinking vision call per
++    # mineable figure — ~44 of the 69 vision calls of a 25-paper cycle on
++    # 28 Sep 2026 — for rows that land quarantined as figure_estimate and
++    # wait for a human. Off by default since then; harvest + classify (one
++    # call per PDF) stays on so figure linking keeps working.
++    "figure_mining": _b("AGENT_FIGURE_MINING", False),
++    # Gemini thinking per call: dynamic | low | minimal | high | off | <int budget>.
++    # Thinking tokens are billed as output (8x input); "low" cut a cycle's
++    # bill by roughly two thirds. extraction.THINKING is set from this each cycle.
++    "gemini_thinking": os.environ.get("GEMINI_THINKING", "low").strip().lower() or "dynamic",
+     "max_figures_per_pdf": _i("AGENT_MAX_FIGURES", 12),
+     # Figure citation linking (figure_links.py): a text row that cites
+     # "Fig. 3" gets figure_id/figure_ref/score/signals + the PNG embedded in
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index b3b3fd1..c9c2611 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -38,6 +38,7 @@ from __future__ import annotations
+ 
+ import logging
+ import re
++from datetime import datetime, timezone
+ import threading
+ import time
+ import traceback
+@@ -66,6 +67,7 @@ class AgentState(TypedDict, total=False):
+     downloads: list        # download record dicts
+     rows_by_file: dict     # {filename: rows inserted} handed from ingest to report
+     queue_depth: int       # queued candidates at cycle start (candidate queue mode)
++    budget_hold: str       # set by plan when Gemini refused for budget reasons last time
+     metrics: dict
+     report: dict
+     error: str
+@@ -76,10 +78,34 @@ class AgentState(TypedDict, total=False):
+ # ---------------------------------------------------------------------------
+ 
+ 
++BUDGET_HOLD_KEY = "gemini_budget_hold"
++
++
+ def node_plan(state: AgentState) -> AgentState:
+     conn = agdb.connect()
+     try:
+         cfg = agdb.get_config(conn)
++        # Cost knob: how much every Gemini call in this cycle may think.
++        import extraction as _ex
++        _ex.THINKING = str(cfg.get("gemini_thinking", _ex.THINKING) or "dynamic").strip().lower()
++        # Budget hold: Gemini refused the previous cycle for budget reasons
++        # (prepaid credits depleted, spending cap). Downloading more would
++        # only pile PDFs up on the ephemeral disk, so this cycle downloads
++        # nothing and probes with one kept PDF; the hold clears itself the
++        # moment an extraction succeeds again.
++        hold = agdb.get_state(conn, BUDGET_HOLD_KEY, None)
++        if isinstance(hold, dict) and hold.get("reason"):
++            state["budget_hold"] = str(hold.get("reason"))[:200]
++            state["cfg"] = cfg
++            state["queries"] = []
++            state["queue_depth"] = agdb.queue_depth(conn) if cfg.get("use_candidate_queue", True) else 0
++            m = state.setdefault("metrics", {})
++            m["queries_used"] = 0
++            agdb.log_event(conn, f"cycle start (trigger={state['trigger']}): Gemini budget hold "
++                                 f"since {str(hold.get('at', ''))[:16]} — no new downloads, probing "
++                                 f"with one kept PDF ({state['budget_hold'][:120]})",
++                           level="warn", node="plan", run_id=state["run_id"])
++            return state
+         depth = 0
+         if cfg.get("use_candidate_queue", True):
+             depth = agdb.queue_depth(conn)
+@@ -525,6 +551,26 @@ def node_harvest(state: AgentState) -> AgentState:
+     m["candidates"] = m["skipped_doi"] = m["skipped_url"] = 0
+     m["relevance_rejected"] = m["download_failed"] = 0
+     downloads: list[dict] = []
++    if state.get("budget_hold"):
++        try:
++            on_disk = any(C.PDF_DIR.glob("*.pdf"))
++        except Exception:
++            on_disk = False
++        if on_disk:                      # the kept PDFs are the probe
++            state["queries"] = []
++            state["downloads"] = downloads
++            m["downloaded"] = 0
++            return state
++        # Nothing kept (the container restarted): fetch exactly one PDF to
++        # probe with, from the queue or one frontier slice.
++        cap = target = 1
++        conn0 = agdb.connect()
++        try:
++            if not state.get("queries") and not int(state.get("queue_depth", 0) or 0):
++                state["queries"] = agdb.next_queries(conn0, int(cfg["queries_per_cycle"]))
++        finally:
++            conn0.close()
++        max_rounds = 1
+     seen_keys: set[str] = set()
+     queries = list(state["queries"])
+     queries_used = list(queries)
+@@ -778,10 +824,20 @@ def node_ingest(state: AgentState) -> AgentState:
+                     if budget_reason else "Gemini errors; ") + \
+                    f"{len(kept)} PDF(s) kept on disk for the next cycle"
+             if budget_reason:
+-                note += " — raise the spending cap / quota at ai.studio to resume ingestion"
++                note += (" — add credits / raise the cap at ai.studio; the agent probes once per "
++                         "cycle and resumes by itself")
+             agdb.log_event(meta_conn, note, level="warn", node="ingest", run_id=state["run_id"])
++            if budget_reason and not agdb.get_state(meta_conn, BUDGET_HOLD_KEY, None):
++                agdb.set_state(meta_conn, BUDGET_HOLD_KEY,
++                               {"at": datetime.now(timezone.utc).isoformat(),
++                                "reason": budget_reason[:200]})
+             if not results and budget_reason:
+                 state["error"] = note        # nothing ingested at all: say so in the status
++        if results and agdb.get_state(meta_conn, BUDGET_HOLD_KEY, None):
++            agdb.set_state(meta_conn, BUDGET_HOLD_KEY, None)
++            agdb.log_event(meta_conn, "Gemini budget hold lifted: extraction works again — "
++                                      "downloads resume next cycle",
++                           node="ingest", run_id=state["run_id"])
+ 
+         # per-query yield bookkeeping happens in node_report (every cycle,
+         # dry ones included) — rows per PDF are handed over here.
+@@ -876,13 +932,24 @@ def _adopt_leftover_pdfs(state: AgentState) -> int:
+     names = [n for n in on_disk if n not in have]
+     if not names:
+         return 0
++    cfg = state.get("cfg", {}) or {}
++    cap = min(int(cfg.get("max_new_pdfs_per_cycle", C.HARD_MAX_PDFS_PER_CYCLE)),
++              C.HARD_MAX_PDFS_PER_CYCLE)
++    # Under a budget hold one PDF is enough to learn whether the budget is
++    # back; otherwise adopt up to the cycle cap (a large backlog after an
++    # outage is worked off over several cycles instead of one 60-min one).
++    limit = 1 if state.get("budget_hold") else max(1, cap - len(have))
+     conn = agdb.connect()
+     try:
+         rows = agdb.pending_downloads(conn, names)
++        left = max(0, len(rows) - limit)
++        rows = rows[:limit]
+         if rows:
+             state.setdefault("downloads", []).extend(rows)
+             agdb.log_event(conn, f"adopted {len(rows)} PDF(s) left over from an "
+-                                 f"earlier cycle for ingest",
++                                 f"earlier cycle for ingest"
++                                 + (f" ({left} more waiting)" if left else "")
++                                 + (" — budget probe" if state.get("budget_hold") else ""),
+                            node="ingest", run_id=state["run_id"])
+     finally:
+         conn.close()
+@@ -1093,6 +1160,13 @@ def bootstrap(seed_default_queries: bool = True) -> None:
+         if agdb.get_state(conn, "cycle_lock"):
+             agdb.release_cycle_lock(conn)
+             log.warning("boot sweep: cleared leftover cycle lock")
++        # The discovery pass has its own lock. A container restart in the
++        # middle of a pass (a secret replaced, a redeploy) left it held for
++        # up to CYCLE_STALE_MINUTES, and every requested pass in that window
++        # was skipped as "already running" (28 Sep 2026, 17:45 UTC).
++        if agdb.get_state(conn, "discovery_lock"):
++            agdb.release_cycle_lock(conn, key="discovery_lock")
++            log.warning("boot sweep: cleared leftover discovery lock")
+         try:
+             redacted = agdb.redact_stored_secrets(conn)
+             if redacted:
+@@ -1146,6 +1220,36 @@ def bootstrap(seed_default_queries: bool = True) -> None:
+             except Exception:
+                 pass
+             log.warning("boot: candidate queue repair failed: %s", exc)
++        # One-shot cost defaults (28 Sep 2026): a stored config keeps the
++        # values it was saved with, so the new defaults are applied once here
++        # and logged; Run Control can switch them back at any time.
++        try:
++            if not agdb.get_state(conn, "cost_defaults_v1"):
++                before = agdb.get_config(conn)
++                changes = {}
++                if before.get("figure_mining", True):
++                    changes["figure_mining"] = False
++                if str(before.get("gemini_thinking", "dynamic")).lower() == "dynamic":
++                    changes["gemini_thinking"] = C.DEFAULTS["gemini_thinking"]
++                # Throughput: the old first-boot target (3 papers) made every
++                # queue-mode cycle stop after 3 downloads (28-29 Sep overnight).
++                if int(before.get("min_new_pdfs_per_cycle", 3) or 0) <= 3:
++                    changes["min_new_pdfs_per_cycle"] = int(before.get("max_new_pdfs_per_cycle", 25) or 25)
++                if changes:
++                    agdb.set_config(conn, changes)
++                    agdb.log_event(conn, "cost defaults applied: " + ", ".join(
++                        f"{k} = {v}" for k, v in changes.items())
++                        + " (thinking tokens are billed as output; figure mining fills a review "
++                          "backlog nobody clears) — change back in Run Control if needed",
++                        level="warn", node="boot")
++                agdb.set_state(conn, "cost_defaults_v1", {"applied": changes,
++                                                          "at": datetime.now(timezone.utc).isoformat()})
++        except Exception as exc:
++            try:
++                conn.rollback()
++            except Exception:
++                pass
++            log.warning("boot: cost defaults not applied: %s", exc)
+         if seed_default_queries:
+             agdb.seed_queries(conn, list(pdf_crawler.DEFAULT_QUERIES), origin="builtin")
+             if C.SEED_QUERY_GRID:
+diff --git a/extraction.py b/extraction.py
+index eaaf196..b63197a 100644
+--- a/extraction.py
++++ b/extraction.py
+@@ -66,6 +66,18 @@ log = logging.getLogger("extraction")
+ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+ PROMPT_VERSION = "2.0"
+ 
++# How much the model may "think" per call. Thinking tokens are billed as
++# output (8x the input price): on 28 Sep 2026 a 25-paper cycle cost $2.02,
++# $1.86 of it output tokens, ~30k per PDF where the extraction JSON itself
++# is ~4k. Values: "dynamic" (the API default: unbounded), "low" / "minimal" /
++# "high" (Gemini 3 thinking levels), "off" (budget 0), or an integer token
++# budget (Gemini 2.x style). The agent sets this from its config each cycle
++# (Run Control); GEMINI_THINKING is the first-boot default and what
++# batch_ingest.py uses. If the model rejects the option (400), the call is
++# repeated without it and the option is dropped for the rest of the process.
++THINKING = os.environ.get("GEMINI_THINKING", "low").strip().lower() or "dynamic"
++_THINKING_UNSUPPORTED = False
++
+ GEMINI_URL_TEMPLATE = (
+     "https://generativelanguage.googleapis.com/v1beta/models/"
+     "{model}:generateContent?key={key}"
+@@ -448,6 +460,37 @@ def _request_with_retry(
+     return None
+ 
+ 
++def thinking_config(setting: Optional[str] = None) -> Optional[dict]:
++    """The generationConfig.thinkingConfig for the current THINKING setting,
++    or None for "dynamic" (send nothing: the API default) and after the
++    model rejected the option once."""
++    if _THINKING_UNSUPPORTED:
++        return None
++    v = (setting if setting is not None else THINKING or "").strip().lower()
++    if not v or v == "dynamic":
++        return None
++    if v == "off":
++        return {"thinkingBudget": 0}
++    if v in ("minimal", "low", "medium", "high"):
++        return {"thinkingLevel": v}
++    try:
++        return {"thinkingBudget": max(0, int(v))}
++    except ValueError:
++        log.warning("GEMINI_THINKING=%r not understood; using the API default", v)
++        return None
++
++
++def apply_thinking(payload: dict) -> dict:
++    """Add the thinking option to a generateContent payload (in place)."""
++    tc = thinking_config()
++    gc = payload.setdefault("generationConfig", {})
++    if tc is None:
++        gc.pop("thinkingConfig", None)
++    else:
++        gc["thinkingConfig"] = tc
++    return payload
++
++
+ def gemini_request(
+     url: str,
+     payload: dict[str, Any],
+@@ -460,8 +503,28 @@ def gemini_request(
+     Mirrors pdf_crawler.http_get()'s policy: bounded retries with exponential
+     backoff, honoring a Retry-After header. Returns the 200 Response, or None
+     if retries are exhausted / the status is non-retryable.
++
++    The thinking option (THINKING) is applied here, so every Gemini call in
++    extraction.py and figures.py gets it. A 400 that names the option
++    (a model without that field, an out-of-range value) is retried once
++    without it and disables it for the process: cost tuning must never stop
++    an extraction.
+     """
+-    return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
++    global _THINKING_UNSUPPORTED
++    apply_thinking(payload)
++    try:
++        return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
++    except GeminiHTTPError as exc:
++        gc = payload.get("generationConfig") or {}
++        if (exc.response is not None and exc.response.status_code == 400
++                and "thinkingConfig" in gc and "think" in (exc.detail or "").lower()):
++            log.warning("model rejected thinkingConfig=%s (%s); retrying without it and "
++                        "leaving thinking at the API default from now on",
++                        gc.get("thinkingConfig"), exc.detail[:120])
++            _THINKING_UNSUPPORTED = True
++            gc.pop("thinkingConfig", None)
++            return _request_with_retry("POST", url, json=payload, timeout=timeout, _sleep=_sleep)
++        raise
+ 
+ 
+ # File API processing wait: exponential poll (1, 2, 4, 8, ... capped at 15 s)
+diff --git a/page_files/Run_Control.py b/page_files/Run_Control.py
+index 6eb4198..eb49e11 100644
+--- a/page_files/Run_Control.py
++++ b/page_files/Run_Control.py
+@@ -267,6 +267,30 @@ with st.container(border=True):
+                "and is inactive without it. Semantic Scholar, arXiv, NTRS and OpenAlex follow "
+                "the Sources & behavior toggles.")
+ 
++# --- Gemini cost ----------------------------------------------------------------
++_THINK_OPTS = ["low", "minimal", "off", "dynamic", "high"]
++_think_now = str(cfg.get("gemini_thinking", "low") or "dynamic").lower()
++if _think_now not in _THINK_OPTS:
++    _THINK_OPTS.append(_think_now)              # an explicit token budget set by env
++with st.container(border=True):
++    T.card_title("Gemini cost", sub="thinking tokens are billed as output — 8× the input price")
++    k1, k2 = st.columns([1, 2], vertical_alignment="bottom")
++    with k1:
++        gemini_thinking = st.selectbox("Thinking per call", _THINK_OPTS,
++                                       index=_THINK_OPTS.index(_think_now),
++                                       disabled=not admin, key="rc_thinking",
++                                       help="dynamic = the API default, unbounded (the 28 Sep "
++                                            "cycles: ~30k output tokens per PDF for a ~4k-token "
++                                            "extraction). low / minimal are Gemini 3 thinking "
++                                            "levels; off = budget 0. Applied to every Gemini call "
++                                            "(text extraction, figure classification, mining). "
++                                            "If the model rejects the option the call is repeated "
++                                            "without it.")
++    with k2:
++        st.caption("Rule of thumb from run #543 (25 papers, dynamic): $2.02, of which $1.86 "
++                   "output tokens. Watch the Cost column in Runs & Logs after a change; "
++                   "rows per paper and the flagged share tell you if recall moved.")
++
+ # --- figure mining ----------------------------------------------------------
+ with st.container(border=True):
+     T.card_title("Figure & graph mining",
+@@ -279,11 +303,13 @@ with st.container(border=True):
+                                disabled=not admin, key="rc_figures_on")
+     with g2:
+         figure_mine = st.toggle("Mine plot/table values",
+-                                value=bool(cfg.get("figure_mining", True)),
++                                value=bool(cfg.get("figure_mining", False)),
+                                 disabled=not admin, key="rc_figure_mine",
+-                                help="OFF = harvest + classify only (cheapest); "
+-                                     "ON also reads values off property plots and "
+-                                     "table images (one vision call per figure).")
++                                help="OFF (default since 28 Sep) = harvest + classify only: one "
++                                     "vision call per PDF, figure linking still works. ON also "
++                                     "reads values off property plots and table images — one "
++                                     "thinking vision call per figure, into rows that stay "
++                                     "quarantined until a human promotes them.")
+     with g3:
+         max_figs = st.number_input("Max figures per PDF", 1,
+                                    C.HARD_MAX_FIGURES_PER_PDF,
+@@ -322,6 +348,7 @@ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                 "discovery_openalex_queries": int(disc_oa), "discovery_topic_pages": int(disc_pages),
+                 "discovery_per_query": int(disc_per_query),
+                 "figures_enabled": figures_on, "figure_mining": figure_mine,
++                "gemini_thinking": str(gemini_thinking),
+                 "max_figures_per_pdf": int(max_figs),
+                 "link_figures": link_on,
+             })
+diff --git a/test_candidate_queue_e2e.py b/test_candidate_queue_e2e.py
+index 6dbbc08..09ccadd 100644
+--- a/test_candidate_queue_e2e.py
++++ b/test_candidate_queue_e2e.py
+@@ -289,6 +289,20 @@ st = dict(q("SELECT pdf_url, status FROM agent_candidates WHERE pdf_url LIKE 'ht
+ check("boot repair: stuck row with attempts left → queued, exhausted one → failed",
+       st == {"https://x/stuck1.pdf": "queued", "https://x/stuck2.pdf": "failed"})
+ 
++# --- 5b. boot clears a discovery lock left by a killed container --------------------------
++conn = agdb.connect()
++tok = agdb.acquire_cycle_lock(conn, key=discovery.LOCK_KEY)
++check("precondition: discovery lock taken (a pass in flight)", bool(tok))
++check("precondition: a second pass is refused while the lock is fresh",
++      discovery.run_discovery(trigger="test") == {"skipped": "already_running"})
++conn.close()
++orchestrator.bootstrap()                    # a fresh container cannot have a live pass
++conn = agdb.connect()
++check("boot: leftover discovery lock cleared", agdb.get_state(conn, "discovery_lock") is None)
++conn.close()
++m_after_boot = discovery.run_discovery(trigger="test")
++check("boot: a pass can run again right away", "skipped" not in m_after_boot)
++
+ # --- 6. scheduler: the cycle job runs a requested pass afterwards --------------------------
+ conn = agdb.connect(); discovery.request(conn, "test"); conn.close()
+ n_disc_before = q("SELECT count(*) FROM agent_runs WHERE kind = 'discovery'")[0][0]
+diff --git a/test_figures_e2e.py b/test_figures_e2e.py
+index 085cfc4..b131e3c 100644
+--- a/test_figures_e2e.py
++++ b/test_figures_e2e.py
+@@ -157,6 +157,11 @@ figures.mine_figure = fake_mine
+ 
+ # --- run one cycle ----------------------------------------------------------
+ orchestrator.bootstrap()
++# This suite exercises the mining path; mining is off by default since the
++# 28 Sep 2026 cost defaults (Run Control can switch it on, as here).
++_c = agdb.connect()
++agdb.set_config(_c, {"figure_mining": True})
++_c.close()
+ m1 = orchestrator.run_cycle(trigger="test-fig")
+ print("cycle metrics:", m1)
+ 
+diff --git a/test_gemini_errors.py b/test_gemini_errors.py
+index 71f1a45..6e1ef98 100644
+--- a/test_gemini_errors.py
++++ b/test_gemini_errors.py
+@@ -147,6 +147,53 @@ check("process_pdf: a raw HTTPError with the keyed URL is stored key-free",
+       (res.error or "").startswith("gemini_error") and "SECRET" not in res.error and "<redacted>" in res.error
+       and res.quota is False)
+ 
++# --- 5b. thinking option: applied to every call; 400 on it → retried without, then off ----
++extraction._THINKING_UNSUPPORTED = False
++extraction.THINKING = "low"
++check("thinking_config: low → thinkingLevel", extraction.thinking_config() == {"thinkingLevel": "low"})
++check("thinking_config: off → budget 0", extraction.thinking_config("off") == {"thinkingBudget": 0})
++check("thinking_config: 2048 → budget", extraction.thinking_config("2048") == {"thinkingBudget": 2048})
++check("thinking_config: dynamic → nothing sent", extraction.thinking_config("dynamic") is None)
++check("thinking_config: garbage → nothing sent", extraction.thinking_config("lots") is None)
++SENT: list = []
++def fake_request2(method, url, timeout=None, **kw):
++    import copy
++    SENT.append(copy.deepcopy(kw.get("json")))   # the payload dict is mutated on retry
++    nxt = SCRIPT.pop(0) if SCRIPT else FakeResp(200, {})
++    if isinstance(nxt, Exception):
++        raise nxt
++    return nxt
++extraction.requests.request = fake_request2
++SCRIPT[:] = [FakeResp(200, {"ok": 1})]; SENT.clear()
++extraction.gemini_request(KEYED, {"contents": [], "generationConfig": {"temperature": 0}}, _sleep=_sleep)
++check("gemini_request adds thinkingConfig to the payload",
++      SENT and SENT[0]["generationConfig"].get("thinkingConfig") == {"thinkingLevel": "low"})
++# the model rejects the option
++SCRIPT[:] = [FakeResp(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
++                                      "message": "Invalid value at 'generation_config.thinking_config.thinking_level'"}},
++                      reason="Bad Request"),
++             FakeResp(200, {"ok": 2})]
++SENT.clear()
++r = extraction.gemini_request(KEYED, {"contents": [], "generationConfig": {"temperature": 0}}, _sleep=_sleep)
++check("400 naming thinking → retried once without thinkingConfig, 200 returned",
++      r is not None and r.status_code == 200 and len(SENT) == 2
++      and "thinkingConfig" in SENT[0]["generationConfig"] and "thinkingConfig" not in SENT[1]["generationConfig"])
++check("…and the option is off for the rest of the process", extraction._THINKING_UNSUPPORTED is True
++      and extraction.thinking_config() is None)
++SCRIPT[:] = [FakeResp(200, {"ok": 3})]; SENT.clear()
++extraction.gemini_request(KEYED, {"contents": [], "generationConfig": {}}, _sleep=_sleep)
++check("later calls send no thinkingConfig", "thinkingConfig" not in SENT[0]["generationConfig"])
++extraction._THINKING_UNSUPPORTED = False
++# an unrelated 400 is not retried
++SCRIPT[:] = [FakeResp(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad schema"}}, reason="Bad Request")]
++SENT.clear()
++try:
++    extraction.gemini_request(KEYED, {"contents": [], "generationConfig": {}}, _sleep=_sleep)
++    check("unrelated 400 raises", False)
++except extraction.GeminiHTTPError:
++    check("unrelated 400: raised once, thinking option kept", len(SENT) == 1 and extraction._THINKING_UNSUPPORTED is False)
++extraction.requests.request = fake_request
++
+ # --- 6. agdb.redact ------------------------------------------------------------------------
+ check("redact: ?key=", agdb.redact("x for url: https://g/v1?key=AQ.abc-def") == "x for url: https://g/v1?key=<redacted>")
+ check("redact: &api_key= keeps the rest of the query", agdb.redact("/works?search=q&api_key=oa123&per-page=5") == "/works?search=q&api_key=<redacted>&per-page=5")
+diff --git a/test_parallel_ingest_e2e.py b/test_parallel_ingest_e2e.py
+index 48f57a4..6fcc53f 100644
+--- a/test_parallel_ingest_e2e.py
++++ b/test_parallel_ingest_e2e.py
+@@ -213,16 +213,50 @@ check("spending cap: the reason is in the run report (Why this run ended)", "spe
+ check("spending cap: nothing stored contains a key parameter",
+       q("SELECT count(*) FROM agent_events WHERE message ~* '[?&]key='")[0][0] == 0)
+ 
+-QUOTA["on"] = False
++# --- budget hold: the next cycle downloads nothing and probes with ONE kept PDF ------------
++hold = agdb.get_state(agdb.connect(), orchestrator.BUDGET_HOLD_KEY, None)
++check("spending cap: budget hold recorded with the reason", isinstance(hold, dict) and "spending cap" in hold.get("reason", ""))
++QUOTA["calls"] = 0
++m_hold = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, downloaded, pdfs_ingested, candidates, queries_used FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("hold cycle: no search, no download, still refused → error", row == ("error", 0, 0, 0, 0))
++check("hold cycle: exactly one Gemini probe call", QUOTA["calls"] == 1)
++check("hold cycle: the 4 PDFs still on disk", len(list(C.PDF_DIR.glob("*.pdf"))) == 4)
++ev = q("SELECT count(*) FROM agent_events WHERE node = 'plan' AND message LIKE '%Gemini budget hold since%'")[0][0]
++check("hold cycle: plan event says so", ev == 1)
++
++QUOTA["on"] = False; QUOTA["calls"] = 0
++m_probe = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, downloaded, pdfs_ingested, rows_inserted FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("budget back: the probe cycle ingests its one PDF and lifts the hold (0 downloaded, 1 ingested)",
++      row == ("ok", 0, 1, 1) and QUOTA["calls"] == 1)
++check("budget back: hold cleared", agdb.get_state(agdb.connect(), orchestrator.BUDGET_HOLD_KEY, None) is None)
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'Gemini budget hold lifted%'")[0][0]
++check("budget back: lift event logged", ev == 1)
+ m_after = orchestrator.run_cycle(trigger="test")
+ row = q("SELECT status, downloaded, pdfs_ingested, rows_inserted FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
+-check("budget back: next cycle adopts the 4 kept PDFs and ingests them (0 downloaded, 4 ingested)",
+-      row == ("ok", 0, 4, 4))
++check("budget back: the next cycle adopts the remaining 3 kept PDFs and ingests them",
++      row == ("ok", 0, 3, 3))
+ check("budget back: registry rows now 'ingested'",
+       q("SELECT count(*) FROM agent_doi_seen WHERE ingest_status = 'ingested'")[0][0] == 4)
+ check("budget back: PDFs removed", list(C.PDF_DIR.glob("*.pdf")) == [])
+-ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'adopted 4 PDF(s)%'")[0][0]
+-check("budget back: adoption event logged", ev == 1)
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'adopted 1 PDF(s)%budget probe%'")[0][0]
++check("probe adoption event logged", ev >= 1)
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'adopted 3 PDF(s)%'")[0][0]
++check("budget back: adoption event for the rest logged", ev == 1)
++
++# --- hold with nothing on disk (container restarted): download exactly one PDF as the probe ----
++conn = agdb.connect()
++agdb.set_state(conn, orchestrator.BUDGET_HOLD_KEY, {"at": "2026-09-29T02:45:00+00:00", "reason": "test hold"})
++agdb.set_state(conn, "crawler_state", {"seen_urls": [], "seen_hashes": [], "failed": {}})
++conn.close()
++q("DELETE FROM agent_doi_seen"); q('DELETE FROM "Composites_materials"'); q("DELETE FROM sources")
++QUOTA["on"] = False; QUOTA["calls"] = 0
++orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, downloaded, pdfs_ingested FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("hold with no kept PDF: exactly one download as the probe, ingested, hold lifted",
++      row == ("ok", 1, 1) and QUOTA["calls"] == 1
++      and agdb.get_state(agdb.connect(), orchestrator.BUDGET_HOLD_KEY, None) is None)
+ batch_ingest.extract_from_pdf = _real_extract
+ 
+ # boot repair redacts a leak stored before redact() existed (planted raw)
+@@ -242,6 +276,33 @@ orchestrator.bootstrap()
+ ev2 = q("SELECT count(*) FROM agent_events WHERE node = 'boot' AND message LIKE 'boot repair: redacted%'")[0][0]
+ check("boot repair: idempotent (no second event)", ev2 == 1)
+ 
++# --- cost defaults: one-shot boot migration + the cycle applies the thinking setting ------
++q("DELETE FROM agent_state WHERE key = 'cost_defaults_v1'")
++conn = agdb.connect()
++agdb.set_config(conn, {"figure_mining": True, "gemini_thinking": "dynamic",
++                       "min_new_pdfs_per_cycle": 3, "max_new_pdfs_per_cycle": 5})   # an operator's old config
++conn.close()
++orchestrator.bootstrap()
++conn = agdb.connect(); cfg_now = agdb.get_config(conn); conn.close()
++check("boot: cost defaults applied once to a stored config (mining off, thinking low, target = cap)",
++      cfg_now.get("figure_mining") is False and cfg_now.get("gemini_thinking") == "low"
++      and int(cfg_now.get("min_new_pdfs_per_cycle")) == int(cfg_now.get("max_new_pdfs_per_cycle")))
++ev = q("SELECT count(*) FROM agent_events WHERE node = 'boot' AND message LIKE 'cost defaults applied:%'")[0][0]
++check("boot: cost-defaults event logged once", ev == 1)
++conn = agdb.connect()
++agdb.set_config(conn, {"gemini_thinking": "off"})                             # the operator's choice
++conn.close()
++orchestrator.bootstrap()
++conn = agdb.connect(); cfg_now = agdb.get_config(conn); conn.close()
++check("boot: a later operator choice is not overridden (one-shot)", cfg_now.get("gemini_thinking") == "off")
++extraction.THINKING = "dynamic"
++q("DELETE FROM agent_doi_seen"); q('DELETE FROM "Composites_materials"'); q("DELETE FROM sources")
++conn = agdb.connect()
++agdb.set_state(conn, "crawler_state", {"seen_urls": [], "seen_hashes": [], "failed": {}})
++conn.close()
++orchestrator.run_cycle(trigger="test")
++check("cycle: extraction.THINKING follows the config ('off')", extraction.THINKING == "off")
++
+ print()
+ print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
+ sys.exit(1 if fails else 0)

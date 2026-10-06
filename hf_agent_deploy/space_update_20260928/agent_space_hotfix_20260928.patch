@@ -1,0 +1,676 @@
+From 5caa5bdd1fe0dbe113a4dc9b05a2008d7205f0c9 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Mon, 28 Sep 2026 09:55:53 -0400
+Subject: [PATCH] Rotate the query frontier on dry cycles; adopt and re-queue
+ never-ingested downloads
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Why: from 22 to 28 Sep 2026 every one of the ~280 cycles was a carbon copy —
+4 queries × 5 rounds, 109 candidates, 42 already registered by DOI, 66 URLs
+already final, 0 downloaded — while the frontier held ~900 queries that had
+never been tried. node_ingest returned early when nothing was downloaded,
+before the per-query mark_query_used loop, so a dry cycle never touched
+last_used_at and next_queries (LRU, never-used first) handed back the same
+20 queries every half hour. Nothing new has been ingested since run #130
+(12 Sep). This is bug #2 of the 17 Sep investigation, whose fix was never
+pushed (the more-papers commit b108542 was built on 73849a1 and no longer
+fast-forwards onto Sprint A).
+
+- orchestrator: per-query bookkeeping moved to node_report (_mark_queries_used),
+  which runs for every cycle; node_ingest hands the per-query row counts over
+  in state["query_rows"] (declared on AgentState so LangGraph carries it); the
+  harvest loop no longer fetches (and marks) a frontier slice past its last
+  round.
+- orchestrator/agdb: a check_schema failure ends the cycle as 'error' (not
+  'crashed') and keeps the PDFs + their 'downloaded' registry rows; the next
+  cycle adopts leftover PDFs still on disk (agdb.pending_downloads); boot
+  repair deletes 'downloaded' rows older than 3 h whose file is gone and
+  re-opens their URLs (agdb.requeue_orphaned_downloads) — frees the five PDFs
+  runs #135/#139 lost on 15–16 Sep.
+- Logs page: "Why this run ended" expander in the Inspect-run panel (crash
+  traceback, watchdog note, cycle error).
+- README operations notes.
+
+Ported from b108542 (17 Sep) onto 94bae56; the rest of that commit (topic
+walk, S2 bulk, datasheets, query grid, arXiv/OpenAlex query changes) is still
+to be rebuilt on top of this.
+
+Tests: test_frontier_rotation_e2e.py (30 checks on a scratch Postgres built
+from the team's 34-column schema + pg_migrate.py --apply: dry-cycle rotation
+across two sweeps, no slice fetched past the last round, pdfs_found /
+rows_yielded credited through the ingest→report handoff, orphan re-queue at
+boot, schema gate → 'error' → adoption after the migration). Existing suites
+unchanged: test_agent_state 11, test_harvest_loop 13, test_e2e 16,
+test_figures_e2e 21, test_keep_running 32, test_counters_e2e 27,
+test_review_queue_page 16, test_tokens 13, test_breaker 15, test_ntrs 16,
+test_pages_smoke 9.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QuXhoCNehw3LWBbgh86hG5
+---
+ README.md                     |  23 ++-
+ agent/agdb.py                 |  59 ++++++-
+ agent/orchestrator.py         |  98 ++++++++++--
+ page_files/Logs.py            |   8 +
+ test_frontier_rotation_e2e.py | 294 ++++++++++++++++++++++++++++++++++
+ 5 files changed, 470 insertions(+), 12 deletions(-)
+ create mode 100644 test_frontier_rotation_e2e.py
+
+diff --git a/README.md b/README.md
+index 7c67ac0..c5f793f 100644
+--- a/README.md
++++ b/README.md
+@@ -152,6 +152,26 @@ default), `AGENT_FIGURE_MINING` (off = harvest+classify only),
+   and embeds the PNG in the row's `image` column (no S3 needed). Adds three
+   columns (`figure_ref`, `figure_link_score`, `figure_link_signals`) that
+   the boot migration creates; `rows_linked` is counted per cycle.
++* **Frontier rotation on dry cycles (28 Sep)**: every query a cycle searched
++  is marked used in `node_report`, whether or not the cycle downloaded
++  anything. Until then the bookkeeping sat behind `node_ingest`'s early
++  return, so a dry cycle left `last_used_at` untouched and `next_queries`
++  (LRU, never-used first) handed the same 20 queries back every half hour:
++  from 22 to 28 Sep every cycle rediscovered the identical 109 exhausted
++  candidates (42 DOIs already registered, 66 URLs already final) while the
++  Gemini-expanded queries piled up unreached. Symptom to watch for in
++  Runs & Logs: byte-identical Candidates / Skipped / URL seen columns across
++  consecutive cycles. The harvest loop also no longer fetches (and marks) a
++  frontier slice past its last round.
++* **Downloads that never got ingested (28 Sep)**: a cycle that finds the
++  material schema unmigrated ends as `error` (not `crashed`) and keeps its
++  PDFs and their `downloaded` registry rows; the next cycle adopts and
++  ingests whatever is still on disk (`adopted N PDF(s)` event). At boot,
++  `downloaded` rows older than 3 h whose file is gone are deleted and their
++  URLs re-opened in the crawler seen-set (`boot repair: re-queued ...`), so
++  discovery finds and fetches those papers again — this is what frees the
++  five PDFs runs #135/#139 lost on 15–16 Sep. The Inspect-run panel now
++  shows why a run ended (crash traceback, watchdog note or cycle error).
+ * **Ephemeral disk**: PDFs live under `/tmp` only until ingested; provenance
+   (DOI, sha256, title, URL, query) is durable in `agent_doi_seen`.
+ * **Safety**: agent bookkeeping is in namespaced `agent_*` tables; controls
+@@ -175,4 +195,5 @@ Agent layer (new): `agent/` (orchestrator, scheduler with watchdog, autostart,
+ keepalive, DB, config), `run_space.py` (container entry point), `app.py` +
+ `page_files/` (Streamlit UI). Tests: `test_agent_state.py`,
+ `test_harvest_loop.py` (no DB), `test_e2e.py`, `test_figures_e2e.py`,
+-`test_keep_running.py` (scratch Postgres via `DB_*`).
++`test_keep_running.py`, `test_counters_e2e.py`, `test_frontier_rotation_e2e.py`
++(scratch Postgres via `DB_*`).
+diff --git a/agent/agdb.py b/agent/agdb.py
+index 20f67f3..f034719 100644
+--- a/agent/agdb.py
++++ b/agent/agdb.py
+@@ -304,6 +304,63 @@ def update_ingest_status(conn, filename: str, status: str,
+     conn.commit()
+ 
+ 
++def pending_downloads(conn, filenames: list[str]) -> list[dict]:
++    """Registry rows (download_pdf-shaped dicts) for PDFs that were saved but
++    never ingested (ingest_status still 'downloaded'), restricted to
++    `filenames` — the PDFs actually present on disk. Lets a cycle finish the
++    ingest a previous cycle abandoned (crash, missing Gemini key, timeout)."""
++    if not filenames:
++        return []
++    with conn.cursor() as cur:
++        cur.execute(
++            "SELECT filename, doi, title, url, year, source, query, sha256 "
++            "FROM agent_doi_seen WHERE ingest_status = 'downloaded' "
++            "AND filename = ANY(%s)", (list(filenames),))
++        rows = cur.fetchall()
++    return [{"filename": f, "doi": d or "", "title": t or "", "url": u or "",
++             "year": y or "", "source": s or "", "_query": q or "", "sha256": h or ""}
++            for f, d, t, u, y, s, q, h in rows]
++
++
++def requeue_orphaned_downloads(conn, pdf_dir, older_than_hours: float = 3.0) -> tuple[int, int]:
++    """Forget downloads that were never ingested and whose file is gone.
++
++    A cycle that crashed between download and ingest (e.g. the Sep 2026
++    check_schema failures, runs #135/#139) left rows in agent_doi_seen with
++    ingest_status='downloaded'; the PDF itself lived in the container's /tmp
++    and vanished with the next restart. Because dedupe is DOI presence and
++    the crawler marked the URL final, those papers were never tried again.
++    Deleting the rows and un-marking their URLs lets discovery find and
++    download them afresh. Only rows older than `older_than_hours` (never the
++    cycle in flight) with no file on disk are touched.
++
++    Returns (rows deleted, URLs re-opened).
++    """
++    with conn.cursor() as cur:
++        cur.execute(
++            "SELECT id, filename, url FROM agent_doi_seen "
++            "WHERE ingest_status = 'downloaded' "
++            "  AND downloaded_at < now() - (%s * interval '1 hour')",
++            (float(older_than_hours),))
++        rows = cur.fetchall()
++    gone = [(rid, fn, url) for rid, fn, url in rows
++            if not fn or not (pdf_dir / fn).exists()]
++    if not gone:
++        return 0, 0
++    urls = {u for _, _, u in gone if u}
++    with conn.cursor() as cur:
++        cur.execute("DELETE FROM agent_doi_seen WHERE id = ANY(%s)",
++                    ([rid for rid, _, _ in gone],))
++    data = get_state(conn, "crawler_state", {}) or {}
++    before = len(data.get("seen_urls", []))
++    data["seen_urls"] = [u for u in data.get("seen_urls", []) if u not in urls]
++    failed = data.get("failed") or {}
++    data["failed"] = {u: n for u, n in failed.items() if u not in urls}
++    set_state(conn, "crawler_state", data)
++    conn.commit()
++    return len(gone), before - len(data["seen_urls"])
++
++
+ # --- query frontier ----------------------------------------------------------
+ 
+ def seed_queries(conn, queries: list[str], origin: str = "builtin") -> int:
+@@ -325,7 +382,7 @@ def next_queries(conn, n: int, exclude=()) -> list[tuple[int, str]]:
+ 
+     ``exclude``: query ids already used this cycle — lets the harvest loop
+     pull the NEXT frontier slice instead of the same one again (nothing is
+-    marked used until ingest).
++    marked used until node_report, which runs for dry cycles too).
+     """
+     with conn.cursor() as cur:
+         if exclude:
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index e408f4b..a0cdbfd 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -14,8 +14,11 @@ One *cycle* is a run of the agent graph:
+             cfg max_rounds_per_cycle
+   ingest    extraction.py → grounding → unit norm → status → Postgres
+             (batch_ingest.process_pdf with the pg_mirror backend — the same
+-            tables the MaterialsDatabase Space reads)
+-  report    persist run metrics, expand queries if the cycle stayed dry
++            tables the MaterialsDatabase Space reads); PDFs an earlier cycle
++            downloaded but never ingested are adopted first
++  report    mark every query the cycle used (dry cycles included — this is
++            what rotates the frontier), persist run metrics, expand queries
++            if the cycle stayed dry
+ 
+ The graph is a LangGraph ``StateGraph`` when langgraph is installed (it is in
+ requirements.txt) and transparently degrades to a plain sequential runner when
+@@ -53,6 +56,7 @@ class AgentState(TypedDict, total=False):
+     candidates: list       # pdf_crawler.Candidate
+     fresh: list            # candidates surviving dedupe
+     downloads: list        # download record dicts
++    query_rows: dict       # {query: rows inserted} handed from ingest to report
+     metrics: dict
+     report: dict
+     error: str
+@@ -268,7 +272,8 @@ def node_harvest(state: AgentState) -> AgentState:
+             m["skipped_doi"] += skipped
+             m["skipped_url"] += _download_round(conn, state, fresh, crawler_state,
+                                                 downloads, cap, rnd)
+-            if len(downloads) >= target:
++            if len(downloads) >= target or rnd >= max_rounds:
++                # Don't fetch (and later mark used) a slice no round will search.
+                 break
+             queries = agdb.next_queries(conn, int(cfg["queries_per_cycle"]),
+                                         exclude=used_ids)
+@@ -288,7 +293,7 @@ def node_harvest(state: AgentState) -> AgentState:
+                            node="download", run_id=state["run_id"])
+     finally:
+         conn.close()
+-    state["queries"] = queries_used   # ingest marks every used query
++    state["queries"] = queries_used   # report marks every used query
+     state["downloads"] = downloads
+     m["downloaded"] = len(downloads)
+     return state
+@@ -309,6 +314,7 @@ def node_ingest(state: AgentState) -> AgentState:
+     m.setdefault("tokens_out", 0)
+     m.setdefault("rows_linked", 0)
+     results = []
++    _adopt_leftover_pdfs(state)
+     if not state["downloads"]:
+         state["report"] = {"pdf_results": []}
+         return state
+@@ -342,7 +348,19 @@ def node_ingest(state: AgentState) -> AgentState:
+     pg = pg_mirror.connect_from_env()
+     meta_conn = agdb.connect()
+     try:
+-        pg_mirror.check_schema(pg)   # refuse to write to an unmigrated schema
++        try:
++            pg_mirror.check_schema(pg)   # refuse to write to an unmigrated schema
++        except RuntimeError as exc:
++            # Not a crash: the PDFs stay on disk and their registry rows stay
++            # 'downloaded', so the next cycle (or a boot repair) can finish the
++            # job once the migration has gone through. In Sep 2026 this raised
++            # through the graph, the run was marked 'crashed', and the
++            # downloads were lost — registered as seen but never ingested.
++            state["error"] = f"ingest skipped — {exc}"
++            agdb.log_event(meta_conn, state["error"], level="error", node="ingest",
++                           run_id=state["run_id"])
++            state["report"] = {"pdf_results": []}
++            return state
+         if figure_opts is not None or link_opts is not None:
+             # The full readiness check (figures table with image_bytes, v2
+             # dedup index present, v1 absent), not just table existence: on
+@@ -423,10 +441,9 @@ def node_ingest(state: AgentState) -> AgentState:
+             # PDFs are ephemeral once ingested — provenance stays in Postgres.
+             pdf_path.unlink(missing_ok=True)
+ 
+-        # per-query yield bookkeeping (feeds LRU rotation + expansion decisions)
+-        for qid, query in state["queries"]:
+-            pdfs_found = sum(1 for r in state["downloads"] if r.get("_query") == query)
+-            agdb.mark_query_used(meta_conn, qid, pdfs_found, query_rows.get(query, 0))
++        # per-query yield bookkeeping happens in node_report (every cycle,
++        # dry ones included) — rows per query are handed over here.
++        state["query_rows"] = query_rows
+ 
+         try:
+             n_review = pg_mirror.export_review_queue(pg, C.REVIEW_CSV)
+@@ -449,21 +466,67 @@ def node_ingest(state: AgentState) -> AgentState:
+     return state
+ 
+ 
++def _adopt_leftover_pdfs(state: AgentState) -> int:
++    """Add PDFs saved by an earlier cycle but never ingested (crash, missing
++    Gemini key, timeout) to this cycle's ingest list. Only files that are
++    still on disk AND still 'downloaded' in the registry qualify."""
++    try:
++        on_disk = sorted(p.name for p in C.PDF_DIR.glob("*.pdf"))
++    except Exception:
++        return 0
++    have = {r["filename"] for r in state.get("downloads", [])}
++    names = [n for n in on_disk if n not in have]
++    if not names:
++        return 0
++    conn = agdb.connect()
++    try:
++        rows = agdb.pending_downloads(conn, names)
++        if rows:
++            state.setdefault("downloads", []).extend(rows)
++            agdb.log_event(conn, f"adopted {len(rows)} PDF(s) left over from an "
++                                 f"earlier cycle for ingest",
++                           node="ingest", run_id=state["run_id"])
++    finally:
++        conn.close()
++    return len(rows)
++
++
++def _mark_queries_used(conn, state: AgentState) -> None:
++    """Per-query yield bookkeeping — feeds the LRU rotation (next_queries
++    orders by last_used_at NULLS FIRST) and Gemini expansion decisions.
++
++    Runs for EVERY cycle. Until 28 Sep 2026 it lived behind node_ingest's
++    early return, so a dry cycle never marked its queries as used and the
++    frontier handed the same 20 queries back every cycle: from 22 to 28 Sep
++    every one of the ~280 cycles discovered the identical 109 candidates
++    (42 DOIs already registered, 66 URLs already final), "harvest dry"
++    forever, while the Gemini-expanded queries piled up unreached.
++    """
++    query_rows = state.get("query_rows") or {}
++    downloads = state.get("downloads") or []
++    for qid, query in state.get("queries") or []:
++        pdfs_found = sum(1 for r in downloads if r.get("_query") == query)
++        agdb.mark_query_used(conn, qid, pdfs_found, int(query_rows.get(query, 0)))
++
++
+ def node_report(state: AgentState) -> AgentState:
+     conn = agdb.connect()
+     try:
+         cfg = state.get("cfg", {})
++        _mark_queries_used(conn, state)
+         # Optional: when a cycle came up dry anyway, seed fresh query intents
+         # so the NEXT cycle starts from new ground.
+         if (state["metrics"].get("downloaded", 0) == 0 and state.get("queries")):
+             _expand_frontier(conn, state, cfg)
+ 
+         status = "error" if state.get("error") else "ok"
++        report = dict(state.get("report") or {})
+         if state.get("error"):
+             agdb.log_event(conn, state["error"], level="error", node="report",
+                            run_id=state["run_id"])
++            report["error"] = state["error"]          # shown by the Logs page
+         agdb.finish_run(conn, state["run_id"], status,
+-                        state.get("metrics", {}), state.get("report", {}))
++                        state.get("metrics", {}), report)
+         m = state.get("metrics", {})
+         agdb.log_event(conn,
+                        f"cycle done: {m.get('downloaded', 0)} downloaded, "
+@@ -633,6 +696,21 @@ def bootstrap(seed_default_queries: bool = True) -> None:
+                            f"marked URLs seen before downloading)",
+                            node="boot")
+             log.warning("boot: cleared %d poisoned seen-URLs (one-shot)", cleared)
++        # Downloads a crashed/abandoned cycle never ingested, whose PDF is
++        # gone with the container: forget them so discovery retries them.
++        try:
++            C.ensure_dirs()
++            n_rows, n_urls = agdb.requeue_orphaned_downloads(conn, C.PDF_DIR)
++            if n_rows:
++                agdb.log_event(conn, f"boot repair: re-queued {n_rows} download(s) that "
++                                     f"were never ingested ({n_urls} URL(s) re-opened)",
++                               node="boot")
++        except Exception as exc:
++            try:
++                conn.rollback()
++            except Exception:
++                pass
++            log.warning("boot: orphan requeue failed: %s", exc)
+         if seed_default_queries:
+             agdb.seed_queries(conn, list(pdf_crawler.DEFAULT_QUERIES), origin="builtin")
+     finally:
+diff --git a/page_files/Logs.py b/page_files/Logs.py
+index f519db1..b12a88a 100644
+--- a/page_files/Logs.py
++++ b/page_files/Logs.py
+@@ -344,6 +344,14 @@ def _history_block() -> pd.DataFrame:
+                 st.dataframe(pd.DataFrame(pdf_results), hide_index=True, width='stretch')
+         else:
+             st.html('<div class="aim-note">No per-PDF results in this run’s report.</div>')
++        # Why a run ended badly, right where the run is inspected: the crash
++        # traceback (status 'crashed'), the watchdog note ('timeout') or the
++        # cycle error ('error'). Until Sep 2026 these only surfaced as an
++        # event 300 rows deep in the stream.
++        why = report.get("traceback") or report.get("note") or report.get("error")
++        if why:
++            with st.expander("Why this run ended: " + str(status).lower(), expanded=True):
++                st.code(str(why)[:6000], language="text")
+         if report.get("summary"):
+             with st.expander("Run summary JSON"):
+                 st.json(report["summary"])
+diff --git a/test_frontier_rotation_e2e.py b/test_frontier_rotation_e2e.py
+new file mode 100644
+index 0000000..7fa7981
+--- /dev/null
++++ b/test_frontier_rotation_e2e.py
+@@ -0,0 +1,294 @@
++"""E2E tests (scratch Postgres, no network) for the 28 Sep 2026 hotfix:
++
++  * frontier rotation: a DRY cycle still marks its queries used, so the next
++    cycle gets the next LRU slice instead of the same queries again (from
++    22 to 28 Sep every cycle replayed the same 20 queries / 109 candidates);
++  * bookkeeping handoff: a cycle that ingests attributes pdfs_found and
++    rows_yielded to the query that found the paper (state["query_rows"]
++    survives the LangGraph hop from ingest to report);
++  * boot repair: downloads that were never ingested and whose PDF is gone
++    are forgotten (row deleted, URL re-opened) so discovery retries them;
++  * schema gate: an unmigrated material schema makes the cycle end 'error'
++    (not 'crashed'), keeps the PDF on disk and its registry row
++    'downloaded', and the next cycle adopts and ingests it once the schema
++    is fixed.
++
++Needs the same scratch Postgres as test_e2e.py (DB_* / DATABASE_URL env):
++  python test_frontier_rotation_e2e.py
++"""
++import dataclasses
++import hashlib
++import os
++import sys
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_rotation_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # lanes are stubbed; never touch the network
++
++import fitz
++import pdf_crawler
++import extraction
++import batch_ingest
++import pg_mirror
++from agent import agdb, config as C, orchestrator
++
++C.GEMINI_API_KEY = "test-key-not-used"
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++QUOTE = "The tensile modulus of PEEK-CF30 was measured as 24.5 GPa at 23 C."
++QUOTE2 = "The flexural modulus of PA66-GF30 was measured as 8.9 GPa at 23 C."
++
++
++def make_pdf(title: str, quote: str) -> bytes:
++    doc = fitz.open()
++    page = doc.new_page()
++    page.insert_text((72, 100), title)
++    page.insert_text((72, 130), quote)
++    data = doc.tobytes()
++    doc.close()
++    return data
++
++
++FAKE_PDF_1 = make_pdf("PEEK CF30 composite datasheet", QUOTE)
++FAKE_PDF_2 = make_pdf("PA66 GF30 composite datasheet", QUOTE2)
++FAKE_PDF = FAKE_PDF_1          # what fake_download writes (rebound per section)
++SEARCH_RESULTS: list = []      # what fake_search_openalex yields this cycle
++SEARCH_CALLS: list = []        # every query the lane was asked
++
++
++def fake_search_openalex(query, limit):
++    SEARCH_CALLS.append(query)
++    for c in SEARCH_RESULTS:
++        # the real lane stamps the candidate with the query that found it
++        yield dataclasses.replace(c, query=query)
++
++
++def fake_search_arxiv(query, limit):
++    return iter(())
++
++
++def fake_download(cand, pdf_dir, state):
++    if cand.pdf_url in state.seen_urls:
++        return None
++    state.seen_urls.add(cand.pdf_url)
++    sha = hashlib.sha256(FAKE_PDF).hexdigest()
++    if sha in state.seen_hashes:
++        return None
++    state.seen_hashes.add(sha)
++    fname = f"{cand.source}_{pdf_crawler.slugify(cand.title)}_{sha[:8]}.pdf"
++    (pdf_dir / fname).write_bytes(FAKE_PDF)
++    return {"filename": fname, "title": cand.title, "doi": cand.doi,
++            "url": cand.pdf_url, "year": cand.year, "source": cand.source,
++            "sha256": sha, "query": cand.query, "bytes": len(FAKE_PDF)}
++
++
++def fake_extract(pdf_bytes, filename, api_key):
++    if "pa66" in filename.lower():
++        mat = extraction.Material(
++            material_name="Polyamide 66 30% Glass Fiber",
++            material_abbreviation="PA66-GF30", material_class="Composite",
++            matrix="PA66", fiber="Glass", fiber_volume_fraction="30%",
++            properties=[extraction.Property(
++                section="Mechanical", property_name="Flexural Modulus",
++                value_raw="8.9", value_num=8.9, unit="GPa",
++                test_condition="23 C", source_quote=QUOTE2, page=1)])
++    else:
++        mat = extraction.Material(
++            material_name="Polyetheretherketone 30% Carbon Fiber",
++            material_abbreviation="PEEK-CF30", material_class="Composite",
++            matrix="PEEK", fiber="Carbon", fiber_volume_fraction="30%",
++            properties=[extraction.Property(
++                section="Mechanical", property_name="Tensile Modulus",
++                value_raw="24.5", value_num=24.5, unit="GPa",
++                test_condition="23 C", source_quote=QUOTE, page=1)])
++    return extraction.Extraction(materials=[mat], doc_status="ok")
++
++
++pdf_crawler.search_openalex = fake_search_openalex
++pdf_crawler.search_arxiv = fake_search_arxiv
++pdf_crawler.download_pdf = fake_download
++batch_ingest.extract_from_pdf = fake_extract
++
++
++def q(sql, params=()):
++    conn = agdb.connect()
++    try:
++        with conn.cursor() as cur:
++            if params:
++                cur.execute(sql, params)
++            else:
++                cur.execute(sql)
++            try:
++                return cur.fetchall()
++            except Exception:
++                return None
++    finally:
++        conn.commit()
++        conn.close()
++
++
++orchestrator.bootstrap()
++conn = agdb.connect()
++agdb.set_config(conn, {"queries_per_cycle": 4, "max_rounds_per_cycle": 1,
++                       "figures_enabled": False, "link_figures": False,
++                       "expand_queries": False})
++conn.close()
++n_builtin = q("SELECT count(*) FROM agent_queries")[0][0]
++check(f"precondition: frontier has at least two slices of 4 ({n_builtin} builtin queries)",
++      n_builtin >= 8 and n_builtin % 4 == 0)
++
++# --- A. frontier rotation on dry cycles ------------------------------------------------
++SEARCH_RESULTS[:] = []                       # nothing to find: dry cycles
++SEARCH_CALLS[:] = []
++m1 = orchestrator.run_cycle(trigger="test")
++used1 = q("SELECT id FROM agent_queries WHERE times_used = 1 ORDER BY id")
++check("dry cycle 1 marked its 4 queries used", len(used1) == 4 and m1.get("downloaded") == 0)
++calls1 = list(SEARCH_CALLS)
++SEARCH_CALLS[:] = []
++m2 = orchestrator.run_cycle(trigger="test")
++dist = q("SELECT times_used, count(*) FROM agent_queries GROUP BY times_used ORDER BY times_used")
++check("dry cycle 2 used the OTHER 4 queries (8 x times_used=1, not 4 x 2)",
++      dist == [(1, 8)])
++check("dry cycle 2 asked the lane different queries than cycle 1",
++      set(SEARCH_CALLS) and not (set(SEARCH_CALLS) & set(calls1)))
++SEARCH_CALLS[:] = []
++n_cycles_to_sweep = (n_builtin + 3) // 4
++for _ in range(n_cycles_to_sweep - 2):
++    orchestrator.run_cycle(trigger="test")
++last = q("SELECT count(*) FROM agent_queries WHERE last_used_at IS NULL")[0][0]
++check("after one sweep every builtin query has last_used_at", last == 0)
++m3 = orchestrator.run_cycle(trigger="test")
++dist = q("SELECT times_used, count(*) FROM agent_queries GROUP BY times_used ORDER BY times_used")
++check("the next dry cycle rotates back to the least recently used slice",
++      dist == [(1, n_builtin - 4), (2, 4)])
++first_ids = {r[0] for r in used1}
++twice = {r[0] for r in q("SELECT id FROM agent_queries WHERE times_used = 2")}
++check("...which is the slice cycle 1 used", twice == first_ids)
++st = q("SELECT status FROM agent_runs ORDER BY id DESC LIMIT 3")
++check("dry cycles end 'ok'", all(s == ("ok",) for s in st))
++
++# --- B. multi-round harvest: no slice fetched past the last round -----------------------
++conn = agdb.connect()
++agdb.set_config(conn, {"max_rounds_per_cycle": 2})
++conn.close()
++before = q("SELECT id, times_used FROM agent_queries ORDER BY id")
++SEARCH_CALLS[:] = []
++orchestrator.run_cycle(trigger="test")
++touched = q("SELECT count(*) FROM agent_queries a JOIN (VALUES %s) v(id, t) ON v.id = a.id "
++            "WHERE a.times_used = v.t + 1" % ",".join(f"({i},{t})" for i, t in before))[0][0]
++check("2-round dry cycle marks exactly 8 queries used (2 slices searched, none fetched past the last round)",
++      touched == 8 and len(SEARCH_CALLS) == 8)
++conn = agdb.connect()
++agdb.set_config(conn, {"max_rounds_per_cycle": 1})
++conn.close()
++
++# --- C. bookkeeping handoff on a cycle that ingests -------------------------------------
++SEARCH_RESULTS[:] = [pdf_crawler.Candidate(
++    title="Tensile behavior of carbon fiber PEEK laminates", pdf_url="https://example.org/peek_wet.pdf",
++    source="openalex", query="", doi="10.9999/aim.rot.0001", year="2026",
++    abstract="thermoplastic composite tensile modulus carbon fiber PEEK datasheet")]
++SEARCH_CALLS[:] = []
++m_wet = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, rows_inserted, downloaded FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("wet cycle: run ok, 1 downloaded, rows inserted",
++      row[0] == "ok" and row[2] == 1 and (row[1] or 0) >= 1)
++credited = q("SELECT query, pdfs_found, rows_yielded FROM agent_queries WHERE pdfs_found > 0")
++check("wet cycle: the query that found the paper is credited with pdfs_found=1",
++      len(credited) == 1 and credited[0][1] == 1 and credited[0][0] in SEARCH_CALLS)
++check("wet cycle: rows_yielded reached the query through the ingest->report handoff",
++      len(credited) == 1 and credited[0][2] == row[1])
++check("wet cycle: PDF removed after ingest", list(C.PDF_DIR.glob("*.pdf")) == [])
++SEARCH_RESULTS[:] = []
++
++# --- D. orphan requeue ------------------------------------------------------------------
++C.ensure_dirs()
++(C.PDF_DIR / "present.pdf").write_bytes(FAKE_PDF)
++q("INSERT INTO agent_doi_seen (doi, filename, url, ingest_status, downloaded_at) VALUES "
++  "('10.5/gone', 'gone.pdf', 'https://pub/gone.pdf', 'downloaded', now() - interval '5 hours'), "
++  "('10.5/recent', 'recent.pdf', 'https://pub/recent.pdf', 'downloaded', now()), "
++  "('10.5/present', 'present.pdf', 'https://pub/present.pdf', 'downloaded', now() - interval '5 hours'), "
++  "('10.5/done', 'done.pdf', 'https://pub/done.pdf', 'ingested', now() - interval '5 hours')")
++conn = agdb.connect()
++agdb.set_state(conn, "crawler_state", {"seen_urls": ["https://pub/gone.pdf", "https://pub/keep.pdf",
++                                                     "https://pub/present.pdf"],
++                                       "seen_hashes": [], "failed": {"https://pub/gone.pdf": 1}})
++n_rows, n_urls = agdb.requeue_orphaned_downloads(conn, C.PDF_DIR)
++conn.close()
++check("requeue: exactly the old, never-ingested, file-less row", (n_rows, n_urls) == (1, 1))
++left = {r[0] for r in q("SELECT filename FROM agent_doi_seen WHERE doi LIKE '10.5/%'")}
++check("requeue: gone.pdf row deleted, others kept", left == {"recent.pdf", "present.pdf", "done.pdf"})
++conn = agdb.connect()
++cs = agdb.get_state(conn, "crawler_state", {})
++conn.close()
++check("requeue: its URL re-opened, other URLs kept",
++      "https://pub/gone.pdf" not in cs["seen_urls"] and "https://pub/keep.pdf" in cs["seen_urls"]
++      and "https://pub/gone.pdf" not in (cs.get("failed") or {}))
++q("DELETE FROM agent_doi_seen WHERE doi LIKE '10.5/%'")
++(C.PDF_DIR / "present.pdf").unlink()
++# the boot path runs the same repair and logs it
++q("INSERT INTO agent_doi_seen (doi, filename, url, ingest_status, downloaded_at) VALUES "
++  "('10.5/boot', 'boot_gone.pdf', 'https://pub/boot_gone.pdf', 'downloaded', now() - interval '5 hours')")
++orchestrator.bootstrap()
++check("boot repair: orphan forgotten at boot",
++      q("SELECT count(*) FROM agent_doi_seen WHERE doi = '10.5/boot'")[0][0] == 0)
++ev = q("SELECT count(*) FROM agent_events WHERE node = 'boot' AND message LIKE 'boot repair: re-queued 1 download%'")[0][0]
++check("boot repair: event logged", ev == 1)
++
++# --- E. schema gate: error, not crash; leftover adopted after the migration -------------
++q('ALTER TABLE "Polymers" DROP COLUMN origin')
++# Model a DB where the auto-migration cannot run (the live Space's situation
++# from 15 to 22 Sep) by turning it off so the check_schema gate is what trips.
++C.AUTO_MIGRATE_MATERIAL_SCHEMA = False
++pg = pg_mirror.connect_from_env()
++try:
++    pg_mirror.check_schema(pg)
++    check("precondition: schema check fails after dropping a column", False)
++except RuntimeError:
++    check("precondition: schema check fails after dropping a column", True)
++pg.close()
++SEARCH_RESULTS[:] = [pdf_crawler.Candidate(
++    title="Flexural behavior of glass fiber PA66 laminates", pdf_url="https://example.org/pa66.pdf",
++    source="openalex", query="", doi="10.9999/aim.rot.0002", year="2026",
++    abstract="thermoplastic composite flexural modulus glass fiber PA66 datasheet")]
++FAKE_PDF = FAKE_PDF_2                              # distinct content, distinct hash
++m4 = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, report FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("unmigrated schema: run ends 'error' (was 'crashed')", row[0] == "error")
++check("unmigrated schema: reason stored in the run report", "not migrated" in (row[1] or ""))
++reg = q("SELECT ingest_status FROM agent_doi_seen WHERE doi = '10.9999/aim.rot.0002'")
++check("unmigrated schema: registry row stays 'downloaded'", reg == [("downloaded",)])
++pdfs = list(C.PDF_DIR.glob("*.pdf"))
++check("unmigrated schema: the PDF stays on disk", len(pdfs) == 1)
++ev = q("SELECT count(*) FROM agent_events WHERE level = 'error' AND message LIKE 'ingest skipped%'")[0][0]
++check("unmigrated schema: error event logged", ev >= 1)
++credited = q("SELECT count(*) FROM agent_queries WHERE pdfs_found > 0")[0][0]
++check("unmigrated schema: the finding query was still marked (pdfs_found credited)", credited == 2)
++
++# fix the schema (what pg_migrate.py --apply / the boot migration does) and run a dry cycle
++pg = pg_mirror.connect_from_env()
++pg_mirror.ensure_schema(pg)
++pg.close()
++C.AUTO_MIGRATE_MATERIAL_SCHEMA = True
++SEARCH_RESULTS[:] = []
++m5 = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, rows_inserted, downloaded FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("after migration: leftover PDF adopted and ingested (run ok, 0 downloaded, rows inserted)",
++      row[0] == "ok" and row[2] == 0 and (row[1] or 0) >= 1)
++reg = q("SELECT ingest_status FROM agent_doi_seen WHERE doi = '10.9999/aim.rot.0002'")
++check("after migration: registry row now 'ingested'", reg == [("ingested",)])
++check("after migration: PDF removed after ingest", list(C.PDF_DIR.glob("*.pdf")) == [])
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'adopted 1 PDF(s)%'")[0][0]
++check("after migration: adoption event logged", ev == 1)
++rows = q('SELECT count(*) FROM "Composites_materials" WHERE source_sha1 IS NOT NULL')[0][0]
++check("after migration: material rows landed", rows >= 2)
++
++print()
++print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
++sys.exit(1 if fails else 0)
+-- 
+2.43.0
+

@@ -1,0 +1,872 @@
+From 73849a1224a3bdbd3c97573809d110b13a67f6ab Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 15 Sep 2026 17:56:20 +0000
+Subject: [PATCH] Keep the agent running: cycle watchdog, Retry-After cap, boot
+ at container start, self keep-alive
+
+Diagnosis (run log, Aug 26 - Sep 15): cycles ran in short windows after
+each visit and then stopped; nine cycles went stale with zero counters and
+several "ok" cycles took 5-22 hours. Cause: the Aug 25 crawler sync dropped
+the Retry-After cap from pdf_crawler.py, so a 429 with a large Retry-After
+parked the discovery step for hours; the APScheduler job (max_instances=1)
+never returned, so no further cycle could fire until the container
+restarted, and the container only booted the scheduler on the first page
+view after a restart.
+
+Fixes:
+- pdf_crawler._retry_after caps Retry-After at 300 s again (MAX_RETRY_AFTER_S).
+- agent.scheduler.run_cycle_guarded: every cycle runs in its own thread with
+  a wall-clock budget (AGENT_CYCLE_TIMEOUT_MINUTES, default 60). An
+  overrunning cycle is marked status='timeout' (new agdb.mark_run_timeout,
+  shown like a failure in Runs & Logs), its lock is released, and the job
+  returns so the schedule continues. The abandoned thread cannot undo this:
+  finish_run only updates a still-'running' row, and the cycle lock is now
+  token-scoped (acquire returns a token; release with the wrong token is a
+  no-op), so a late release cannot clear a newer cycle's lock.
+- agent.autostart.boot_once: process-level, idempotent boot (schema, forced
+  stale sweep, scheduler sync, keep-alive). run_space.py is the new Docker
+  entry point: it starts the boot on a background thread and then serves
+  Streamlit in the same process, so cycles run from container start without
+  a visitor. ui_common.boot delegates to it (no double force-sweep).
+- agent.keepalive: a daemon thread GETs https://$SPACE_HOST/_stcore/health
+  every AGENT_KEEPALIVE_MINUTES (default 10) so a free Space never idles
+  into its 48-h sleep. Off when SPACE_HOST is unset (local runs, tests).
+
+Tests: new test_keep_running.py (32 checks: cap, token lock, watchdog
+abandoning a stuck cycle and the late thread being unable to overwrite the
+verdict or the next lock, once-per-process boot, keep-alive); existing
+suites unchanged and green (test_e2e 16/16, test_figures_e2e 21/21,
+test_agent_state, test_harvest_loop); AppTest smoke on app.py and all six
+pages; run_space.py booted locally with autonomy on and logged
+"autonomy ON" before any page view.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PFgv8Amvr4rRFS5WfdSfK1
+---
+ .gitignore            |   3 +
+ Dockerfile            |   5 +-
+ README.md             |  27 +++++--
+ agent/agdb.py         |  41 ++++++++--
+ agent/autostart.py    |  59 ++++++++++++++
+ agent/config.py       |  15 ++++
+ agent/keepalive.py    |  73 +++++++++++++++++
+ agent/orchestrator.py |  17 +++-
+ agent/scheduler.py    |  66 +++++++++++++++-
+ agent/ui_common.py    |  18 ++---
+ agent/ui_theme.py     |   4 +-
+ page_files/Logs.py    |   2 +-
+ pdf_crawler.py        |   7 +-
+ run_space.py          |  38 +++++++++
+ test_keep_running.py  | 180 ++++++++++++++++++++++++++++++++++++++++++
+ 15 files changed, 523 insertions(+), 32 deletions(-)
+ create mode 100644 agent/autostart.py
+ create mode 100644 agent/keepalive.py
+ create mode 100644 run_space.py
+ create mode 100644 test_keep_running.py
+
+diff --git a/.gitignore b/.gitignore
+index 274d358..55d8cf6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -8,3 +8,6 @@ agent_work/
+ review_queue.csv
+ run_report.json
+ .DS_Store
++
++# CSV safety dumps written by pg_migrate.py --apply
++pg_backup_*/
+diff --git a/Dockerfile b/Dockerfile
+index 12d758c..726a39a 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -32,4 +32,7 @@ EXPOSE 7860
+ 
+ # bootstrap_db.py is a no-op unless BOOTSTRAP_CLONE_FROM is set, and is never
+ # fatal — the app starts regardless (the agent fails safe on a bad schema).
+-CMD ["sh", "-c", "python bootstrap_db.py; exec streamlit run app.py --server.port=7860 --server.address=0.0.0.0 --server.headless=true --server.fileWatcherType=none"]
++# run_space.py boots the agent (schema, scheduler, keep-alive) at process start
++# and then serves the Streamlit app in the same process, so cycles run from the
++# moment the container is up, with or without a visitor.
++CMD ["sh", "-c", "python bootstrap_db.py; exec python run_space.py"]
+diff --git a/README.md b/README.md
+index 98914f5..c0ae88a 100644
+--- a/README.md
++++ b/README.md
+@@ -113,9 +113,23 @@ default), `AGENT_FIGURE_MINING` (off = harvest+classify only),
+ * **Budgets**: per-cycle caps (default 5 PDFs) bound Gemini spend; a hard
+   ceiling of 25 is compiled in. Cycle lock is durable and self-expiring, so
+   overlapping schedules or container restarts can't double-run.
+-* **Sleep**: a free Space pauses after ~48 h without HTTP traffic. Options:
+-  visit it occasionally, add any uptime pinger, or upgrade the Space hardware
+-  to always-on. All state is in Postgres, so waking up resumes cleanly.
++* **Keeps running on its own**: the container entry point (`run_space.py`)
++  boots the agent (schema check, stale-run sweep, scheduler) at process
++  start, so cycles run from the moment the container is up, with or without
++  a visitor. A keep-alive thread GETs the Space's own URL
++  (`https://$SPACE_HOST/_stcore/health`) every `AGENT_KEEPALIVE_MINUTES`
++  (default 10; 0 disables; `AGENT_KEEPALIVE_URL` overrides) so a free Space
++  never reaches its 48-h idle sleep. Keep an external hourly pinger as a
++  backup: if the container ever does sleep, any request wakes it and the
++  agent boots itself.
++* **Watchdog**: every cycle runs under a wall-clock budget
++  (`AGENT_CYCLE_TIMEOUT_MINUTES`, default 60). A cycle still running past it
++  is marked `timeout` in Runs & Logs, its lock is released and the next
++  scheduled cycle proceeds. Without this, one cycle stuck in a network wait
++  blocked the scheduler for good (the single-instance job never returned),
++  which is what the long runs of `stale` cycles in August/September were.
++  The crawler's `Retry-After` sleeps are capped at 300 s (the cap had been
++  lost in the Aug 25 crawler sync), so that wait should no longer happen.
+ * **Ephemeral disk**: PDFs live under `/tmp` only until ingested; provenance
+   (DOI, sha256, title, URL, query) is durable in `agent_doi_seen`.
+ * **Safety**: agent bookkeeping is in namespaced `agent_*` tables; controls
+@@ -135,5 +149,8 @@ and the Retry-After cap): `extraction.py`, `batch_ingest.py`, `figures.py`,
+ `pdf_crawler.py`, `pg_mirror.py`, `pg_migrate.py`, `migrate.py`,
+ `generate_queries.py`. `FIGURES.md` documents the figure stage.
+ 
+-Agent layer (new): `agent/` (orchestrator, scheduler, DB, config),
+-`app.py` + `page_files/` (Streamlit UI).
++Agent layer (new): `agent/` (orchestrator, scheduler with watchdog, autostart,
++keepalive, DB, config), `run_space.py` (container entry point), `app.py` +
++`page_files/` (Streamlit UI). Tests: `test_agent_state.py`,
++`test_harvest_loop.py` (no DB), `test_e2e.py`, `test_figures_e2e.py`,
++`test_keep_running.py` (scratch Postgres via `DB_*`).
+diff --git a/agent/agdb.py b/agent/agdb.py
+index 47640c2..6ca9de6 100644
+--- a/agent/agdb.py
++++ b/agent/agdb.py
+@@ -16,6 +16,7 @@ agent_doi_seen   DOI/provenance registry: every downloaded PDF, its DOI and fate
+ from __future__ import annotations
+ 
+ import json
++import uuid
+ from datetime import datetime, timezone
+ from typing import Any, Optional
+ 
+@@ -175,6 +176,9 @@ def start_run(conn, trigger: str) -> int:
+ 
+ 
+ def finish_run(conn, run_id: int, status: str, metrics: dict, report: dict) -> None:
++    """Close a run. Only a still-'running' row is updated: a run the watchdog
++    already marked 'timeout' keeps that verdict even if the abandoned thread
++    eventually finishes and calls this."""
+     cols = ("queries_used", "candidates", "skipped_doi", "downloaded",
+             "pdfs_ingested", "rows_inserted", "rows_flagged", "duplicates", "errors",
+             "figures_found", "figures_mined", "figure_rows", "vision_calls")
+@@ -182,13 +186,27 @@ def finish_run(conn, run_id: int, status: str, metrics: dict, report: dict) -> N
+     with conn.cursor() as cur:
+         cur.execute(
+             f"UPDATE agent_runs SET finished_at = now(), status = %s, {sets}, report = %s "
+-            f"WHERE id = %s",
++            f"WHERE id = %s AND status = 'running'",
+             (status, *[int(metrics.get(c, 0)) for c in cols],
+              json.dumps(report)[:100_000], run_id),
+         )
+     conn.commit()
+ 
+ 
++def mark_run_timeout(conn, run_id: int, minutes: float, note: str = "") -> bool:
++    """Watchdog verdict: the cycle overran its budget and was abandoned.
++    Returns True if the row was still 'running' (i.e. we changed it)."""
++    with conn.cursor() as cur:
++        cur.execute(
++            "UPDATE agent_runs SET finished_at = now(), status = 'timeout', report = %s "
++            "WHERE id = %s AND status = 'running' RETURNING id",
++            (json.dumps({"timeout_minutes": minutes, "note": note})[:100_000], run_id),
++        )
++        changed = cur.fetchone() is not None
++    conn.commit()
++    return changed
++
++
+ # --- DOI registry ------------------------------------------------------------
+ 
+ def seen_doi(conn, doi: str) -> bool:
+@@ -370,7 +388,10 @@ def lock_is_active(conn) -> bool:
+ 
+ # --- single-flight lock (cross-restart safe) -----------------------------------
+ 
+-def acquire_cycle_lock(conn) -> bool:
++def acquire_cycle_lock(conn) -> Optional[str]:
++    """Take the single-flight lock. Returns a token (truthy) on success, None
++    if a fresh lock is held by another cycle. The token scopes the release:
++    a cycle the watchdog abandoned cannot later clear its successor's lock."""
+     from agent import config as C
+     now = datetime.now(timezone.utc)
+     lock = get_state(conn, "cycle_lock")
+@@ -380,13 +401,21 @@ def acquire_cycle_lock(conn) -> bool:
+         except (KeyError, ValueError, TypeError):
+             age_min = 1e9
+         if age_min < C.CYCLE_STALE_MINUTES:
+-            return False
+-    set_state(conn, "cycle_lock", {"ts": now.isoformat()})
+-    return True
++            return None
++    token = uuid.uuid4().hex
++    set_state(conn, "cycle_lock", {"ts": now.isoformat(), "token": token})
++    return token
+ 
+ 
+-def release_cycle_lock(conn) -> None:
++def release_cycle_lock(conn, token: Optional[str] = None) -> bool:
++    """Clear the lock. With a token, only the matching lock is cleared (a
++    stale holder must not release a newer cycle's lock); without one, clear
++    unconditionally (boot sweep, watchdog). Returns True if cleared."""
++    lock = get_state(conn, "cycle_lock")
++    if token is not None and lock and lock.get("token") not in (None, token):
++        return False
+     set_state(conn, "cycle_lock", None)
++    return True
+ 
+ 
+ # --- dashboard stats -----------------------------------------------------------
+diff --git a/agent/autostart.py b/agent/autostart.py
+new file mode 100644
+index 0000000..ef6c42e
+--- /dev/null
++++ b/agent/autostart.py
+@@ -0,0 +1,59 @@
++"""Process-level boot: schema, seed queries, scheduler, keep-alive. Once.
++
++Before this module existed the scheduler was started by the Streamlit page
++(`ui_common.boot`, a cache_resource), i.e. only after the first visitor
++loaded a page. A container that restarted (deploy, crash, wake from sleep)
++therefore sat idle until someone opened the app. `run_space.py` now calls
++`boot_once()` at process start, and the Streamlit boot calls the same
++function, so whichever comes first wins and the other is a no-op.
++
++boot_once is idempotent per process; `orchestrator.bootstrap()` force-sweeps
++every 'running' run (correct exactly once, in a fresh process) so it must
++never run twice in the same container.
++"""
++from __future__ import annotations
++
++import logging
++import threading
++
++log = logging.getLogger("agent.autostart")
++
++_lock = threading.Lock()
++_result: dict | None = None
++
++
++def boot_once() -> dict:
++    """{'db': bool, 'scheduler': bool, 'keepalive': bool, 'error': str}."""
++    global _result
++    with _lock:
++        if _result is not None:
++            return _result
++        out = {"db": False, "error": "", "scheduler": False, "keepalive": False}
++        try:
++            from agent import orchestrator, scheduler
++            orchestrator.bootstrap()
++            out["db"] = True
++            scheduler.sync_from_config()
++            out["scheduler"] = True
++        except Exception as exc:
++            out["error"] = str(exc)
++            log.exception("boot failed")
++        try:
++            from agent import keepalive
++            out["keepalive"] = keepalive.start()
++        except Exception as exc:  # never let the pinger take the app down
++            log.exception("keepalive failed to start: %s", exc)
++        _result = out
++        return out
++
++
++def booted() -> bool:
++    return _result is not None
++
++
++def start_in_background() -> threading.Thread:
++    """Run boot_once on a daemon thread so the web server starts immediately
++    even if the database is slow to answer."""
++    t = threading.Thread(target=boot_once, name="agent-autostart", daemon=True)
++    t.start()
++    return t
+diff --git a/agent/config.py b/agent/config.py
+index a55f74b..1bed6ba 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -80,6 +80,21 @@ HARD_MAX_FIGURES_PER_PDF = _i("AGENT_HARD_MAX_FIGURES", 20)
+ # team's shared database unless the team has agreed to the (additive) change.
+ AUTO_MIGRATE_MATERIAL_SCHEMA = _b("AUTO_MIGRATE_MATERIAL_SCHEMA", True)
+ CYCLE_STALE_MINUTES = 90             # a 'running' flag older than this is considered crashed
++# Watchdog: a cycle still running after this many minutes is abandoned (run
++# marked 'timeout', lock released) so the scheduler can fire the next one.
++# Productive cycles take 1-40 min in practice; keep this below
++# CYCLE_STALE_MINUTES so the lock is released by us, not by staleness.
++CYCLE_TIMEOUT_MINUTES = _f("AGENT_CYCLE_TIMEOUT_MINUTES", 60.0)
++
++# Keep-alive: the container requests its own public URL every N minutes so
++# the hosting platform never sees the Space idle (free Spaces sleep after 48 h
++# without requests, and the scheduler only runs inside a live container).
++# 0 disables. The URL defaults to https://$SPACE_HOST/_stcore/health, which HF
++# sets for every Space; set AGENT_KEEPALIVE_URL to override.
++KEEPALIVE_MINUTES = _f("AGENT_KEEPALIVE_MINUTES", 10.0)
++KEEPALIVE_URL = (os.environ.get("AGENT_KEEPALIVE_URL") or
++                 (f"https://{os.environ['SPACE_HOST']}/_stcore/health"
++                  if os.environ.get("SPACE_HOST") else ""))
+ 
+ 
+ def ensure_dirs() -> None:
+diff --git a/agent/keepalive.py b/agent/keepalive.py
+new file mode 100644
+index 0000000..4064ba9
+--- /dev/null
++++ b/agent/keepalive.py
+@@ -0,0 +1,73 @@
++"""Self-ping so the hosting platform never sees the Space idle.
++
++Free Hugging Face Spaces stop after 48 h without inbound requests, and the
++agent's scheduler only exists inside a live container. A daemon thread GETs
++the Space's own public URL every KEEPALIVE_MINUTES; the request goes out to
++the internet and back in through HF's edge, so it counts as activity. The
++external hourly pinger (a scheduled task) remains the belt-and-braces backup
++that wakes the container if it ever does sleep.
++
++Disabled when KEEPALIVE_URL is empty (no SPACE_HOST, e.g. local runs/tests)
++or KEEPALIVE_MINUTES <= 0.
++"""
++from __future__ import annotations
++
++import logging
++import threading
++import time
++from typing import Callable, Optional
++
++from agent import config as C
++
++log = logging.getLogger("agent.keepalive")
++
++_lock = threading.Lock()
++_thread: Optional[threading.Thread] = None
++_stats = {"pings": 0, "failures": 0, "last_status": None, "last_at": None}
++
++
++def ping(url: str, get: Optional[Callable] = None, timeout: float = 20.0) -> Optional[int]:
++    """One GET; returns the status code or None on a transport error."""
++    if get is None:
++        import requests
++        get = requests.get
++    try:
++        r = get(url, timeout=timeout, headers={"User-Agent": "aim-agent-keepalive/1.0"})
++        return int(getattr(r, "status_code", 0) or 0)
++    except Exception as exc:  # network errors are expected occasionally
++        log.debug("keepalive GET %s failed: %s", url, exc)
++        return None
++
++
++def _loop(url: str, minutes: float) -> None:
++    while True:
++        time.sleep(minutes * 60.0)
++        code = ping(url)
++        _stats["pings"] += 1
++        _stats["last_status"] = code
++        _stats["last_at"] = time.time()
++        if code != 200:
++            _stats["failures"] += 1
++            log.warning("keepalive: %s -> %s", url, code)
++
++
++def stats() -> dict:
++    return dict(_stats)
++
++
++def start(url: Optional[str] = None, minutes: Optional[float] = None) -> bool:
++    """Start the keep-alive thread once per process. Returns True if running."""
++    global _thread
++    url = C.KEEPALIVE_URL if url is None else url
++    minutes = C.KEEPALIVE_MINUTES if minutes is None else minutes
++    if not url or not minutes or minutes <= 0:
++        log.info("keepalive disabled (url=%r, minutes=%r)", url, minutes)
++        return False
++    with _lock:
++        if _thread is not None and _thread.is_alive():
++            return True
++        _thread = threading.Thread(target=_loop, args=(url, minutes),
++                                   name="agent-keepalive", daemon=True)
++        _thread.start()
++        log.info("keepalive ON — GET %s every %.1f min", url, minutes)
++        return True
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index e09e482..e33f708 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -27,6 +27,7 @@ ephemeral by design.
+ from __future__ import annotations
+ 
+ import logging
++import threading
+ import time
+ import traceback
+ from pathlib import Path
+@@ -39,6 +40,10 @@ from agent import agdb, config as C
+ 
+ log = logging.getLogger("agent")
+ 
++# thread ident -> {run_id, token, trigger, started}; maintained by run_cycle so
++# the scheduler's watchdog can abandon an overrunning cycle cleanly.
++CURRENT: dict[int, dict] = {}
++
+ 
+ class AgentState(TypedDict, total=False):
+     trigger: str
+@@ -444,13 +449,18 @@ def run_cycle(trigger: str = "schedule") -> dict:
+         stale = agdb.sweep_stale_runs(conn)
+         if stale:
+             log.warning("marked %d stale run(s) (hung or killed mid-cycle)", stale)
+-        if not agdb.acquire_cycle_lock(conn):
++        token = agdb.acquire_cycle_lock(conn)
++        if not token:
+             log.info("cycle already running — skipping")
+             return {"skipped": "already_running"}
+         run_id = agdb.start_run(conn, trigger)
+     finally:
+         conn.close()
+ 
++    # Registry for the watchdog (agent.scheduler): which run/lock this thread
++    # owns, so an overrunning cycle can be marked and its lock released.
++    CURRENT[threading.get_ident()] = {"run_id": run_id, "token": token,
++                                      "trigger": trigger, "started": time.time()}
+     state: AgentState = {"trigger": trigger, "run_id": run_id, "metrics": {}}
+     try:
+         try:
+@@ -471,9 +481,12 @@ def run_cycle(trigger: str = "schedule") -> dict:
+             conn.close()
+         raise
+     finally:
++        CURRENT.pop(threading.get_ident(), None)
+         conn = agdb.connect()
+         try:
+-            agdb.release_cycle_lock(conn)
++            # Token-scoped: if the watchdog already abandoned this cycle and a
++            # newer cycle holds the lock, this is a no-op.
++            agdb.release_cycle_lock(conn, token)
+         finally:
+             conn.close()
+ 
+diff --git a/agent/scheduler.py b/agent/scheduler.py
+index a080bcd..b72f069 100644
+--- a/agent/scheduler.py
++++ b/agent/scheduler.py
+@@ -3,26 +3,86 @@
+ Runs inside the Streamlit server process (Docker Space), independent of
+ viewers. The schedule is (re)derived from durable config in agent_state, so a
+ container restart resumes exactly where the team left it.
++
++Every cycle runs under a watchdog (run_cycle_guarded): the cycle executes in
++its own thread and, if it is still running after CYCLE_TIMEOUT_MINUTES, the
++job marks the run 'timeout', releases the cycle lock and returns. Without
++this, one cycle stuck in a network call blocked the single-instance job
++forever, and the agent silently stopped until the container restarted.
+ """
+ from __future__ import annotations
+ 
+ import logging
+ import threading
++import time
+ 
+ from apscheduler.schedulers.background import BackgroundScheduler
+ 
+-from agent import agdb, orchestrator
++from agent import agdb, config as C, orchestrator
+ 
+ log = logging.getLogger("agent.scheduler")
+ 
+ _lock = threading.Lock()
+ _scheduler: BackgroundScheduler | None = None
+ JOB_ID = "agent-cycle"
++_cycle_seq = 0
++
++
++def _abandon(thread: threading.Thread, trigger: str, minutes: float) -> None:
++    """Mark the cycle owned by `thread` as timed out and free its lock."""
++    info = orchestrator.CURRENT.get(thread.ident) or {}
++    run_id = info.get("run_id")
++    note = (f"cycle thread {thread.name} still running after {minutes:.0f} min; "
++            f"abandoned by the watchdog (trigger={trigger})")
++    log.error(note)
++    try:
++        conn = agdb.connect()
++        try:
++            if run_id is not None:
++                agdb.log_event(conn, note, level="error", node="cycle", run_id=run_id)
++                agdb.mark_run_timeout(conn, run_id, minutes, note)
++            # Unconditional release: the abandoned thread's own release is
++            # token-scoped, so it cannot clear the next cycle's lock later.
++            agdb.release_cycle_lock(conn)
++        finally:
++            conn.close()
++    except Exception:
++        log.exception("watchdog could not record the timeout")
++
++
++def run_cycle_guarded(trigger: str = "schedule",
++                      timeout_minutes: float | None = None) -> dict:
++    """Run one cycle in a worker thread with a hard wall-clock budget.
++
++    Returns the cycle's metrics, or {"timeout": minutes} if it was abandoned.
++    The abandoned thread is a daemon: it is not killed (Python cannot), but it
++    can no longer hold the lock, overwrite its run's verdict, or block the
++    scheduler; it dies with its socket timeout or with the process.
++    """
++    global _cycle_seq
++    minutes = C.CYCLE_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes
++    result: dict = {}
++    _cycle_seq += 1
++
++    def target() -> None:
++        try:
++            result["metrics"] = orchestrator.run_cycle(trigger=trigger)
++        except Exception:
++            log.exception("cycle failed (trigger=%s)", trigger)
++            result["error"] = True
++
++    t = threading.Thread(target=target, name=f"agent-cycle-{_cycle_seq}", daemon=True)
++    t.start()
++    t.join(timeout=max(1.0, minutes * 60.0) if minutes and minutes > 0 else None)
++    if t.is_alive():
++        _abandon(t, trigger, minutes)
++        return {"timeout": minutes}
++    return result.get("metrics") or {}
+ 
+ 
+ def _cycle_job() -> None:
+     try:
+-        orchestrator.run_cycle(trigger="schedule")
++        run_cycle_guarded(trigger="schedule")
+     except Exception:
+         log.exception("scheduled cycle failed")
+ 
+@@ -71,7 +131,7 @@ def sync_from_config() -> dict:
+ def run_now() -> None:
+     """Fire one cycle immediately in the background (non-blocking)."""
+     sched = get_scheduler()
+-    sched.add_job(orchestrator.run_cycle, kwargs={"trigger": "manual"},
++    sched.add_job(run_cycle_guarded, kwargs={"trigger": "manual"},
+                   id="agent-cycle-manual", replace_existing=True)
+ 
+ 
+diff --git a/agent/ui_common.py b/agent/ui_common.py
+index 8fc71bb..bfbee30 100644
+--- a/agent/ui_common.py
++++ b/agent/ui_common.py
+@@ -18,17 +18,13 @@ def db_ready() -> tuple[bool, str]:
+ 
+ @st.cache_resource
+ def boot() -> dict:
+-    """Once per server process: schema, seed queries, start scheduler."""
+-    out = {"db": False, "error": "", "scheduler": False}
+-    try:
+-        from agent import orchestrator, scheduler
+-        orchestrator.bootstrap()
+-        out["db"] = True
+-        scheduler.sync_from_config()
+-        out["scheduler"] = True
+-    except Exception as exc:
+-        out["error"] = str(exc)
+-    return out
++    """Once per server process: schema, seed queries, start scheduler.
++
++    Delegates to agent.autostart.boot_once, which run_space.py already ran at
++    container start; this is the fallback for a process started with plain
++    `streamlit run app.py` (local development, AppTest)."""
++    from agent import autostart
++    return autostart.boot_once()
+ 
+ 
+ def is_admin() -> bool:
+diff --git a/agent/ui_theme.py b/agent/ui_theme.py
+index 8401632..41293ba 100644
+--- a/agent/ui_theme.py
++++ b/agent/ui_theme.py
+@@ -483,7 +483,7 @@ def feed(rows: Iterable[dict], empty: str = "No events yet.") -> None:
+ def run_status_kind(status) -> str:
+     s = str(status or "").lower()
+     return {"ok": "ok", "running": "running", "stale": "stale", "crashed": "crashed",
+-            "error": "error"}.get(s, "idle")
++            "error": "error", "timeout": "crashed"}.get(s, "idle")
+ 
+ 
+ def status_cell_style(status) -> str:
+@@ -495,7 +495,7 @@ def status_cell_style(status) -> str:
+         return "background-color: rgba(42,120,214,.14); color: #1b5cab; font-weight: 600;"
+     if s in ("stale", "warn", "warning") or s.startswith("skipped"):
+         return "background-color: rgba(250,178,25,.22); color: #7a5200; font-weight: 600;"
+-    if s in ("crashed", "error", "failed", "critical"):
++    if s in ("crashed", "error", "failed", "critical", "timeout"):
+         return "background-color: rgba(208,59,59,.14); color: #9c1f1f; font-weight: 600;"
+     if s.startswith("flag"):
+         return "background-color: rgba(250,178,25,.22); color: #7a5200; font-weight: 600;"
+diff --git a/page_files/Logs.py b/page_files/Logs.py
+index a7ce5ca..2a49231 100644
+--- a/page_files/Logs.py
++++ b/page_files/Logs.py
+@@ -164,7 +164,7 @@ def _history_block() -> pd.DataFrame:
+             n_ok = int((st_col == "ok").sum())
+             n_run = int((st_col == "running").sum())
+             n_stale = int((st_col == "stale").sum())
+-            n_fail = int(st_col.isin(["crashed", "error"]).sum())
++            n_fail = int(st_col.isin(["crashed", "error", "timeout"]).sum())
+             chips = [("cycles", f"{len(runs):,}", "muted"), ("ok", f"{n_ok:,}", "good")]
+             if n_run:
+                 chips.append(("running", f"{n_run:,}", "blue"))
+diff --git a/pdf_crawler.py b/pdf_crawler.py
+index d62cbc3..da2e60b 100644
+--- a/pdf_crawler.py
++++ b/pdf_crawler.py
+@@ -128,6 +128,11 @@ DATASHEET_LINK_LIMIT = 40             # max PDF links harvested per seed page
+ MAX_RETRIES = 3
+ RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+ BACKOFF_BASE = 2.0                    # seconds; exponential per attempt
++# Cap on honoring Retry-After. A server answering "Retry-After: 86400" must
++# never park a cycle for a day (this cap existed in the Space's Aug 13
++# anti-hang hardening and was lost in the Aug 25 crawler sync; the agent's
++# stuck cycles all sat in exactly this sleep).
++MAX_RETRY_AFTER_S = 300.0
+ 
+ # URL pre-filter for *academic* candidates (idea from InDesDatabaseTool
+ # agentic branch, Downloader.is_likely_paper_pdf): skip obvious non-papers
+@@ -249,7 +254,7 @@ def _retry_after(r: requests.Response) -> Optional[float]:
+     if not val:
+         return None
+     try:
+-        return max(0.0, float(val))
++        return max(0.0, min(float(val), MAX_RETRY_AFTER_S))
+     except ValueError:
+         return None
+ 
+diff --git a/run_space.py b/run_space.py
+new file mode 100644
+index 0000000..165f56c
+--- /dev/null
++++ b/run_space.py
+@@ -0,0 +1,38 @@
++"""Container entry point: boot the agent, then serve the Streamlit app.
++
++Equivalent to `streamlit run app.py ...` (the Streamlit CLI runs its Tornado
++server in this same process), except that the agent's boot (schema check,
++stale-run sweep, scheduler, keep-alive) starts immediately on a background
++thread instead of waiting for the first page view. The Streamlit page's own
++boot() is then a no-op, because agent.autostart.boot_once is per-process.
++"""
++from __future__ import annotations
++
++import logging
++import os
++import sys
++
++logging.basicConfig(level=logging.INFO,
++                    format="%(asctime)s %(levelname)s %(name)s %(message)s")
++log = logging.getLogger("run_space")
++
++
++def main() -> int:
++    from agent import autostart
++    autostart.start_in_background()
++    log.info("agent boot started in background; serving Streamlit")
++
++    from streamlit.web import cli as stcli
++    port = os.environ.get("PORT", "7860")
++    sys.argv = [
++        "streamlit", "run", "app.py",
++        f"--server.port={port}",
++        "--server.address=0.0.0.0",
++        "--server.headless=true",
++        "--server.fileWatcherType=none",
++    ]
++    return stcli.main()  # runs the server in-process; returns on shutdown
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/test_keep_running.py b/test_keep_running.py
+new file mode 100644
+index 0000000..b213aa2
+--- /dev/null
++++ b/test_keep_running.py
+@@ -0,0 +1,180 @@
++"""Tests for the keep-running changes: Retry-After cap, cycle watchdog,
++token-scoped lock, once-per-process boot, keep-alive.
++
++Needs the same scratch Postgres as test_e2e.py (DB_* env vars). No network:
++the Space's HTTP calls are never made here.
++"""
++import os
++import sys
++import threading
++import time
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_keep_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ.pop("SPACE_HOST", None)          # keepalive must stay off in tests
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++
++import requests
++
++import pdf_crawler
++from agent import agdb, autostart, config as C, keepalive, orchestrator, scheduler
++
++FAILS = 0
++
++
++def check(cond, label):
++    global FAILS
++    print(("PASS " if cond else "FAIL ") + label)
++    if not cond:
++        FAILS += 1
++
++
++# --- 1. Retry-After cap -------------------------------------------------------
++class _Resp:
++    def __init__(self, headers):
++        self.headers = headers
++
++
++check(pdf_crawler._retry_after(_Resp({"Retry-After": "86400"})) == 300.0,
++      "crawler caps Retry-After: 86400 at 300 s")
++check(pdf_crawler._retry_after(_Resp({"Retry-After": "7"})) == 7.0,
++      "crawler keeps a small Retry-After as is")
++check(pdf_crawler._retry_after(_Resp({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})) is None,
++      "crawler ignores HTTP-date Retry-After (falls back to backoff)")
++check(pdf_crawler._retry_after(_Resp({})) is None, "no header -> None")
++
++# --- 2. token-scoped lock -----------------------------------------------------
++conn = agdb.connect()
++agdb.ensure_agent_schema(conn)
++agdb.release_cycle_lock(conn)
++tok1 = agdb.acquire_cycle_lock(conn)
++check(bool(tok1), "lock acquired with a token")
++check(agdb.acquire_cycle_lock(conn) is None, "second acquire refused while fresh")
++check(agdb.release_cycle_lock(conn, "not-the-token") is False, "wrong token cannot release")
++check(agdb.get_state(conn, "cycle_lock") is not None, "lock still held after wrong-token release")
++check(agdb.release_cycle_lock(conn, tok1) is True, "matching token releases")
++check(agdb.get_state(conn, "cycle_lock") is None, "lock cleared")
++tok2 = agdb.acquire_cycle_lock(conn)
++check(agdb.release_cycle_lock(conn) is True, "unconditional release (watchdog/boot) works")
++conn.close()
++
++# --- 3. watchdog abandons a stuck cycle ----------------------------------------
++release_stuck = threading.Event()
++late = {}
++
++
++def stuck_cycle(trigger="schedule"):
++    """Stands in for orchestrator.run_cycle: takes the lock, opens a run,
++    then hangs (like a Retry-After sleep) until the test releases it."""
++    conn = agdb.connect()
++    try:
++        token = agdb.acquire_cycle_lock(conn)
++        run_id = agdb.start_run(conn, trigger)
++    finally:
++        conn.close()
++    orchestrator.CURRENT[threading.get_ident()] = {"run_id": run_id, "token": token,
++                                                   "trigger": trigger, "started": time.time()}
++    late["run_id"] = run_id
++    release_stuck.wait(timeout=120)
++    # the abandoned thread eventually wakes up and tries to close normally
++    conn = agdb.connect()
++    try:
++        agdb.finish_run(conn, run_id, "ok", {"rows_inserted": 5}, {})
++        late["released_newer_lock"] = agdb.release_cycle_lock(conn, token)
++    finally:
++        conn.close()
++    orchestrator.CURRENT.pop(threading.get_ident(), None)
++    return {"rows_inserted": 5}
++
++
++real_run_cycle = orchestrator.run_cycle
++orchestrator.run_cycle = stuck_cycle
++t0 = time.time()
++out = scheduler.run_cycle_guarded(trigger="schedule", timeout_minutes=2 / 60)  # 2 s budget
++elapsed = time.time() - t0
++check(out.get("timeout") is not None, "guarded cycle returned a timeout verdict")
++check(elapsed < 20, f"watchdog returned promptly ({elapsed:.1f}s)")
++conn = agdb.connect()
++row = agdb.fetch_df(conn, "SELECT status FROM agent_runs WHERE id = %s", (late["run_id"],))
++check(row.iloc[0]["status"] == "timeout", "run marked 'timeout'")
++check(agdb.get_state(conn, "cycle_lock") is None, "watchdog released the lock")
++ev = agdb.fetch_df(conn, "SELECT message FROM agent_events WHERE run_id = %s AND level = 'error'",
++                   (late["run_id"],))
++check(len(ev) >= 1 and "abandoned by the watchdog" in ev.iloc[0]["message"], "timeout event logged")
++conn.close()
++
++# a new cycle can start while the stuck one is still alive
++conn = agdb.connect()
++tok_new = agdb.acquire_cycle_lock(conn)
++check(bool(tok_new), "next cycle acquires the lock while the stuck thread lives")
++conn.close()
++
++# now the stuck thread wakes up: it must not overwrite the verdict or the new lock
++release_stuck.set()
++for _ in range(50):
++    if "released_newer_lock" in late:
++        break
++    time.sleep(0.1)
++conn = agdb.connect()
++row = agdb.fetch_df(conn, "SELECT status, rows_inserted FROM agent_runs WHERE id = %s", (late["run_id"],))
++check(row.iloc[0]["status"] == "timeout", "late finish_run did not overwrite 'timeout'")
++check(late.get("released_newer_lock") is False, "late token release refused (newer lock held)")
++check(agdb.get_state(conn, "cycle_lock") is not None, "newer cycle's lock intact")
++agdb.release_cycle_lock(conn)
++conn.close()
++
++# a normal fast cycle passes through the guard unchanged
++orchestrator.run_cycle = lambda trigger="schedule": {"rows_inserted": 1, "trigger": trigger}
++out = scheduler.run_cycle_guarded(trigger="manual", timeout_minutes=1)
++check(out == {"rows_inserted": 1, "trigger": "manual"}, "fast cycle returns its metrics through the guard")
++orchestrator.run_cycle = real_run_cycle
++
++# --- 4. once-per-process boot --------------------------------------------------
++calls = {"bootstrap": 0, "sync": 0}
++real_bootstrap, real_sync = orchestrator.bootstrap, scheduler.sync_from_config
++orchestrator.bootstrap = lambda *a, **k: calls.__setitem__("bootstrap", calls["bootstrap"] + 1)
++scheduler.sync_from_config = lambda: (calls.__setitem__("sync", calls["sync"] + 1) or {})
++autostart._result = None
++r1 = autostart.boot_once()
++r2 = autostart.boot_once()
++check(r1["db"] and r1["scheduler"], "boot_once reports db + scheduler up")
++check(calls == {"bootstrap": 1, "sync": 1}, "second boot_once is a no-op (no double force-sweep)")
++check(r1 is r2, "boot_once returns the cached result")
++check(r1["keepalive"] is False, "keepalive stays off without SPACE_HOST")
++th = autostart.start_in_background()
++th.join(5)
++check(calls["bootstrap"] == 1, "background start reuses the same boot")
++orchestrator.bootstrap, scheduler.sync_from_config = real_bootstrap, real_sync
++
++# --- 5. keep-alive ----------------------------------------------------------------
++class _FakeResp:
++    status_code = 200
++
++
++seen = []
++code = keepalive.ping("https://example.invalid/_stcore/health",
++                      get=lambda url, timeout, headers: (seen.append((url, timeout)) or _FakeResp()))
++check(code == 200 and seen and seen[0][0].endswith("/_stcore/health"), "ping GETs the URL and returns the status")
++
++
++def _boom(url, timeout, headers):
++    raise requests.ConnectionError("down")
++
++
++check(keepalive.ping("https://example.invalid/", get=_boom) is None, "ping swallows transport errors")
++check(keepalive.start(url="", minutes=10) is False, "no URL -> keepalive not started")
++check(keepalive.start(url="https://example.invalid/x", minutes=0) is False, "0 minutes -> not started")
++# derived URL from SPACE_HOST (re-import config with the env var set)
++import importlib
++os.environ["SPACE_HOST"] = "aim4composites-autonomousagent.hf.space"
++os.environ.pop("AGENT_KEEPALIVE_URL", None)
++C2 = importlib.reload(C)
++check(C2.KEEPALIVE_URL == "https://aim4composites-autonomousagent.hf.space/_stcore/health",
++      "keepalive URL derived from SPACE_HOST")
++check(C2.KEEPALIVE_MINUTES == 10.0 and C2.CYCLE_TIMEOUT_MINUTES == 60.0, "defaults: 10-min ping, 60-min cycle budget")
++os.environ.pop("SPACE_HOST", None)
++importlib.reload(C)
++
++print()
++print(f"{FAILS} checks failed")
++sys.exit(1 if FAILS else 0)
+-- 
+2.43.0
+

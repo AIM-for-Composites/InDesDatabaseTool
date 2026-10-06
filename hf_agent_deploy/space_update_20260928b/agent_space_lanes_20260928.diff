@@ -1,0 +1,2488 @@
+diff --git a/README.md b/README.md
+index c5f793f..6ba77d0 100644
+--- a/README.md
++++ b/README.md
+@@ -24,12 +24,19 @@ serves — by harvesting open-access literature **with DOI provenance**:
+                                                      status)      rotation)
+ ```
+ 
+-* **discover** — query rotation over an editable frontier; OpenAlex (OA filter,
+-  DOI-native) with Unpaywall fallback, arXiv, optionally Semantic Scholar.
++* **discover** — query rotation over an editable frontier (8 builtin intents +
++  a ~450-query materials × reinforcement × property/process grid seeded at
++  boot); per query: OpenAlex full-text search (OA gold/hybrid/green), arXiv
++  (ANDed terms) and Semantic Scholar **bulk** search (up to 1,000 OA-PDF
++  papers per call); per cycle: one page of the **OpenAlex topic walk**
++  (1-credit filter calls over the fibre-reinforced-composites topics, cursor
++  persisted) and, when due, a **manufacturer datasheet** seed crawl.
+ * **dedupe** — a durable `agent_doi_seen` registry: a paper already harvested
+   (by DOI, then URL, then content sha256) is never downloaded twice.
+ * **download** — polite (rate-limited, robots-aware), magic-byte + PyMuPDF
+-  validated, size-bounded.
++  validated, size-bounded; URL chain per work: repository copies first, then
++  the publisher PDF, then Unpaywall by DOI, then the landing page's
++  `citation_pdf_url`.
+ * **ingest** — `extraction.py` (grounded, unit-aware Gemini extraction, prompt
+   v2.0) via `batch_ingest.process_pdf` with the `pg_mirror` Postgres backend:
+   every value is grounded in the PDF text, unit-normalized (`value_si`,
+@@ -75,7 +82,8 @@ helpers and contain no styling of their own.
+    | `GEMINI_API_KEY` | a **fresh** Gemini key (rotate the leaked ones!) |
+    | `AGENT_ADMIN_PASSWORD` | password that unlocks Run Control / promote |
+    | `CONTACT_EMAIL` *(variable, optional)* | polite-crawling contact for OpenAlex/Unpaywall |
+-   | `S2_API_KEY` *(optional)* | enables the Semantic Scholar source |
++   | `OPENALEX_API_KEY` | **required since 2026** — OpenAlex bills per call: anonymous = $0.10/day *per IP* (shared with every other Space on the egress IP), a free account key = $1/day ≈ 1,000 searches or 10,000 filter calls. Get it at openalex.org → Settings → API |
++   | `S2_API_KEY` *(optional)* | dedicated Semantic Scholar quota (the bulk lane works without a key on the shared bucket; a free key is a form away) |
+ 
+ 4. **One-time schema check**: the shared Postgres must already have the
+    hardening columns + `sources` table (`python pg_migrate.py` dry-run, then
+@@ -172,6 +180,28 @@ default), `AGENT_FIGURE_MINING` (off = harvest+classify only),
+   discovery finds and fetches those papers again — this is what frees the
+   five PDFs runs #135/#139 lost on 15–16 Sep. The Inspect-run panel now
+   shows why a run ended (crash traceback, watchdog note or cycle error).
++* **More papers (28 Sep)**: discovery lanes on by default — OpenAlex phrase
++  search *and* topic walk (`AGENT_OPENALEX_TOPICS`, 1-credit filter calls with
++  persisted cursors, round-robin), Semantic Scholar bulk (≤1,000 OA-PDF papers
++  per call; `S2_API_KEY` optional), arXiv with ANDed terms, NASA NTRS, and a
++  datasheet round over the manufacturer seed pages (each seed ≤ once a day);
++  the query frontier is seeded once with the 455-intent grid
++  (`agent/query_grid.py`, origin `grid`). Downloads try repository copies
++  before publisher URLs and fall back to the landing page's
++  `citation_pdf_url`; records without an abstract get relevance-gate relief.
++  Note that publisher hosts (MDPI, Elsevier, Wiley, …) 403 any cloud egress
++  address, so the yield comes from repositories, NTRS, arXiv and datasheets.
++* **Parallel ingestion (28 Sep)**: a cycle extracts its PDFs on a thread pool
++  (`ingest_workers` in Run Control, default 3, hard max
++  `AGENT_HARD_MAX_INGEST_WORKERS` = 6), one Postgres connection per worker;
++  counters, events and the registry are written by the cycle thread as each
++  PDF completes. Run Control also exposes the cycle's target (`Target new
++  PDFs per cycle`, default 10: below it the cycle takes another frontier
++  slice, up to `Max rounds per cycle`) — together with the 25-PDF cap these
++  are the throughput knobs. A cycle's OpenAlex cost is 10 credits per query
++  per round plus 1 per topic page, so 4 queries × 5 rounds × 48 cycles is
++  ≈ 9,700 credits/day: right at the free key's allowance; prepaid credits
++  or a longer interval buy headroom.
+ * **Ephemeral disk**: PDFs live under `/tmp` only until ingested; provenance
+   (DOI, sha256, title, URL, query) is durable in `agent_doi_seen`.
+ * **Safety**: agent bookkeeping is in namespaced `agent_*` tables; controls
+@@ -192,8 +222,9 @@ and the Retry-After cap): `extraction.py`, `batch_ingest.py`, `figures.py`,
+ `generate_queries.py`. `FIGURES.md` documents the figure stage.
+ 
+ Agent layer (new): `agent/` (orchestrator, scheduler with watchdog, autostart,
+-keepalive, DB, config), `run_space.py` (container entry point), `app.py` +
+-`page_files/` (Streamlit UI). Tests: `test_agent_state.py`,
+-`test_harvest_loop.py` (no DB), `test_e2e.py`, `test_figures_e2e.py`,
+-`test_keep_running.py`, `test_counters_e2e.py`, `test_frontier_rotation_e2e.py`
+-(scratch Postgres via `DB_*`).
++keepalive, DB, config, `query_grid`), `run_space.py` (container entry point),
++`app.py` + `page_files/` (Streamlit UI). Tests: `test_agent_state.py`,
++`test_harvest_loop.py`, `test_sources.py` (no DB, no network), `test_e2e.py`,
++`test_figures_e2e.py`, `test_keep_running.py`, `test_counters_e2e.py`,
++`test_frontier_rotation_e2e.py`, `test_more_papers_e2e.py` (scratch Postgres via
++`DB_*`; the network sources are switched off by env).
+diff --git a/agent/config.py b/agent/config.py
+index 841693f..da99faf 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -48,19 +48,56 @@ DEFAULTS = {
+     "autonomy": _b("AGENT_AUTOSTART", False),      # start crawling on boot?
+     "interval_hours": _f("AGENT_INTERVAL_HOURS", 6.0),
+     "max_new_pdfs_per_cycle": _i("AGENT_MAX_PDFS", 5),
+-    "max_per_query": _i("AGENT_MAX_PER_QUERY", 4),
+-    "queries_per_cycle": _i("AGENT_QUERIES_PER_CYCLE", 3),
++    # Relevant candidates taken per query per source. OpenAlex/S2 price a
++    # call the same at 200 rows as at 20, so this only scales download effort.
++    "max_per_query": _i("AGENT_MAX_PER_QUERY", 12),
++    "queries_per_cycle": _i("AGENT_QUERIES_PER_CYCLE", 4),
+     "use_arxiv": True,
+     "use_openalex": True,
+-    "use_semantic_scholar": False,   # free tier 429s constantly; enable with S2_API_KEY
++    # Bulk endpoint: 1 call per query → up to 1,000 papers with an OA PDF.
++    # Works without a key on S2's shared bucket; S2_API_KEY gives a quota.
++    "use_semantic_scholar": _b("AGENT_USE_S2", True),
++    # OpenAlex topic walk: each cycle takes the next page of OA works in the
++    # topics below (1 credit per filter call; a full-text search costs 10).
++    # Entries are "T<id> optional label", ';'-separated; a bare name is
++    # resolved via /topics?search= once a day (unreliable — prefer ids).
++    # Checked 2026-09-17 (per 50-work page, OA gold|hybrid|green, by
++    # citations): T11664 26k works / 28 relevant, T10219 39k / 26,
++    # T13129 50k / 14, T10513 natural fibres, T10389 crystallization 26k / 9.
+     "use_ntrs": _b("AGENT_USE_NTRS", True),   # NASA NTRS: free JSON API, direct PDFs, no key
++    "use_openalex_topics": _b("AGENT_USE_OPENALEX_TOPICS", True),
++    "openalex_topic_names": os.environ.get(
++        "AGENT_OPENALEX_TOPICS",
++        "T11664 Fiber-reinforced polymer composites; "
++        "T10219 Mechanical Behavior of Composites; "
++        "T13129 Material Properties and Applications; "
++        "T10513 Natural Fiber Reinforced Composites"),
++    "openalex_topics_per_cycle": _i("AGENT_OPENALEX_TOPICS_PER_CYCLE", 2),
++    "openalex_topic_page": _i("AGENT_OPENALEX_TOPIC_PAGE", 50),
++    # Manufacturer datasheet seed pages (pdf_crawler.DEFAULT_SEED_URLS unless
++    # overridden): each seed is re-crawled at most every datasheet_hours,
++    # at most datasheet_seeds_per_cycle seeds per cycle.
++    "use_datasheets": _b("AGENT_USE_DATASHEETS", True),
++    "datasheet_seed_urls": os.environ.get("AGENT_DATASHEET_SEEDS", ""),
++    "datasheet_hours": _f("AGENT_DATASHEET_HOURS", 24.0),
++    "datasheet_seeds_per_cycle": _i("AGENT_DATASHEET_SEEDS_PER_CYCLE", 2),
+     "expand_queries": False,         # let Gemini propose new queries when yields drop
+     "min_relevance_score": 4,        # pdf_crawler.MIN_SCORE
++    # Gate relief for records without an abstract (title-only scoring).
++    "no_abstract_relief": _i("AGENT_NO_ABSTRACT_RELIEF", 2),
+     # A cycle keeps harvesting (next frontier slice, expanding via Gemini
+     # when it runs dry) until min_new_pdfs_per_cycle papers have downloaded
+     # or this many discover→dedupe→download rounds have run.
+     "max_rounds_per_cycle": _i("AGENT_MAX_ROUNDS", 5),
+-    "min_new_pdfs_per_cycle": _i("AGENT_MIN_PDFS", 3),
++    # Target: 10 (was 3). Below the target the cycle keeps taking frontier
++    # slices; at the cap it stops regardless. With the frontier rotating
++    # (28 Sep) each extra round is 4 more queries × all lanes, so this is the
++    # main throughput knob together with max_new_pdfs_per_cycle.
++    "min_new_pdfs_per_cycle": _i("AGENT_MIN_PDFS", 10),
++    # PDFs ingested concurrently within a cycle (28 Sep). Gemini calls are
++    # latency-bound, so 3 workers ingest a 25-PDF cycle in a third of the
++    # time; each worker holds its own Postgres connection. 1 = sequential.
++    "ingest_workers": _i("AGENT_INGEST_WORKERS", 3),
+     # Figure & graph mining (figures.py, in-cycle). Figure rows are always
+     # quarantined: origin='figure', status='figure_estimate', never published
+     # until a human promotes them in the Review Queue.
+@@ -75,9 +112,15 @@ DEFAULTS = {
+ 
+ STATE_KEYS = list(DEFAULTS)
+ 
++# Query frontier seeding at boot (idempotent): the 8 builtin intents plus the
++# materials × reinforcement × property grid in agent/query_grid.py.
++SEED_QUERY_GRID = _b("AGENT_SEED_QUERY_GRID", True)
++
+ # Safety rails (not runtime-tunable).
+ HARD_MAX_PDFS_PER_CYCLE = _i("AGENT_HARD_MAX_PDFS", 25)
+ HARD_MAX_FIGURES_PER_PDF = _i("AGENT_HARD_MAX_FIGURES", 20)
++HARD_MAX_INGEST_WORKERS = _i("AGENT_HARD_MAX_INGEST_WORKERS", 6)
++INGEST_WORKERS_DEFAULT = DEFAULTS["ingest_workers"]
+ # Additive material-schema migration at boot (adds the hardening columns,
+ # origin/figure_id, the origin-aware dedup index and the figures table to the
+ # CONNECTED database). aim_agent is the agent's own DB, so this is on by
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index a0cdbfd..2d6a2da 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -6,12 +6,16 @@ One *cycle* is a run of the agent graph:
+ 
+   plan      pick the next N queries from the frontier (LRU rotation), load config
+   harvest   rounds of discover → dedupe → download until a paper is found:
+-              discover  OpenAlex / arXiv / NTRS (/ Semantic Scholar) per query
++              discover  OpenAlex / arXiv / Semantic Scholar (bulk) / NTRS
++                        per query, plus one page of the OpenAlex topic
++                        walk in round 1
+               dedupe    drop candidates whose DOI/URL was already seen
+               download  validated PDF download with fallback URL chain
++                        (repository copies first, landing-page PDF last)
+             a dry round advances to the next frontier slice (expanding the
+             frontier via Gemini when it runs out), bounded by
+-            cfg max_rounds_per_cycle
++            cfg max_rounds_per_cycle; then a datasheet round crawls any
++            manufacturer seed page that is due
+   ingest    extraction.py → grounding → unit norm → status → Postgres
+             (batch_ingest.process_pdf with the pg_mirror backend — the same
+             tables the MaterialsDatabase Space reads); PDFs an earlier cycle
+@@ -20,6 +24,9 @@ One *cycle* is a run of the agent graph:
+             what rotates the frontier), persist run metrics, expand queries
+             if the cycle stayed dry
+ 
++A source that answers "daily budget exhausted" (OpenAlex since 2026) is
++closed by pdf_crawler until its reset time and skipped by every node.
++
+ The graph is a LangGraph ``StateGraph`` when langgraph is installed (it is in
+ requirements.txt) and transparently degrades to a plain sequential runner when
+ not — the node functions are identical either way.
+@@ -30,6 +37,7 @@ ephemeral by design.
+ from __future__ import annotations
+ 
+ import logging
++import re
+ import threading
+ import time
+ import traceback
+@@ -101,13 +109,28 @@ LANE_HOSTS = {
+ }
+ 
+ 
++def _note_source_closed(conn, state: AgentState, label: str, reason: str) -> None:
++    """One warn event per cycle per closed source (not per query, not per
++    round, not per lane that shares the host): the reason is recorded on the
++    lane's per-source stats (persisted as agent_runs.sources)."""
++    stats = _source_stats(state, label)
++    if stats.get("closed"):
++        return
++    stats["closed"] = reason
++    agdb.log_event(conn, f"{label} skipped this cycle: source closed, {reason}",
++                   level="warn", node="discover", run_id=state["run_id"])
++
++
+ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+     cfg = state["cfg"]
+     m = state["metrics"]
+     per_query = int(cfg["max_per_query"])
+     min_score = int(cfg.get("min_relevance_score", pdf_crawler.MIN_SCORE))
++    pdf_crawler.NO_ABSTRACT_RELIEF = int(cfg.get("no_abstract_relief", pdf_crawler.NO_ABSTRACT_RELIEF))
+     candidates: list = []
+     rejected = 0
++    per_source: dict[str, int] = {}
++    failed_once: set[str] = set()
+     for _qid, query in queries:
+         # (lane name, searcher): the name keys agent_runs.sources, so it must
+         # not depend on the function object (tests swap the searchers in).
+@@ -125,33 +148,121 @@ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+             closed = (pdf_crawler.source_closed(LANE_HOSTS.get(src, ""))
+                       if hasattr(pdf_crawler, "source_closed") else None)
+             if closed:
+-                if not stats.get("closed"):
+-                    stats["closed"] = closed
+-                    agdb.log_event(conn, f"{src} skipped this cycle: source closed, {closed}",
+-                                   level="warn", node="discover", run_id=state["run_id"])
++                _note_source_closed(conn, state, src, closed)
+                 continue
+             try:
+                 for cand in search(query, per_query):
+                     stats["candidates"] += 1
+                     score = pdf_crawler.relevance_score(
+                         f"{cand.title} {cand.abstract}")
+-                    if score < min_score:
++                    if score < pdf_crawler.effective_min_score(min_score, cand.abstract):
+                         rejected += 1
+                         continue
+                     stats["relevant"] += 1
+                     candidates.append(cand)
++                    per_source[src] = per_source.get(src, 0) + 1
+             except Exception as exc:  # network / API failure → log, move on
+                 stats["errors"] += 1
+-                agdb.log_event(conn, f"{search.__name__}({query!r}) failed: {exc}",
+-                               level="warn", node="discover", run_id=state["run_id"])
++                key = f"{src}:{type(exc).__name__}"
++                if key not in failed_once:          # once per source+error per round
++                    failed_once.add(key)
++                    agdb.log_event(conn, f"{search.__name__}({query!r}) failed: {exc}",
++                                   level="warn", node="discover", run_id=state["run_id"])
+     m["relevance_rejected"] = m.get("relevance_rejected", 0) + rejected
++    breakdown = ", ".join(f"{k} {v}" for k, v in sorted(per_source.items()))
+     agdb.log_event(conn, f"round {rnd}: {len(candidates)} relevant candidates "
+                          f"discovered from {len(queries)} queries "
+-                         f"({rejected} below the relevance gate)",
++                         f"({rejected} below the relevance gate"
++                         + (f"; {breakdown}" if breakdown else "") + ")",
+                    node="discover", run_id=state["run_id"])
+     return candidates
+ 
+ 
++def _split_list(raw) -> list[str]:
++    """Config lists arrive as a list or as a ';' / ',' / newline-separated string."""
++    if isinstance(raw, (list, tuple)):
++        return [str(x).strip() for x in raw if str(x).strip()]
++    return [s.strip() for s in re.split(r"[;,\n]+", str(raw or "")) if s.strip()]
++
++
++def _discover_topics(conn, state: AgentState, cfg: dict) -> list:
++    """OpenAlex topic walk: the next page of OA works in each configured
++    topic (1-credit filter calls). Cursors persist in agent_state so every
++    cycle walks a little deeper; an exhausted topic is parked until reset."""
++    if not cfg.get("use_openalex_topics", False) or not cfg.get("use_openalex", True):
++        return []
++    host = pdf_crawler.OPENALEX_HOST
++    reason = pdf_crawler.source_closed(host)
++    if reason:
++        _note_source_closed(conn, state, "openalex", reason)
++        return []
++    entries = _split_list(cfg.get("openalex_topic_names", ""))
++    if not entries:
++        return []
++    # "T11664 Fiber-reinforced polymer composites" → id + label; a bare name
++    # (no T-id) is resolved through /topics?search= at most once a day.
++    topics: list[dict] = []
++    unresolved: list[str] = []
++    for e in entries:
++        m = re.match(r"^(T\d+)\s*(.*)$", e)
++        if m:
++            topics.append({"id": m.group(1), "display_name": m.group(2).strip() or m.group(1),
++                           "query": e})
++        else:
++            unresolved.append(e)
++    if unresolved:
++        cached = agdb.get_state(conn, "openalex_topics", None)
++        cached = cached if isinstance(cached, list) else []
++        hit = [t for t in cached if t.get("query") in unresolved]
++        missing = [n for n in unresolved if n not in {t.get("query") for t in hit}]
++        last = float(agdb.get_state(conn, "openalex_topics_resolved_at", 0) or 0)
++        if missing and time.time() - last >= 86400:
++            try:
++                fresh = pdf_crawler.resolve_openalex_topics(missing)
++            except Exception as exc:
++                fresh = []
++                agdb.log_event(conn, f"topic resolution failed: {exc}", level="warn",
++                               node="discover", run_id=state["run_id"])
++            agdb.set_state(conn, "openalex_topics_resolved_at", time.time())
++            if fresh:
++                hit += fresh
++                agdb.set_state(conn, "openalex_topics", hit)
++                agdb.log_event(conn, "OpenAlex topics resolved: "
++                               + "; ".join(f"{t['id']} {t.get('display_name')}" for t in fresh),
++                               node="discover", run_id=state["run_id"])
++        topics += hit
++    if not topics:
++        return []
++    min_score = int(cfg.get("min_relevance_score", pdf_crawler.MIN_SCORE))
++    per_page = int(cfg.get("openalex_topic_page", 50))
++    n_topics = max(1, int(cfg.get("openalex_topics_per_cycle", 2)))
++    # Round-robin: the least recently walked topics first.
++    walked = agdb.get_state(conn, "openalex_topic_walked", {}) or {}
++    order = sorted(topics, key=lambda t: float(walked.get(t["id"], 0)))
++    out: list = []
++    for t in order[:n_topics]:
++        tid = t["id"]
++        cursor = agdb.get_state(conn, f"openalex_topic_cursor:{tid}", "*") or "*"
++        if cursor == "done":
++            continue
++        cands, nxt = pdf_crawler.list_openalex_topic(
++            tid, per_page, cursor, min_score, query=f"topic:{t.get('display_name') or tid}")
++        walked[tid] = time.time()
++        agdb.set_state(conn, "openalex_topic_walked", walked)
++        if not cands and nxt == cursor:          # call failed (closed/unreachable)
++            reason = pdf_crawler.source_closed(host)
++            if reason:
++                _note_source_closed(conn, state, "openalex", reason)
++            break
++        agdb.set_state(conn, f"openalex_topic_cursor:{tid}", nxt or "done")
++        agdb.log_event(conn, f"topic walk {t.get('display_name') or tid}: "
++                             f"{len(cands)} relevant works on this page"
++                             + ("" if nxt else " (topic exhausted)"),
++                       node="discover", run_id=state["run_id"])
++        out.extend(cands)
++    return out
++
++
+ def _dedupe_round(conn, state: AgentState, candidates: list,
+                   seen_keys: set, rnd: int) -> tuple[list, int]:
+     """DOI-first dedupe against the durable registry, before any download.
+@@ -177,8 +288,9 @@ def _dedupe_round(conn, state: AgentState, candidates: list,
+ 
+ 
+ def _download_round(conn, state: AgentState, fresh: list, crawler_state,
+-                    downloads: list, cap: int, rnd: int) -> int:
+-    """Attempt every fresh candidate (up to cap); returns URL-registry skips."""
++                    downloads: list, cap: int, rnd) -> int:
++    """Attempt every fresh candidate (up to cap); returns URL-registry skips.
++    `rnd` is the round number, or a label such as "datasheet"."""
+     url_final, url_failed = 0, 0
+     saved_before = len(downloads)
+     for cand in fresh:
+@@ -237,13 +349,64 @@ def _expand_frontier(conn, state: AgentState, cfg: dict, n: int = 5) -> int:
+         return 0
+ 
+ 
++def _datasheet_round(conn, state: AgentState, cfg: dict, crawler_state,
++                     seen_keys: set, downloads: list, cap: int) -> int:
++    """Crawl the manufacturer datasheet seed pages that are due.
++
++    Each seed is revisited at most every cfg datasheet_hours, at most
++    cfg datasheet_seeds_per_cycle seeds per cycle (a seed crawl is 15-60 s
++    of polite fetching). Datasheets carry no DOI, so dedupe is by URL.
++    Returns the number of PDFs saved by this round.
++    """
++    if not cfg.get("use_datasheets", False) or len(downloads) >= cap:
++        return 0
++    seeds = _split_list(cfg.get("datasheet_seed_urls", "")) or list(pdf_crawler.DEFAULT_SEED_URLS)
++    if not seeds:
++        return 0
++    every_s = max(1.0, float(cfg.get("datasheet_hours", 24))) * 3600.0
++    per_cycle = max(1, int(cfg.get("datasheet_seeds_per_cycle", 2)))
++    sched = agdb.get_state(conn, "datasheet_seeds", {}) or {}
++    now = time.time()
++    due = sorted((s for s in seeds if now - float((sched.get(s) or {}).get("last", 0)) >= every_s),
++                 key=lambda s: float((sched.get(s) or {}).get("last", 0)))[:per_cycle]
++    saved_total = 0
++    for seed in due:
++        try:
++            cands = list(pdf_crawler.crawl_datasheet_seed(seed))
++        except Exception as exc:
++            agdb.log_event(conn, f"datasheet seed {seed} failed: {exc}",
++                           level="warn", node="discover", run_id=state["run_id"])
++            cands = []
++        fresh = []
++        for cand in cands:
++            key = cand.pdf_url
++            if key in seen_keys or key in crawler_state.seen_urls:
++                continue
++            seen_keys.add(key)
++            fresh.append(cand)
++        before = len(downloads)
++        _download_round(conn, state, fresh, crawler_state, downloads, cap, "datasheet")
++        saved = len(downloads) - before
++        saved_total += saved
++        sched[seed] = {"last": now, "links": len(cands), "fresh": len(fresh), "saved": saved}
++        agdb.set_state(conn, "datasheet_seeds", sched)
++        agdb.log_event(conn, f"datasheet seed {seed}: {len(cands)} PDF links, "
++                             f"{len(fresh)} fresh, {saved} saved",
++                       node="discover", run_id=state["run_id"])
++        if len(downloads) >= cap:
++            break
++    return saved_total
++
++
+ def node_harvest(state: AgentState) -> AgentState:
+     """discover → dedupe → download, in rounds, until enough papers landed.
+ 
+     A round that leaves the cycle short of its target
+     (min_new_pdfs_per_cycle) advances to the next LRU slice of the query
+     frontier (expanding it via Gemini when every enabled query has been
+-    tried) and goes again, bounded by cfg max_rounds_per_cycle.
++    tried) and goes again, bounded by cfg max_rounds_per_cycle. Round 1 also
++    takes the next page of the OpenAlex topic walk; a datasheet round runs
++    after the paper rounds when a seed page is due and the cap has room.
+     """
+     cfg = state["cfg"]
+     cap = min(int(cfg["max_new_pdfs_per_cycle"]), C.HARD_MAX_PDFS_PER_CYCLE)
+@@ -267,6 +430,8 @@ def node_harvest(state: AgentState) -> AgentState:
+             rnd += 1
+             m["rounds"] = rnd
+             cands = _discover_round(conn, state, queries, rnd)
++            if rnd == 1:
++                cands += _discover_topics(conn, state, cfg)
+             m["candidates"] += len(cands)
+             fresh, skipped = _dedupe_round(conn, state, cands, seen_keys, rnd)
+             m["skipped_doi"] += skipped
+@@ -282,6 +447,8 @@ def node_harvest(state: AgentState) -> AgentState:
+                                             exclude=used_ids)
+             queries_used += queries
+             used_ids |= {qid for qid, _ in queries}
++        m["datasheets"] = _datasheet_round(conn, state, cfg, crawler_state, seen_keys,
++                                           downloads, cap)
+         agdb.save_crawler_state(conn, crawler_state)
+         if not downloads:
+             agdb.log_event(conn, f"harvest dry after {rnd} round(s): no "
+@@ -383,18 +550,25 @@ def node_ingest(state: AgentState) -> AgentState:
+                                + " -- run `python pg_migrate.py --apply`",
+                                level="warn", node="ingest", run_id=state["run_id"])
+         query_rows: dict[str, int] = {}
+-        for rec in state["downloads"]:
++        workers = max(1, min(int(cfg.get("ingest_workers", C.INGEST_WORKERS_DEFAULT)),
++                             C.HARD_MAX_INGEST_WORKERS, len(state["downloads"])))
++        if workers > 1:
++            agdb.log_event(meta_conn, f"ingesting {len(state['downloads'])} PDF(s) with "
++                                      f"{workers} parallel workers",
++                           node="ingest", run_id=state["run_id"])
++        # Extraction runs in a thread pool (Gemini calls are latency-bound);
++        # every worker opens its own Postgres connection (psycopg connections
++        # are not shared across threads). All bookkeeping — counters, events,
++        # registry status, unlink — stays on this thread, in completion order.
++        for rec, result, exc in _ingest_all(state["downloads"], figure_opts, link_opts, workers):
+             pdf_path = C.PDF_DIR / rec["filename"]
+-            try:
+-                result = batch_ingest.process_pdf(pdf_path, pg, C.GEMINI_API_KEY,
+-                                                  db=pg_mirror,
+-                                                  figure_opts=figure_opts,
+-                                                  link_opts=link_opts)
+-            except Exception as exc:
++            if exc is not None:
+                 m["errors"] += 1
+                 agdb.update_ingest_status(meta_conn, rec["filename"], f"error")
++                tb = getattr(exc, "__traceback_text__", "")
+                 agdb.log_event(meta_conn,
+-                               f"ingest error {rec['filename']}: {exc}",
++                               f"ingest error {rec['filename']}: {exc}"
++                               + (f"\n{tb}" if tb else ""),
+                                level="error", node="ingest", run_id=state["run_id"])
+                 continue
+             results.append(result)
+@@ -466,6 +640,50 @@ def node_ingest(state: AgentState) -> AgentState:
+     return state
+ 
+ 
++def _ingest_one(rec: dict, figure_opts, link_opts):
++    """Worker: extract one PDF on a private Postgres connection.
++    Returns (rec, PdfResult or None, exception or None)."""
++    pdf_path = C.PDF_DIR / rec["filename"]
++    pg = None
++    try:
++        pg = pg_mirror.connect_from_env()
++        result = batch_ingest.process_pdf(pdf_path, pg, C.GEMINI_API_KEY,
++                                          db=pg_mirror,
++                                          figure_opts=figure_opts,
++                                          link_opts=link_opts)
++        return rec, result, None
++    except Exception as exc:
++        # Keep the traceback on the exception for the event log: an ingest
++        # error's message alone ("column X does not exist") rarely says
++        # which stage raised it.
++        try:
++            exc.__traceback_text__ = traceback.format_exc(limit=6)   # type: ignore[attr-defined]
++        except Exception:
++            pass
++        return rec, None, exc
++    finally:
++        if pg is not None:
++            try:
++                pg.close()
++            except Exception:
++                pass
++
++
++def _ingest_all(downloads: list, figure_opts, link_opts, workers: int):
++    """Yield (rec, result, exc) for every download, in completion order.
++    workers == 1 keeps the old one-at-a-time behaviour (and the old
++    connection count) — the only difference is the private connection."""
++    if workers <= 1:
++        for rec in downloads:
++            yield _ingest_one(rec, figure_opts, link_opts)
++        return
++    from concurrent.futures import ThreadPoolExecutor, as_completed
++    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ingest") as pool:
++        futures = [pool.submit(_ingest_one, rec, figure_opts, link_opts) for rec in downloads]
++        for fut in as_completed(futures):
++            yield fut.result()
++
++
+ def _adopt_leftover_pdfs(state: AgentState) -> int:
+     """Add PDFs saved by an earlier cycle but never ingested (crash, missing
+     Gemini key, timeout) to this cycle's ingest list. Only files that are
+@@ -713,5 +931,12 @@ def bootstrap(seed_default_queries: bool = True) -> None:
+             log.warning("boot: orphan requeue failed: %s", exc)
+         if seed_default_queries:
+             agdb.seed_queries(conn, list(pdf_crawler.DEFAULT_QUERIES), origin="builtin")
++            if C.SEED_QUERY_GRID:
++                from agent import query_grid
++                added = agdb.seed_queries(conn, query_grid.build(), origin="grid")
++                if added:
++                    agdb.log_event(conn, f"query frontier: seeded {added} grid queries "
++                                         f"(materials × reinforcement × property/process)",
++                                   node="boot")
+     finally:
+         conn.close()
+diff --git a/agent/query_grid.py b/agent/query_grid.py
+new file mode 100644
+index 0000000..6434476
+--- /dev/null
++++ b/agent/query_grid.py
+@@ -0,0 +1,122 @@
++"""Deterministic query frontier for the agent: materials × reinforcement ×
++property/process, curated rather than a full cross product.
++
++Why: the Sep 8 2026 funnel showed cycles that re-ran already-used queries
++downloading 0.7 % of their fresh candidates vs 13 % for cycles on new
++queries. Eight builtin intents plus Gemini's ~5 expansions per dry cycle
++kept the frontier tiny; this module gives it a few hundred distinct,
++domain-specific intents up front. Seeded once at boot (idempotent —
++agent_queries.query is UNIQUE) with origin='grid', so the LRU rotation
++(`last_used_at NULLS FIRST`) works through them before revisiting anything.
++
++Keep it deterministic: `build()` must return the same list on every boot so
++the seed is a no-op after the first one.
++"""
++from __future__ import annotations
++
++# Matrix polymers as they appear in titles/abstracts. Each entry: (search
++# token, human phrase) — the phrase is what goes into the query.
++MATRICES = [
++    ("PEEK", "PEEK"),
++    ("PEKK", "PEKK"),
++    ("PAEK", "polyaryletherketone"),
++    ("PPS", "PPS polyphenylene sulfide"),
++    ("PEI", "PEI polyetherimide"),
++    ("PA6", "polyamide 6"),
++    ("PA66", "polyamide 66"),
++    ("PA12", "polyamide 12"),
++    ("PP", "polypropylene"),
++    ("PC", "polycarbonate"),
++    ("PET", "PET polyester"),
++    ("TPU", "thermoplastic polyurethane"),
++    ("LCP", "liquid crystal polymer"),
++    ("PPA", "polyphthalamide"),
++    ("PSU", "polysulfone"),
++    ("PLA", "polylactic acid"),
++]
++
++REINFORCEMENTS = [
++    "carbon fiber", "glass fiber", "aramid fiber", "basalt fiber",
++    "natural fiber", "flax fiber", "short fiber", "long fiber",
++    "continuous fiber", "woven fabric", "unidirectional tape",
++]
++
++# Properties and processes that carry the numbers the database stores.
++PROPERTIES = [
++    "tensile properties", "flexural properties", "impact strength",
++    "fatigue behavior", "creep behavior", "interlaminar shear strength",
++    "fracture toughness", "compressive strength", "thermal conductivity",
++    "glass transition crystallinity", "coefficient of thermal expansion",
++    "void content mechanical properties", "moisture absorption properties",
++    "fiber matrix interface", "dielectric properties",
++]
++
++PROCESSES = [
++    "automated fiber placement", "in-situ consolidation", "thermoforming",
++    "compression molding", "injection molding", "overmolding",
++    "induction welding", "ultrasonic welding", "resistance welding",
++    "fused filament fabrication", "additive manufacturing",
++    "organosheet", "prepreg consolidation", "recycling mechanical properties",
++    "annealing crystallinity",
++]
++
++# Matrix families that dominate the composites literature get the full
++# property list; the rest get a compact core so the grid stays a few hundred
++# intents rather than thousands of near-duplicates.
++CORE_MATRICES = {"PEEK", "PEKK", "PPS", "PEI", "PA6", "PA66", "PP", "PA12"}
++CORE_REINFORCEMENTS = ["carbon fiber", "glass fiber"]
++CORE_PROPERTIES = ["tensile properties", "flexural properties", "fatigue behavior",
++                   "interlaminar shear strength", "thermal conductivity",
++                   "glass transition crystallinity"]
++CORE_PROCESSES = ["automated fiber placement", "thermoforming", "injection molding",
++                  "induction welding", "fused filament fabrication"]
++
++GENERIC = (
++    [f"thermoplastic composite {p}" for p in PROPERTIES]
++    + [f"thermoplastic composite {p}" for p in PROCESSES]
++    + [f"carbon fiber reinforced thermoplastic {p}" for p in PROPERTIES]
++    + [f"glass fiber reinforced thermoplastic {p}" for p in PROPERTIES]
++    + [f"{r} reinforced thermoplastic composite properties" for r in REINFORCEMENTS]
++    + [
++        "thermoplastic composite datasheet mechanical properties",
++        "thermoplastic prepreg tape mechanical properties",
++        "long fiber thermoplastic LFT mechanical properties",
++        "glass mat thermoplastic GMT mechanical properties",
++        "hybrid thermoplastic composite laminate properties",
++        "thermoplastic composite sandwich panel properties",
++        "recycled carbon fiber thermoplastic composite properties",
++        "self-reinforced polypropylene composite properties",
++    ]
++)
++
++
++def build() -> list[str]:
++    """The grid, deterministic and de-duplicated, ~250 intents."""
++    out: list[str] = []
++
++    def add(q: str) -> None:
++        q = " ".join(q.split())
++        if q and q not in out:
++            out.append(q)
++
++    for g in GENERIC:
++        add(g)
++    for tok, phrase in MATRICES:
++        core = tok in CORE_MATRICES
++        reinfs = REINFORCEMENTS[:4] if core else CORE_REINFORCEMENTS
++        props = PROPERTIES if core else CORE_PROPERTIES
++        procs = PROCESSES if core else CORE_PROCESSES
++        for r in reinfs:
++            add(f"{r} {phrase} composite mechanical properties")
++        for p in props:
++            add(f"{phrase} composite {p}")
++        for pr in procs:
++            add(f"{phrase} composite {pr}")
++    return out
++
++
++if __name__ == "__main__":
++    qs = build()
++    print(len(qs), "queries")
++    for q in qs:
++        print(q)
+diff --git a/page_files/Run_Control.py b/page_files/Run_Control.py
+index c17271a..8157d53 100644
+--- a/page_files/Run_Control.py
++++ b/page_files/Run_Control.py
+@@ -112,15 +112,40 @@ with row2_left:
+                                        int(cfg.get("max_new_pdfs_per_cycle", 5)),
+                                        disabled=not admin, key="rc_max_pdfs")
+         with b2:
+-            per_query = st.number_input("Max results per query/source", 1, 15,
+-                                        int(cfg.get("max_per_query", 4)),
+-                                        disabled=not admin, key="rc_per_query")
++            per_query = st.number_input("Max results per query/source", 1, 50,
++                                        int(cfg.get("max_per_query", 12)),
++                                        disabled=not admin, key="rc_per_query",
++                                        help="Relevant candidates taken per query from each "
++                                             "source. OpenAlex/S2 calls cost the same at 200 "
++                                             "rows as at 20, so this is a download-effort knob, "
++                                             "not an API-cost knob.")
+         with b3:
+             n_queries = st.number_input("Queries per cycle", 1, 10,
+                                         int(cfg.get("queries_per_cycle", 3)),
+                                         disabled=not admin, key="rc_n_queries")
++        b4, b5, b6 = st.columns(3, vertical_alignment="bottom")
++        with b4:
++            target_pdfs = st.number_input("Target new PDFs per cycle", 1, 25,
++                                          int(cfg.get("min_new_pdfs_per_cycle", 10)),
++                                          disabled=not admin, key="rc_target_pdfs",
++                                          help="Below this the cycle keeps taking the next "
++                                               "frontier slice (up to Max rounds); at the cap "
++                                               "above it stops regardless. Each extra round is "
++                                               "one more search per query per lane.")
++        with b5:
++            max_rounds = st.number_input("Max rounds per cycle", 1, 10,
++                                         int(cfg.get("max_rounds_per_cycle", 5)),
++                                         disabled=not admin, key="rc_max_rounds")
++        with b6:
++            workers = st.number_input("Ingest workers", 1, C.HARD_MAX_INGEST_WORKERS,
++                                      int(cfg.get("ingest_workers", 3)),
++                                      disabled=not admin, key="rc_workers",
++                                      help="PDFs extracted concurrently (Gemini calls are "
++                                           "latency-bound). Each worker holds one Postgres "
++                                           "connection; 1 = one PDF at a time.")
+         st.caption("Each cycle picks this many queries, asks every enabled source for at most "
+-                   "this many results each, and downloads at most this many new PDFs.")
++                   "this many results each, downloads at most this many new PDFs, and "
++                   "extracts them with this many parallel workers.")
+ 
+ # --- sources & behavior -----------------------------------------------------
+ with row1_right:
+@@ -130,9 +155,12 @@ with row1_right:
+                              disabled=not admin, key="rc_use_openalex")
+         use_ax = st.checkbox("arXiv", value=bool(cfg.get("use_arxiv", True)),
+                              disabled=not admin, key="rc_use_arxiv")
+-        use_s2 = st.checkbox("Semantic Scholar", value=bool(cfg.get("use_semantic_scholar", False)),
++        use_s2 = st.checkbox("Semantic Scholar (bulk, OA-PDF only)",
++                             value=bool(cfg.get("use_semantic_scholar", False)),
+                              disabled=not admin,
+-                             help="Free tier rate-limits hard; set an S2_API_KEY secret first.",
++                             help="One bulk call per query returns up to 1,000 papers that "
++                                  "have an open-access PDF. Works without a key on a shared "
++                                  "rate bucket; an S2_API_KEY secret gives a dedicated quota.",
+                              key="rc_use_s2")
+         use_ntrs = st.checkbox("NASA NTRS", value=bool(cfg.get("use_ntrs", True)),
+                                disabled=not admin,
+@@ -140,12 +168,26 @@ with row1_right:
+                                     "no rate limit, direct PDF links (Langley thermoplastic "
+                                     "composite reports). Slide decks are skipped.",
+                                key="rc_use_ntrs")
++        use_topics = st.checkbox("OpenAlex topic walk",
++                                 value=bool(cfg.get("use_openalex_topics", True)),
++                                 disabled=not admin,
++                                 help="Each cycle also takes the next page of open-access works "
++                                      "in the configured OpenAlex topics (a 1-credit filter call "
++                                      "per topic vs 10 credits per full-text search).",
++                                 key="rc_use_topics")
++        use_ds = st.checkbox("Manufacturer datasheets",
++                             value=bool(cfg.get("use_datasheets", True)),
++                             disabled=not admin,
++                             help="Crawl the datasheet seed pages (Victrex, Hexcel, Toray, RTP, …) "
++                                  "for new PDFs; each seed is revisited at most once a day.",
++                             key="rc_use_datasheets")
+         expand = st.checkbox("Gemini query expansion", value=bool(cfg.get("expand_queries", False)),
+                              disabled=not admin,
+                              help="When a cycle finds nothing new, ask Gemini for fresh search intents.",
+                              key="rc_expand")
+         st.caption("Discovery sources for each cycle; query expansion only kicks in "
+-                   "when a cycle yields nothing new.")
++                   "when a cycle yields nothing new. A source that answers 'budget "
++                   "exhausted' is skipped until its reset time (see Runs & Logs).")
+ 
+ # --- figure mining ----------------------------------------------------------
+ with st.container(border=True):
+@@ -191,9 +233,12 @@ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                 "autonomy": autonomy, "interval_hours": float(interval),
+                 "max_new_pdfs_per_cycle": int(max_pdfs),
+                 "max_per_query": int(per_query), "queries_per_cycle": int(n_queries),
++                "min_new_pdfs_per_cycle": int(target_pdfs),
++                "max_rounds_per_cycle": int(max_rounds), "ingest_workers": int(workers),
+                 "use_openalex": use_oa, "use_arxiv": use_ax,
+                 "use_semantic_scholar": use_s2, "use_ntrs": use_ntrs,
+                 "expand_queries": expand,
++                "use_openalex_topics": use_topics, "use_datasheets": use_ds,
+                 "figures_enabled": figures_on, "figure_mining": figure_mine,
+                 "max_figures_per_pdf": int(max_figs),
+                 "link_figures": link_on,
+diff --git a/pdf_crawler.py b/pdf_crawler.py
+index eadddbc..fa4ece5 100644
+--- a/pdf_crawler.py
++++ b/pdf_crawler.py
+@@ -5,9 +5,13 @@ of the project report).
+ 
+ Finds and downloads PDFs about thermoplastic composites from:
+ 
+-  1. OpenAlex          — open-access papers (no API key)
+-  2. Semantic Scholar  — open-access papers (no API key, free tier)
+-  3. arXiv             — preprints (no API key)
++  1. OpenAlex          — open-access papers; full-text search per query plus
++                         a 1-credit topic walk (set OPENALEX_API_KEY: since
++                         2026 OpenAlex bills per call, anonymous = $0.10/day
++                         per IP, free key = $1/day)
++  2. Semantic Scholar  — bulk search, up to 1,000 OA-PDF papers per call
++                         (no key needed; S2_API_KEY gives a dedicated quota)
++  3. arXiv             — preprints (no API key), ANDed-term queries
+   4. Unpaywall         — OA-PDF fallback for DOIs OpenAlex has no PDF for
+   5. Datasheets        — best-effort depth-1 crawl of manufacturer seed pages,
+                          harvesting links to .pdf files (respects robots.txt)
+@@ -106,6 +110,11 @@ MIN_SCORE = 4
+ # Live-checked 2026-08-15 with this crawler's User-Agent (status / ~PDF links
+ # on the page): victrex 200/228, hexcel 200/138, toraytac 200/39,
+ # avient advanced-composites 200/7, ensinger 200/1 (JS-rendered finder).
++# Re-checked 2026-09-17 through crawl_datasheet_seed (PDF links yielded):
++# victrex 40 (cap), hexcel 40 (cap), toraytac 28, avient 17, ensinger 2,
++# rtpcompany 34 (new), plasticomp 17 (new, long-fibre thermoplastics).
++# Checked and dropped (0 links, JS-rendered finders): lati, lanxess/Tepex,
++# teijincarbon, celanese, evonik healthcare, domochemicals, mcam.
+ # Dropped: solvay.com composites (404 — the business moved to syensqo.com,
+ # which answers 406 to non-browser clients, so it can't be seeded here).
+ DEFAULT_SEED_URLS = [
+@@ -114,6 +123,8 @@ DEFAULT_SEED_URLS = [
+     "https://www.toraytac.com/products/thermoplastic",
+     "https://www.avient.com/advanced-composites",
+     "https://www.ensingerplastics.com/en/plastic-material-selection",
++    "https://www.rtpcompany.com/products/product-guide/",
++    "https://www.plasticomp.com/",
+ ]
+ 
+ MAX_PDF_BYTES = 40 * 1024 * 1024     # skip anything larger than 40 MB
+@@ -134,12 +145,49 @@ BACKOFF_BASE = 2.0                    # seconds; exponential per attempt
+ # stuck cycles all sat in exactly this sleep).
+ MAX_RETRY_AFTER_S = 300.0
+ 
++# Per-host circuit breaker. A 429 whose Retry-After exceeds the cap (OpenAlex
++# answers "Insufficient budget … Resets at midnight UTC" with Retry-After ≈
++# seconds-to-midnight once the daily credit budget is spent) is not a
++# transient blip: retrying it MAX_RETRIES times at the capped sleep burned
++# 15 min per search call and 60 min per round in Sep 2026, which is exactly
++# the watchdog budget. Instead the host is closed until the server's reset
++# time and every call to it returns None immediately; the orchestrator logs
++# one event per round per closed source. Closure is per process (a container
++# restart re-probes), bounded by MAX_SOURCE_CLOSE_S.
++
++# OpenAlex bills per call since 2026 (anonymous $0.10/day per IP, free
++# account key $1/day). Set OPENALEX_API_KEY (Space secret) — without it the
++# Space shares the anonymous budget of every other tenant on its egress IP.
++OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
++# Prefer gold/hybrid (publisher OA with a licence) and green (repository
++# copies) over "bronze" (free-to-read publisher pages that are JS-gated and
++# 403 scripted downloads). Empty string = any is_oa:true work.
++OPENALEX_OA_STATUS = os.environ.get("OPENALEX_OA_STATUS", "gold|hybrid|green")
++OPENALEX_MAX_PER_PAGE = 200          # API maximum; price is per call, not per row
++
++# Relevance gate relief when a record has no abstract: OpenAlex lacks the
++# abstract for a large share of works, and MIN_SCORE=4 on a title alone
++# rejects e.g. "Fatigue of carbon/PEEK laminates" (score 5) but also
++# "Consolidation quality of AFP-made thermoplastic parts" (score 3).
++NO_ABSTRACT_RELIEF = 2
++
++# Hosts that never 403 a scripted client and hold the author/publisher copy
++# — ranked ahead of publisher URLs when a work has several OA locations.
++REPOSITORY_HOST_HINTS = (
++    "arxiv.org", "ncbi.nlm.nih.gov", "europepmc.org", "zenodo.org",
++    "hal.science", "hal.archives-ouvertes.fr", "osti.gov", "ntrs.nasa.gov",
++    "core.ac.uk", "semanticscholar.org", "researchgate.net", "ssrn.com",
++    "dspace", "eprints", "repository", "handle.net", "scholar", "digitalcommons",
++    "udspace.udel.edu", "escholarship.org", "pure.", "research-", "openaccess",
++)
++
+ # URL pre-filter for *academic* candidates (idea from InDesDatabaseTool
+ # agentic branch, Downloader.is_likely_paper_pdf): skip obvious non-papers
+ # before spending a download on them.
+ JUNK_URL_PATTERNS = (
+     "syllabus", "application", "template", "newsletter",
+     "handbook", "slide", "presentation", "poster", "cv.pdf", "resume",
++    "/toc/", "_toc.pdf", "/toc.pdf",      # library tables-of-contents (gbv.de)
+ )
+ 
+ 
+@@ -162,6 +210,10 @@ class Candidate:
+     # publisher-hosted primary (MDPI/Elsevier/SAGE/...) 403s any scripted
+     # client from any IP, while the repository copy downloads fine.
+     alt_urls: list = field(default_factory=list)
++    # Landing page of the best OA location. Last-resort fallback in
++    # download_pdf(): the page's <meta name="citation_pdf_url"> is how
++    # Unpaywall and Google Scholar locate PDFs that no API lists directly.
++    landing_url: str = ""
+ 
+ 
+ # A URL whose download failed for a *transient* reason (5xx, timeout, momentary
+@@ -250,13 +302,8 @@ def _retry_after(r: requests.Response) -> Optional[float]:
+     The HTTP-date form is not parsed; callers fall back to exponential
+     backoff when this returns None.
+     """
+-    val = r.headers.get("Retry-After")
+-    if not val:
+-        return None
+-    try:
+-        return max(0.0, min(float(val), MAX_RETRY_AFTER_S))
+-    except ValueError:
+-        return None
++    raw = _raw_retry_after(r)
++    return None if raw is None else min(raw, MAX_RETRY_AFTER_S)
+ 
+ 
+ def _raw_retry_after(r: requests.Response) -> Optional[float]:
+@@ -333,6 +380,15 @@ def _budget_refusal(r: requests.Response) -> Optional[tuple[float, str]]:
+         secs = raw if raw is not None else 3600.0
+         why = (f"429 budget refusal: retry-after {secs / 3600.0:.1f} h"
+                + (", remaining 0" if remaining == "0" else ""))
++        # The server's own words ("Insufficient budget ... Resets at midnight
++        # UTC") are the most useful thing the event log can carry.
++        try:
++            body = r.json() if "json" in (r.headers.get("Content-Type") or "") else {}
++        except ValueError:
++            body = {}
++        msg = (body or {}).get("message") or (body or {}).get("error") or ""
++        if msg:
++            why += f": {str(msg)[:160]}"
+         return max(60.0, secs), why
+     return None
+ 
+@@ -343,6 +399,10 @@ def http_get(url: str, **kw) -> Optional[requests.Response]:
+     Retries connection errors and 429/5xx responses up to MAX_RETRIES times,
+     honoring a Retry-After header when present. Returns None on a
+     non-retryable status or once retries are exhausted.
++
++    A 429 whose Retry-After exceeds MAX_RETRY_AFTER_S (a spent daily budget,
++    not a momentary limit) closes the host until that time instead of
++    retrying — see close_source(). A closed host returns None at once.
+     """
+     closed = source_closed(url)
+     if closed:
+@@ -398,6 +458,14 @@ def relevance_score(text: str) -> int:
+     return sum(w for k, w in MATERIAL_KEYWORDS.items() if k in t)
+ 
+ 
++def effective_min_score(min_score: int, abstract: str) -> int:
++    """Gate threshold for a record: `min_score`, relaxed by NO_ABSTRACT_RELIEF
++    (floor 1) when there is no abstract to score against."""
++    if abstract and abstract.strip():
++        return min_score
++    return max(1, min_score - NO_ABSTRACT_RELIEF)
++
++
+ def _passes_gate(title: str, abstract: str, pdf_url: str, min_score: int) -> bool:
+     """The junk-URL + relevance gate, applied INSIDE each search lane.
+ 
+@@ -408,7 +476,7 @@ def _passes_gate(title: str, abstract: str, pdf_url: str, min_score: int) -> boo
+     """
+     if looks_like_junk(pdf_url):
+         return False
+-    return relevance_score(title + " " + abstract) >= min_score
++    return relevance_score(title + " " + abstract) >= effective_min_score(min_score, abstract)
+ 
+ 
+ def slugify(title: str, maxlen: int = 70) -> str:
+@@ -420,72 +488,193 @@ def slugify(title: str, maxlen: int = 70) -> str:
+ # Source 1: OpenAlex
+ # ---------------------------------------------------------------------------
+ 
+-# A free OpenAlex account key raises the daily allowance tenfold over the
+-# anonymous one, which is keyed to the egress address a hosted Space shares
+-# with its neighbours (Space secret OPENALEX_API_KEY).
+-OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
++OPENALEX_HOST = "api.openalex.org"
++
++
++def _openalex_common_params() -> str:
++    """mailto (polite pool) + api_key (daily budget) for every OpenAlex call."""
++    q = f"&mailto={CONTACT_EMAIL}"
++    if OPENALEX_API_KEY:
++        q += f"&api_key={urllib.parse.quote(OPENALEX_API_KEY)}"
++    return q
++
++
++def _openalex_oa_filter() -> str:
++    f = "open_access.is_oa:true"
++    if OPENALEX_OA_STATUS:
++        f += f",open_access.oa_status:{OPENALEX_OA_STATUS}"
++    return f
++
++
++def _openalex_per_page(limit: int) -> int:
++    # Over-fetch for the relevance gate; the call costs the same at 200 rows.
++    return max(25, min(limit * 5, OPENALEX_MAX_PER_PAGE))
++
++
++def _openalex_abstract(work: dict) -> str:
++    """Reconstruct the abstract from OpenAlex's inverted index."""
++    inv = work.get("abstract_inverted_index")
++    if not inv:
++        return ""
++    pos: dict[int, str] = {}
++    for word, idxs in inv.items():
++        for i in idxs:
++            pos[i] = word
++    return " ".join(pos[i] for i in sorted(pos))[:2000]
++
++
++def _is_repository_location(loc: dict) -> bool:
++    src = (loc or {}).get("source") or {}
++    if (src.get("type") or "").lower() == "repository":
++        return True
++    u = ((loc or {}).get("pdf_url") or (loc or {}).get("landing_page_url") or "").lower()
++    return any(h in u for h in REPOSITORY_HOST_HINTS)
++
++
++def _rank_oa_urls(work: dict) -> tuple[list[str], str]:
++    """Order a work's OA PDF URLs repository-first; return (urls, landing_url).
++
++    Publisher-hosted PDFs (MDPI/Elsevier/SAGE/Wiley/…) 403 any scripted client
++    from any IP; the accepted/published copy in a repository (PMC, arXiv,
++    HAL, university IR) downloads fine. So: repository copies first (published
++    version before accepted), then the publisher's best_oa_location, then
++    everything else. The landing page returned is the first location's, for
++    download_pdf()'s citation_pdf_url fallback.
++    """
++    best = work.get("best_oa_location") or {}
++    locs = [best] + [l for l in (work.get("locations") or []) if l]
++    ranked: list[tuple[int, str, str]] = []
++    seen: set[str] = set()
++    for loc in locs:
++        u = (loc or {}).get("pdf_url")
++        if not u or u in seen or looks_like_junk(u):
++            continue
++        seen.add(u)
++        version = (loc.get("version") or "").lower()
++        if _is_repository_location(loc):
++            rank = 0 if version == "publishedversion" else 1
++        elif loc is best:
++            rank = 2
++        else:
++            rank = 3
++        ranked.append((rank, u, loc.get("landing_page_url") or ""))
++    ranked.sort(key=lambda t: t[0])
++    urls = [u for _, u, _ in ranked]
++    landing = next((l for _, _, l in ranked if l), "") or (best.get("landing_page_url") or "")
++    return urls, landing
++
++
++def _openalex_work_to_candidate(work: dict, query: str, min_score: int,
++                                source: str = "openalex") -> Optional[Candidate]:
++    title = work.get("display_name") or ""
++    doi = (work.get("doi") or "").replace("https://doi.org/", "")
++    abstract = _openalex_abstract(work)
++    # Gate on relevance before counting toward `limit`.
++    if relevance_score(title + " " + abstract) < effective_min_score(min_score, abstract):
++        return None
++    urls, landing = _rank_oa_urls(work)
++    if not urls and not doi:
++        return None                       # nothing to download, nothing to resolve
++    # NOTE: no Unpaywall lookup here. Discovery used to resolve
++    # missing-PDF works via the (throttled) Unpaywall API one DOI at a
++    # time, which scaled with page size and stalled whole cycles.
++    # download_pdf() already consults Unpaywall by DOI as its last
++    # resort, and only for candidates that are actually attempted.
++    return Candidate(
++        title=title, pdf_url=urls[0] if urls else "", source=source, query=query,
++        doi=doi, year=str(work.get("publication_year") or ""),
++        abstract=abstract, alt_urls=urls[1:6], landing_url=landing,
++    )
+ 
+ 
+ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
++    """Full-text search lane (10 OpenAlex credits per call)."""
+     url = (
+         "https://api.openalex.org/works"
+         f"?search={urllib.parse.quote(query)}"
+-        "&filter=open_access.is_oa:true"
+-        f"&per-page={min(limit * 5, 100)}"
+-        f"&mailto={CONTACT_EMAIL}"
+-        + (f"&api_key={urllib.parse.quote(OPENALEX_API_KEY)}" if OPENALEX_API_KEY else "")
++        f"&filter={_openalex_oa_filter()}"
++        f"&per-page={_openalex_per_page(limit)}"
++        + _openalex_common_params()
+     )
+     r = http_get(url)
+     if r is None:
+-        log.warning("OpenAlex unreachable for query %r", query)
++        log.warning("OpenAlex unreachable for query %r%s", query,
++                    f" — {source_closed(OPENALEX_HOST)}" if source_closed(OPENALEX_HOST) else "")
+         return
+     n = 0
+     for work in _json(r).get("results", []):
+         if n >= limit:
+             break
+-        title = work.get("display_name") or ""
+-        loc = work.get("best_oa_location") or {}
+-        pdf_url = loc.get("pdf_url")
+-        doi = (work.get("doi") or "").replace("https://doi.org/", "")
+-        # Reconstruct abstract from OpenAlex's inverted index for scoring.
+-        abstract = ""
+-        inv = work.get("abstract_inverted_index")
+-        if inv:
+-            pos: dict[int, str] = {}
+-            for word, idxs in inv.items():
+-                for i in idxs:
+-                    pos[i] = word
+-            abstract = " ".join(pos[i] for i in sorted(pos))[:2000]
+-        # Gate on relevance before counting toward `limit`.
+-        if relevance_score(title + " " + abstract) < min_score:
+-            continue
+-        if pdf_url and looks_like_junk(pdf_url):
++        cand = _openalex_work_to_candidate(work, query, min_score)
++        if cand is None:
+             continue
+-        # Every other OA location of the work is a fallback copy — usually a
+-        # repository (university IR, PMC) that, unlike the publisher, does
+-        # not 403 scripted downloads.
+-        alt_urls: list[str] = []
+-        for other in (work.get("locations") or []):
+-            u = (other or {}).get("pdf_url")
+-            if u and u != pdf_url and u not in alt_urls and not looks_like_junk(u):
+-                alt_urls.append(u)
+-        if not pdf_url and alt_urls:
+-            pdf_url = alt_urls.pop(0)
+-        if not pdf_url and not doi:
+-            continue                      # nothing to download, nothing to resolve
+-        # NOTE: no Unpaywall lookup here. Discovery used to resolve
+-        # missing-PDF works via the (throttled) Unpaywall API one DOI at a
+-        # time, which scaled with page size and stalled whole cycles.
+-        # download_pdf() already consults Unpaywall by DOI as its last
+-        # resort, and only for candidates that are actually attempted.
+-        yield Candidate(
+-            title=title, pdf_url=pdf_url or "", source="openalex", query=query,
+-            doi=doi, year=str(work.get("publication_year") or ""),
+-            abstract=abstract, alt_urls=alt_urls[:4],
+-        )
++        yield cand
+         n += 1
+ 
+ 
++def resolve_openalex_topics(names: Iterable[str]) -> list[dict]:
++    """Map topic display names / keywords to OpenAlex topic ids (1 credit each).
++
++    Returns [{"id": "T10521", "display_name": ..., "query": name}] for the
++    best match of each name (highest works_count among results whose
++    display_name or keywords mention every word of the name).
++    """
++    out: list[dict] = []
++    for name in names:
++        name = (name or "").strip()
++        if not name:
++            continue
++        r = http_get("https://api.openalex.org/topics"
++                     f"?search={urllib.parse.quote(name)}&per-page=25"
++                     + _openalex_common_params())
++        if r is None:
++            continue
++        words = [w for w in re.split(r"\W+", name.lower()) if len(w) > 2]
++        best, best_n = None, -1
++        for t in _json(r).get("results", []):
++            hay = " ".join([t.get("display_name") or "",
++                            " ".join(t.get("keywords") or []),
++                            t.get("description") or ""]).lower()
++            if not all(w in hay for w in words):
++                continue
++            n = int(t.get("works_count") or 0)
++            if n > best_n:
++                best, best_n = t, n
++        if best:
++            tid = (best.get("id") or "").rsplit("/", 1)[-1]
++            out.append({"id": tid, "display_name": best.get("display_name"),
++                        "query": name, "works_count": best_n})
++    return out
++
++
++def list_openalex_topic(topic_id: str, per_page: int, cursor: str = "*",
++                        min_score: int = MIN_SCORE, query: str = "",
++                        sort: str = "cited_by_count:desc") -> tuple[list[Candidate], Optional[str]]:
++    """One page of OA works in an OpenAlex topic — a pure filter call, which
++    costs 1 credit (a `search=` call costs 10). Returns (candidates,
++    next_cursor); next_cursor is None when the topic is exhausted. Persist the
++    cursor between cycles to walk the topic deeper each time.
++    """
++    url = ("https://api.openalex.org/works"
++           f"?filter={_openalex_oa_filter()},topics.id:{urllib.parse.quote(topic_id)}"
++           f"&sort={urllib.parse.quote(sort)}"
++           f"&per-page={max(25, min(per_page, OPENALEX_MAX_PER_PAGE))}"
++           f"&cursor={urllib.parse.quote(cursor or '*')}"
++           + _openalex_common_params())
++    r = http_get(url)
++    if r is None:
++        return [], cursor or "*"          # keep the cursor; retry next cycle
++    data = _json(r)
++    cands: list[Candidate] = []
++    for work in data.get("results", []):
++        cand = _openalex_work_to_candidate(work, query or f"topic:{topic_id}", min_score,
++                                           source="openalex")
++        if cand is not None:
++            cands.append(cand)
++    nxt = (data.get("meta") or {}).get("next_cursor")
++    return cands, (nxt or None)
++
++
+ def unpaywall_pdf_url(doi: str) -> Optional[str]:
+     r = http_get(f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}"
+                  f"?email={CONTACT_EMAIL}")
+@@ -497,28 +686,33 @@ def unpaywall_pdf_url(doi: str) -> Optional[str]:
+ # Source 2: Semantic Scholar (free tier, no key; ~100 req / 5 min)
+ # ---------------------------------------------------------------------------
+ 
++S2_HOST = "api.semanticscholar.org"
+ S2_API = "https://api.semanticscholar.org/graph/v1/paper/search"
++# Bulk search: up to 1,000 papers per call, filterable to papers that have an
++# open-access PDF URL (the `openAccessPdf` flag) — one call per query instead
++# of paging 100 at a time, and every hit is downloadable by construction.
++# Verified 2026-09-17: "thermoplastic composite tensile" → 1,276 OA-PDF
++# papers, 87 % with abstracts, sorted by citation count.
++S2_BULK_API = "https://api.semanticscholar.org/graph/v1/paper/search/bulk"
+ S2_FIELDS = "title,abstract,year,externalIds,openAccessPdf"
++S2_BULK_SORT = "citationCount:desc"
+ # The unauthenticated S2 endpoint shares one tiny global rate bucket and 429s
+ # almost constantly. A free key (https://www.semanticscholar.org/product/api)
+ # gives a dedicated quota; set S2_API_KEY in the env or pass --s2-api-key.
+ S2_API_KEY = os.environ.get("S2_API_KEY") or os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or ""
+ 
+-def search_semantic_scholar(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
+-    headers = {"x-api-key": S2_API_KEY} if S2_API_KEY else None
+-    r = http_get(S2_API, params={"query": query, "limit": min(limit * 5, 100),
+-                                 "fields": S2_FIELDS}, headers=headers)
+-    if r is None:
+-        log.warning("Semantic Scholar unreachable for query %r%s", query,
+-                    "" if S2_API_KEY else " (no API key — set S2_API_KEY to avoid 429s)")
+-        return
+-    n = 0
+-    for p in (_json(r).get("data") or []):
+-        if n >= limit:
+-            break
++
++def _s2_headers() -> Optional[dict]:
++    return {"x-api-key": S2_API_KEY} if S2_API_KEY else None
++
++
++def _s2_candidates(papers: Iterable[dict], query: str, min_score: int) -> list[tuple[int, Candidate]]:
++    """Gate S2 paper records; returns (relevance score, candidate) pairs."""
++    out: list[tuple[int, Candidate]] = []
++    for p in papers or []:
+         ext = p.get("externalIds") or {}
+-        if "ArXiv" in ext:
+-            continue                       # arXiv source already covers these
++        if "ArXiv" in ext and not ext.get("DOI"):
++            continue                       # arXiv lane already covers these
+         oa = p.get("openAccessPdf") or {}
+         pdf_url = oa.get("url")
+         if not pdf_url:
+@@ -527,13 +721,29 @@ def search_semantic_scholar(query: str, limit: int, min_score: int = MIN_SCORE)
+         abstract = (p.get("abstract") or "")[:2000]
+         if not _passes_gate(title, abstract, pdf_url, min_score):
+             continue
+-        yield Candidate(
++        out.append((relevance_score(title + " " + abstract), Candidate(
+             title=title, pdf_url=pdf_url,
+             source="semanticscholar", query=query,
+             doi=str(ext.get("DOI") or ""), year=str(p.get("year") or ""),
+             abstract=abstract,
+-        )
+-        n += 1
++        )))
++    return out
++
++
++def search_semantic_scholar(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
++    """Semantic Scholar bulk lane: one call → up to 1,000 papers with an OA
++    PDF; the `limit` most relevant (by our keyword score) are yielded."""
++    r = http_get(S2_BULK_API, params={"query": query, "openAccessPdf": "",
++                                      "fields": S2_FIELDS, "sort": S2_BULK_SORT},
++                 headers=_s2_headers())
++    if r is None:
++        log.warning("Semantic Scholar unreachable for query %r%s", query,
++                    "" if S2_API_KEY else " (no API key — set S2_API_KEY to avoid 429s)")
++        return
++    scored = _s2_candidates(_json(r).get("data") or [], query, min_score)
++    scored.sort(key=lambda t: -t[0])       # stable: ties keep citation order
++    for _score, cand in scored[:limit]:
++        yield cand
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -625,23 +835,92 @@ def search_ntrs(query: str, limit: int, min_score: int = MIN_SCORE,
+ 
+ ARXIV_NS = {"a": "http://www.w3.org/2005/Atom"}
+ 
+-def search_arxiv(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
+-    q = urllib.parse.quote(f'all:"{query}"' if " " in query else f"all:{query}")
+-    # Over-fetch like OpenAlex/S2 do and apply the relevance gate INSIDE the
+-    # loop (see _passes_gate) so `limit` counts relevant candidates, not raw
+-    # entries — asking for exactly `limit` left arXiv under-yielding ~3x.
+-    url = (f"https://export.arxiv.org/api/query?search_query={q}"
+-           f"&max_results={min(limit * 5, 100)}&sortBy=relevance")
++ARXIV_HOST = "export.arxiv.org"
++ARXIV_STOPWORDS = frozenset({
++    "and", "of", "the", "for", "in", "on", "with", "a", "an", "to", "by",
++    "properties", "property", "behavior", "behaviour", "study", "analysis",
++    "characterization", "characterisation", "effect", "effects", "based",
++})
++ARXIV_MAX_TERMS = 3
++# Which terms survive when an intent has more than ARXIV_MAX_TERMS words:
++# the matrix polymer beats the reinforcement beats "composite" beats the
++# property/process word. Unlisted words weigh 1.
++_ARXIV_TERM_WEIGHT = {
++    **{m: 4 for m in (
++        "peek", "pekk", "paek", "pps", "pei", "pa6", "pa66", "pa12", "pa11", "pp",
++        "pc", "pet", "tpu", "lcp", "ppa", "psu", "pla", "ultem", "nylon",
++        "polypropylene", "polyamide", "polycarbonate", "polyetherimide",
++        "polyetheretherketone", "polyphenylene", "polysulfone", "polyester",
++        "polyurethane", "polylactic", "polyaryletherketone", "thermoplastic")},
++    **{r: 3 for r in ("carbon", "glass", "aramid", "basalt", "flax", "fiber", "fibre",
++                      "fabric", "tape", "prepreg", "laminate", "organosheet",
++                      "unidirectional", "woven")},
++    "composite": 2, "composites": 2, "datasheet": 2,
++}
++_ARXIV_SPELLINGS = {"fiber": ("fiber", "fibre"), "fibre": ("fiber", "fibre")}
++
++
++def arxiv_search_query(query: str, max_terms: int = ARXIV_MAX_TERMS) -> str:
++    """Build arXiv's `search_query` from a free-text intent.
++
++    The pre-Sep-2026 lane wrapped the whole intent in quotes, i.e. an exact
++    phrase search: `all:"thermoplastic composite mechanical properties"`
++    matches 0 papers, while `all:thermoplastic AND all:composite AND
++    all:mechanical` matches 28 and `all:thermoplastic AND all:composite`
++    56 (measured 2026-09-17). So: AND the most specific terms — generic
++    words are dropped, and with more than ARXIV_MAX_TERMS terms left the
++    highest-weighted (matrix > reinforcement > composite > rest) are kept,
++    in their original order. fiber/fibre is searched as either spelling.
++    """
++    tokens = [t for t in re.split(r"[^a-z0-9/]+", query.lower()) if len(t) > 1]
++    terms = [t for t in tokens if t not in ARXIV_STOPWORDS]
++    if not terms:
++        terms = tokens or [query.strip().lower()]
++    terms = list(dict.fromkeys(terms))            # first-seen order, no dupes
++    max_terms = max(1, int(max_terms))
++    if len(terms) > max_terms:
++        ranked = sorted(terms, key=lambda t: (-_ARXIV_TERM_WEIGHT.get(t, 1), -len(t)))
++        keep = set(ranked[:max_terms])
++        terms = [t for t in terms if t in keep]
++    parts = []
++    for t in terms:
++        alts = _ARXIV_SPELLINGS.get(t)
++        parts.append("(" + " OR ".join(f"all:{a}" for a in alts) + ")" if alts else f"all:{t}")
++    return " AND ".join(parts)
++
++
++def _arxiv_entries(search_query: str, max_results: int) -> Optional[list]:
++    """One arXiv API call → list of <entry> elements (None if unreachable)."""
++    url = (f"https://export.arxiv.org/api/query?search_query={urllib.parse.quote(search_query)}"
++           f"&max_results={max_results}&sortBy=relevance")
+     r = http_get(url)
+     if r is None:
+-        log.warning("arXiv unreachable for query %r", query)
+-        return
++        return None
+     try:
+         root = ET.fromstring(r.text)
+     except ET.ParseError:
++        return []
++    return root.findall("a:entry", ARXIV_NS)
++
++
++def search_arxiv(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
++    # Over-fetch like OpenAlex/S2 do and apply the relevance gate INSIDE the
++    # loop (see _passes_gate) so `limit` counts relevant candidates, not raw
++    # entries — asking for exactly `limit` left arXiv under-yielding ~3x.
++    max_results = min(limit * 5, 100)
++    sq = arxiv_search_query(query)
++    entries = _arxiv_entries(sq, max_results)
++    if entries is None:
++        log.warning("arXiv unreachable for query %r", query)
+         return
++    if not entries and " AND " in sq:
++        # Applied-composites intents are often too specific for arXiv
++        # ("pa66 AND glass AND fiber" → 0); one broader retry with two terms.
++        sq2 = arxiv_search_query(query, max_terms=ARXIV_MAX_TERMS - 1)
++        if sq2 != sq:
++            entries = _arxiv_entries(sq2, max_results) or []
+     n = 0
+-    for entry in root.findall("a:entry", ARXIV_NS):
++    for entry in entries:
+         if n >= limit:
+             break
+         title = re.sub(r"\s+", " ", entry.findtext("a:title", "", ARXIV_NS)).strip()
+@@ -823,11 +1102,53 @@ def download_pdf(cand: Candidate, pdf_dir: Path, state: CrawlerState) -> Optiona
+         # Only a real DOI can be looked up; NTRS records without one carry a
+         # namespaced registry key ("ntrs:<id>") that Unpaywall cannot know.
+         alt = unpaywall_pdf_url(cand.doi)
++        if alt and alt not in tried:
++            tried.append(alt)
++            row = _download_url(cand, alt, pdf_dir, state)
++            if row:
++                return row
++    # Last resort: the landing page's citation_pdf_url. Only when every listed
++    # URL failed (one extra page fetch per candidate, never per cycle).
++    if cand.landing_url and cand.landing_url not in state.seen_urls:
++        alt = pdf_url_from_landing_page(cand.landing_url)
++        state.mark_final(cand.landing_url)     # one look per landing page, ever
+         if alt and alt not in tried:
+             return _download_url(cand, alt, pdf_dir, state)
+     return None
+ 
+ 
++_META_PDF_RE = re.compile(
++    r'<meta[^>]+(?:name|property)\s*=\s*["\'](?:citation_pdf_url|og:pdf)["\'][^>]*'
++    r'content\s*=\s*["\']([^"\']+)["\']', re.I)
++_META_PDF_RE2 = re.compile(
++    r'<meta[^>]+content\s*=\s*["\']([^"\']+)["\'][^>]*'
++    r'(?:name|property)\s*=\s*["\']citation_pdf_url["\']', re.I)
++_LINK_PDF_RE = re.compile(
++    r'<link[^>]+type\s*=\s*["\']application/pdf["\'][^>]*href\s*=\s*["\']([^"\']+)["\']', re.I)
++
++
++def pdf_url_from_landing_page(landing_url: str) -> Optional[str]:
++    """Read `<meta name="citation_pdf_url">` (Highwire tag every repository
++    and most publishers emit — it is how Unpaywall/Google Scholar find PDFs)
++    or `<link type="application/pdf">` from an article's landing page."""
++    if not landing_url or not robots_allows(landing_url):
++        return None
++    r = http_get(landing_url, allow_redirects=True)
++    if r is None:
++        return None
++    ctype = (r.headers.get("Content-Type") or "").lower()
++    if "pdf" in ctype:
++        return r.url                       # the landing page IS the PDF
++    html = r.text[:400_000]
++    for rx in (_META_PDF_RE, _META_PDF_RE2, _LINK_PDF_RE):
++        m = rx.search(html)
++        if m:
++            u = urllib.parse.urljoin(r.url, m.group(1).strip())
++            if not looks_like_junk(u):
++                return u
++    return None
++
++
+ def _download_url(cand: Candidate, url: str, pdf_dir: Path,
+                   state: CrawlerState) -> Optional[dict]:
+     """Fetch, validate and save one URL of a candidate.
+@@ -923,7 +1244,7 @@ class _LimitReached(Exception):
+ 
+ 
+ def main(argv: Optional[list[str]] = None) -> int:
+-    global CONTACT_EMAIL, USER_AGENT, S2_API_KEY
++    global CONTACT_EMAIL, USER_AGENT, S2_API_KEY, OPENALEX_API_KEY
+     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+     ap.add_argument("--out", default="./crawl_out", help="output directory")
+     ap.add_argument("--queries", nargs="*", default=None,
+@@ -935,6 +1256,9 @@ def main(argv: Optional[list[str]] = None) -> int:
+     ap.add_argument("--email", default=None, metavar="ADDR",
+                     help="contact email for polite API identification "
+                          f"(default: {CONTACT_EMAIL})")
++    ap.add_argument("--openalex-api-key", default=None, metavar="KEY",
++                    help="OpenAlex API key (else uses $OPENALEX_API_KEY); without one "
++                         "OpenAlex shares the anonymous $0.10/day budget of your IP")
+     ap.add_argument("--s2-api-key", default=None, metavar="KEY",
+                     help="Semantic Scholar API key (else uses $S2_API_KEY); "
+                          "without one S2 is heavily rate-limited (429)")
+@@ -963,6 +1287,8 @@ def main(argv: Optional[list[str]] = None) -> int:
+         SESSION.headers.update({"User-Agent": USER_AGENT})
+     if args.s2_api_key:
+         S2_API_KEY = args.s2_api_key
++    if args.openalex_api_key:
++        OPENALEX_API_KEY = args.openalex_api_key
+ 
+     out = Path(args.out)
+     pdf_dir = out / "pdfs"
+diff --git a/pg_mirror.py b/pg_mirror.py
+index cd4ef60..f444c81 100644
+--- a/pg_mirror.py
++++ b/pg_mirror.py
+@@ -586,8 +586,27 @@ def store_linked_figure(conn, fig: Any) -> None:
+ 
+ # --- figure-linking phase: row-level link columns -----------------------------
+ 
+-def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
+-    cols = ", ".join(_bi._LINK_BACKFILL_COLS)
++def _has_id_column(conn, table: str) -> bool:
++    """The team's material tables have no `id` column (9 legacy InDeS columns
++    + image/image_url + the hardening columns); the pipeline's own SQLite
++    tables do. Rows are addressed by ctid where id is absent."""
++    with conn.cursor() as cur:
++        cur.execute(
++            "SELECT 1 FROM information_schema.columns "
++            "WHERE table_schema = current_schema() AND table_name = %s AND column_name = 'id'",
++            (table,),
++        )
++        return cur.fetchone() is not None
++
++
++def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[Any, PropertyRow]]:
++    """(row_id, stub) pairs for the link backfill. row_id is the integer `id`
++    where the table has one, else the row's ctid as text (valid until the
++    row is updated, which is exactly what update_row_link does next, in the
++    same transaction)."""
++    data_cols = [c for c in _bi._LINK_BACKFILL_COLS if c != "id"]
++    id_expr = "id" if _has_id_column(conn, table) else "ctid::text"
++    cols = ", ".join([id_expr] + data_cols)
+     with conn.cursor() as cur:
+         cur.execute(
+             f"SELECT {cols} FROM {_q(table)} WHERE source_sha1 = %s "
+@@ -595,15 +614,22 @@ def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, Prope
+             (sha1,),
+         )
+         recs = cur.fetchall()
+-    return [_bi._stub_row(dict(zip(_bi._LINK_BACKFILL_COLS, rec))) for rec in recs]
++    out: list[tuple[Any, PropertyRow]] = []
++    for rec in recs:
++        d = dict(zip(["id"] + data_cols, rec))
++        row_id = d["id"]
++        d["id"] = 0                                   # _stub_row wants an int here
++        out.append((row_id, _bi._stub_row(d)[1]))
++    return out
+ 
+ 
+-def update_row_link(conn, table: str, row_id: int, row: PropertyRow) -> None:
++def update_row_link(conn, table: str, row_id: Any, row: PropertyRow) -> None:
++    where = "id = %s" if isinstance(row_id, int) else "ctid = %s::tid"
+     with conn.cursor() as cur:
+         cur.execute(
+             f"UPDATE {_q(table)} SET figure_id = %s, figure_ref = %s, figure_link_score = %s, "
+             f"figure_link_signals = %s, image_url = COALESCE(%s, image_url), "
+-            f"image = COALESCE(%s, image) WHERE id = %s",
++            f"image = COALESCE(%s, image) WHERE {where}",
+             (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
+              row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
+         )
+diff --git a/test_counters_e2e.py b/test_counters_e2e.py
+index e2eb6e3..5c9a1f2 100644
+--- a/test_counters_e2e.py
++++ b/test_counters_e2e.py
+@@ -19,6 +19,10 @@ import time
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+ import fitz  # noqa: E402
+diff --git a/test_e2e.py b/test_e2e.py
+index bda7dd7..db58189 100644
+--- a/test_e2e.py
++++ b/test_e2e.py
+@@ -11,6 +11,13 @@ import sys
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++# No network in tests: the live sources added Sep 2026 (Semantic Scholar
++# bulk, OpenAlex topic walk, datasheet seed crawl) are off, and the query
++# grid is not seeded so the frontier is the 8 builtin intents.
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ 
+ import fitz
+ import pdf_crawler
+diff --git a/test_figures_e2e.py b/test_figures_e2e.py
+index cb7b4ed..085cfc4 100644
+--- a/test_figures_e2e.py
++++ b/test_figures_e2e.py
+@@ -15,6 +15,13 @@ import sys
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_fig_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++# No network in tests: the live sources added Sep 2026 (Semantic Scholar
++# bulk, OpenAlex topic walk, datasheet seed crawl) are off, and the query
++# grid is not seeded so the frontier is the 8 builtin intents.
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ 
+ import fitz
+ import pdf_crawler
+diff --git a/test_frontier_rotation_e2e.py b/test_frontier_rotation_e2e.py
+index 7fa7981..b799b55 100644
+--- a/test_frontier_rotation_e2e.py
++++ b/test_frontier_rotation_e2e.py
+@@ -24,6 +24,10 @@ import sys
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_rotation_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # lanes are stubbed; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"   # frontier = the 8 builtin intents (two slices of 4)
+ 
+ import fitz
+ import pdf_crawler
+@@ -289,6 +293,38 @@ check("after migration: adoption event logged", ev == 1)
+ rows = q('SELECT count(*) FROM "Composites_materials" WHERE source_sha1 IS NOT NULL')[0][0]
+ check("after migration: material rows landed", rows >= 2)
+ 
++# --- F. link backfill on the team's schema (no id column) --------------------------------
++# The same PDF content arriving again under another name (a second URL for
++# the same paper) takes process_pdf's seen-sha1 path, which backfills figure
++# links onto the rows already stored. Those rows are addressed by ctid here
++# because the team's tables have no id column (it raised UndefinedColumn
++# before 28 Sep and surfaced as an "ingest error").
++C.ensure_dirs()
++again = C.PDF_DIR / "again_pa66.pdf"
++again.write_bytes(FAKE_PDF_2)
++pg = pg_mirror.connect_from_env()
++try:
++    r = batch_ingest.process_pdf(again, pg, "k", db=pg_mirror, figure_opts=None,
++                                 link_opts=batch_ingest.LinkOptions(out_dir=C.FIGURES_DIR,
++                                                                    embed_images=True, upload_s3=False))
++    check("re-ingest of a known PDF takes the link-backfill path on a table without id",
++          r.error == "skipped_seen_sha1" and not getattr(r, "link_error", ""))
++    pending = pg_mirror.rows_for_link_backfill(pg, "Composites_materials",
++                                               hashlib.sha1(FAKE_PDF_2).hexdigest())
++    check("backfill reads the stored rows back with a ctid handle",
++          len(pending) >= 1 and all(isinstance(rid, str) and "(" in rid for rid, _ in pending))
++    rid, row = pending[0]
++    row.figure_ref = "Fig. 9"; row.figure_link_score = 0.5; row.figure_link_signals = "test"
++    pg_mirror.update_row_link(pg, "Composites_materials", rid, row)
++    pg.commit()
++    got = q("SELECT figure_ref FROM \"Composites_materials\" WHERE figure_ref = 'Fig. 9'")
++    check("update_row_link addresses the row by ctid", got == [("Fig. 9",)])
++except Exception as exc:
++    check(f"link backfill without an id column ({type(exc).__name__}: {exc})", False)
++finally:
++    pg.close()
++again.unlink(missing_ok=True)
++
+ print()
+ print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
+ sys.exit(1 if fails else 0)
+diff --git a/test_keep_running.py b/test_keep_running.py
+index 109b36f..f43bcb0 100644
+--- a/test_keep_running.py
++++ b/test_keep_running.py
+@@ -12,6 +12,13 @@ import time
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_keep_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++# No network in tests: the live sources added Sep 2026 (Semantic Scholar
++# bulk, OpenAlex topic walk, datasheet seed crawl) are off, and the query
++# grid is not seeded so the frontier is the 8 builtin intents.
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ os.environ.pop("SPACE_HOST", None)          # keepalive must stay off in tests
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+diff --git a/test_more_papers_e2e.py b/test_more_papers_e2e.py
+new file mode 100644
+index 0000000..60ba0b7
+--- /dev/null
++++ b/test_more_papers_e2e.py
+@@ -0,0 +1,216 @@
++"""E2E tests (scratch Postgres, no network) for the Sep 2026 cycle fixes:
++
++  * frontier rotation: a DRY cycle still marks its queries used, so the next
++    cycle gets the next LRU slice instead of the same queries again;
++  * boot repair: downloads that were never ingested and whose PDF is gone
++    are forgotten (row deleted, URL re-opened) so discovery retries them;
++  * schema gate: an unmigrated material schema makes the cycle end 'error'
++    (not 'crashed'), keeps the PDF on disk and its registry row
++    'downloaded', and the next cycle adopts and ingests it once the schema
++    is fixed.
++
++Needs the same scratch Postgres as test_e2e.py (DB_* env vars):
++  python test_more_papers_e2e.py
++"""
++import hashlib
++import os
++import sys
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_more_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_NTRS"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
++
++import fitz
++import pdf_crawler
++import extraction
++import batch_ingest
++import pg_mirror
++from agent import agdb, config as C, orchestrator
++
++C.GEMINI_API_KEY = "test-key-not-used"
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++QUOTE = "The tensile modulus of PEEK-CF30 was measured as 24.5 GPa at 23 C."
++
++
++def make_pdf() -> bytes:
++    doc = fitz.open()
++    page = doc.new_page()
++    page.insert_text((72, 100), "PEEK CF30 composite datasheet")
++    page.insert_text((72, 130), QUOTE)
++    data = doc.tobytes()
++    doc.close()
++    return data
++
++
++FAKE_PDF = make_pdf()
++SEARCH_RESULTS: list = []      # what fake_search_openalex yields this cycle
++
++
++def fake_search_openalex(query, limit):
++    for c in SEARCH_RESULTS:
++        yield c
++
++
++def fake_search_arxiv(query, limit):
++    return iter(())
++
++
++def fake_download(cand, pdf_dir, state):
++    if cand.pdf_url in state.seen_urls:
++        return None
++    state.seen_urls.add(cand.pdf_url)
++    sha = hashlib.sha256(FAKE_PDF).hexdigest()
++    if sha in state.seen_hashes:
++        return None
++    state.seen_hashes.add(sha)
++    fname = f"{cand.source}_{pdf_crawler.slugify(cand.title)}_{sha[:8]}.pdf"
++    (pdf_dir / fname).write_bytes(FAKE_PDF)
++    return {"filename": fname, "title": cand.title, "doi": cand.doi,
++            "url": cand.pdf_url, "year": cand.year, "source": cand.source,
++            "sha256": sha, "query": cand.query, "bytes": len(FAKE_PDF)}
++
++
++def fake_extract(pdf_bytes, filename, api_key):
++    mat = extraction.Material(
++        material_name="Polyetheretherketone 30% Carbon Fiber",
++        material_abbreviation="PEEK-CF30", material_class="Composite",
++        matrix="PEEK", fiber="Carbon", fiber_volume_fraction="30%",
++        properties=[extraction.Property(
++            section="Mechanical", property_name="Tensile Modulus",
++            value_raw="24.5", value_num=24.5, unit="GPa",
++            test_condition="23 C", source_quote=QUOTE, page=1)])
++    return extraction.Extraction(materials=[mat], doc_status="ok")
++
++
++pdf_crawler.search_openalex = fake_search_openalex
++pdf_crawler.search_arxiv = fake_search_arxiv
++pdf_crawler.download_pdf = fake_download
++batch_ingest.extract_from_pdf = fake_extract
++
++
++def q(sql, params=()):
++    conn = agdb.connect()
++    try:
++        with conn.cursor() as cur:
++            if params:
++                cur.execute(sql, params)
++            else:
++                cur.execute(sql)
++            try:
++                return cur.fetchall()
++            except Exception:
++                return None
++    finally:
++        conn.commit()
++        conn.close()
++
++
++orchestrator.bootstrap()
++conn = agdb.connect()
++agdb.set_config(conn, {"queries_per_cycle": 4, "max_rounds_per_cycle": 1,
++                       "figures_enabled": False, "expand_queries": False})
++conn.close()
++
++# --- A. frontier rotation on dry cycles ------------------------------------------------
++SEARCH_RESULTS[:] = []                       # nothing to find: dry cycles
++m1 = orchestrator.run_cycle(trigger="test")
++used1 = q("SELECT id FROM agent_queries WHERE times_used = 1 ORDER BY id")
++check("dry cycle 1 marked its 4 queries used", len(used1) == 4 and m1.get("downloaded") == 0)
++m2 = orchestrator.run_cycle(trigger="test")
++dist = q("SELECT times_used, count(*) FROM agent_queries GROUP BY times_used ORDER BY times_used")
++check("dry cycle 2 used the OTHER 4 queries (8 × times_used=1, not 4 × 2)",
++      dist == [(1, 8)])
++last = q("SELECT count(*) FROM agent_queries WHERE last_used_at IS NULL")[0][0]
++check("every builtin query now has last_used_at", last == 0)
++m3 = orchestrator.run_cycle(trigger="test")
++dist = q("SELECT times_used, count(*) FROM agent_queries GROUP BY times_used ORDER BY times_used")
++check("dry cycle 3 rotates back to the least recently used slice", dist == [(1, 4), (2, 4)])
++st = q("SELECT status FROM agent_runs ORDER BY id DESC LIMIT 3")
++check("dry cycles end 'ok'", all(s == ("ok",) for s in st))
++
++# --- B. orphan requeue -----------------------------------------------------------------
++C.ensure_dirs()
++(C.PDF_DIR / "present.pdf").write_bytes(FAKE_PDF)
++q("INSERT INTO agent_doi_seen (doi, filename, url, ingest_status, downloaded_at) VALUES "
++  "('10.5/gone', 'gone.pdf', 'https://pub/gone.pdf', 'downloaded', now() - interval '5 hours'), "
++  "('10.5/recent', 'recent.pdf', 'https://pub/recent.pdf', 'downloaded', now()), "
++  "('10.5/present', 'present.pdf', 'https://pub/present.pdf', 'downloaded', now() - interval '5 hours'), "
++  "('10.5/done', 'done.pdf', 'https://pub/done.pdf', 'ingested', now() - interval '5 hours')")
++conn = agdb.connect()
++agdb.set_state(conn, "crawler_state", {"seen_urls": ["https://pub/gone.pdf", "https://pub/keep.pdf",
++                                                     "https://pub/present.pdf"],
++                                       "seen_hashes": [], "failed": {"https://pub/gone.pdf": 1}})
++n_rows, n_urls = agdb.requeue_orphaned_downloads(conn, C.PDF_DIR)
++conn.close()
++check("requeue: exactly the old, never-ingested, file-less row", (n_rows, n_urls) == (1, 1))
++left = {r[0] for r in q("SELECT filename FROM agent_doi_seen WHERE doi LIKE '10.5/%'")}
++check("requeue: gone.pdf row deleted, others kept", left == {"recent.pdf", "present.pdf", "done.pdf"})
++conn = agdb.connect()
++cs = agdb.get_state(conn, "crawler_state", {})
++conn.close()
++check("requeue: its URL re-opened, other URLs kept",
++      "https://pub/gone.pdf" not in cs["seen_urls"] and "https://pub/keep.pdf" in cs["seen_urls"]
++      and "https://pub/gone.pdf" not in (cs.get("failed") or {}))
++q("DELETE FROM agent_doi_seen WHERE doi LIKE '10.5/%'")
++(C.PDF_DIR / "present.pdf").unlink()
++
++# --- C. schema gate: error, not crash; leftover adopted after the migration ------------
++q('ALTER TABLE "Polymers" DROP COLUMN origin')
++# The live Space's boot/cycle auto-migration fails silently (DB user cannot
++# ALTER); model that by turning it off so the check_schema gate is what trips.
++C.AUTO_MIGRATE_MATERIAL_SCHEMA = False
++pg = pg_mirror.connect_from_env()
++try:
++    pg_mirror.check_schema(pg)
++    check("precondition: schema check fails after dropping a column", False)
++except RuntimeError:
++    check("precondition: schema check fails after dropping a column", True)
++pg.close()
++SEARCH_RESULTS[:] = [pdf_crawler.Candidate(
++    title="Tensile behavior of carbon fiber PEEK laminates", pdf_url="https://example.org/peek.pdf",
++    source="openalex", query="q", doi="10.9999/aim.more.0001", year="2026",
++    abstract="thermoplastic composite tensile modulus carbon fiber PEEK datasheet")]
++m4 = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, report FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("unmigrated schema: run ends 'error' (was 'crashed')", row[0] == "error")
++check("unmigrated schema: reason stored in the run report", "not migrated" in (row[1] or ""))
++reg = q("SELECT ingest_status FROM agent_doi_seen WHERE doi = '10.9999/aim.more.0001'")
++check("unmigrated schema: registry row stays 'downloaded'", reg == [("downloaded",)])
++pdfs = list(C.PDF_DIR.glob("*.pdf"))
++check("unmigrated schema: the PDF stays on disk", len(pdfs) == 1)
++ev = q("SELECT count(*) FROM agent_events WHERE level = 'error' AND message LIKE 'ingest skipped%'")[0][0]
++check("unmigrated schema: error event logged", ev >= 1)
++
++# fix the schema (what pg_migrate.py --apply does) and run a cycle that finds nothing new
++pg = pg_mirror.connect_from_env()
++pg_mirror.ensure_schema(pg)
++pg.close()
++C.AUTO_MIGRATE_MATERIAL_SCHEMA = True
++SEARCH_RESULTS[:] = []
++m5 = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, rows_inserted FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("after migration: leftover PDF adopted and ingested (run ok, rows inserted)",
++      row[0] == "ok" and (row[1] or 0) >= 1)
++reg = q("SELECT ingest_status FROM agent_doi_seen WHERE doi = '10.9999/aim.more.0001'")
++check("after migration: registry row now 'ingested'", reg == [("ingested",)])
++check("after migration: PDF removed after ingest", list(C.PDF_DIR.glob("*.pdf")) == [])
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'adopted 1 PDF(s)%'")[0][0]
++check("after migration: adoption event logged", ev == 1)
++rows = q('SELECT count(*) FROM "Composites_materials" WHERE source_sha1 IS NOT NULL')[0][0]
++check("after migration: material rows landed", rows >= 1)
++
++print()
++print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
++sys.exit(1 if fails else 0)
+diff --git a/test_pages_smoke.py b/test_pages_smoke.py
+index b82cce9..6986973 100644
+--- a/test_pages_smoke.py
++++ b/test_pages_smoke.py
+@@ -8,6 +8,10 @@ import sys
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+ from streamlit.testing.v1 import AppTest  # noqa: E402
+diff --git a/test_parallel_ingest_e2e.py b/test_parallel_ingest_e2e.py
+new file mode 100644
+index 0000000..111a11a
+--- /dev/null
++++ b/test_parallel_ingest_e2e.py
+@@ -0,0 +1,178 @@
++"""E2E test (scratch Postgres, no network) for parallel ingestion (28 Sep 2026):
++a cycle with several downloads extracts them on a thread pool, one Postgres
++connection per worker, and the counters / registry / events come out exactly
++as they did one PDF at a time.
++
++  python test_parallel_ingest_e2e.py      (same DB_* env as test_e2e.py)
++"""
++import dataclasses
++import hashlib
++import os
++import sys
++import threading
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_parallel_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # lanes are stubbed; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
++
++import fitz
++import pdf_crawler
++import extraction
++import batch_ingest
++from agent import agdb, config as C, orchestrator
++
++C.GEMINI_API_KEY = "test-key-not-used"
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++MATS = {
++    "peek": ("Polyetheretherketone 30% Carbon Fiber", "PEEK-CF30", "PEEK", "Carbon", "Tensile Modulus", "24.5",
++             "The tensile modulus of PEEK-CF30 was measured as 24.5 GPa at 23 C."),
++    "pa66": ("Polyamide 66 30% Glass Fiber", "PA66-GF30", "PA66", "Glass", "Flexural Modulus", "8.9",
++             "The flexural modulus of PA66-GF30 was measured as 8.9 GPa at 23 C."),
++    "pps": ("Polyphenylene Sulfide 40% Glass Fiber", "PPS-GF40", "PPS", "Glass", "Tensile Strength", "190",
++            "The tensile strength of PPS-GF40 was measured as 190 MPa at 23 C."),
++    "pekk": ("Polyetherketoneketone 20% Carbon Fiber", "PEKK-CF20", "PEKK", "Carbon", "Tensile Modulus", "18.2",
++             "The tensile modulus of PEKK-CF20 was measured as 18.2 GPa at 23 C."),
++}
++
++
++def make_pdf(key: str) -> bytes:
++    name, abbr, matrix, fiber, prop, val, quote = MATS[key]
++    doc = fitz.open()
++    page = doc.new_page()
++    page.insert_text((72, 100), f"{abbr} composite datasheet")
++    page.insert_text((72, 130), quote)
++    data = doc.tobytes()
++    doc.close()
++    return data
++
++
++PDFS = {k: make_pdf(k) for k in MATS}
++THREADS_SEEN: set = set()
++CONCURRENT = {"now": 0, "max": 0}
++_lock = threading.Lock()
++
++
++def fake_search_openalex(query, limit):
++    for k in MATS:
++        yield pdf_crawler.Candidate(title=f"{k} laminates study", pdf_url=f"https://example.org/{k}.pdf",
++                                    source="openalex", query=query, doi=f"10.9999/aim.par.{k}", year="2026",
++                                    abstract="thermoplastic composite tensile modulus carbon fiber datasheet")
++
++
++def fake_search_arxiv(query, limit):
++    return iter(())
++
++
++def fake_download(cand, pdf_dir, state):
++    if cand.pdf_url in state.seen_urls:
++        return None
++    state.seen_urls.add(cand.pdf_url)
++    key = cand.pdf_url.rsplit("/", 1)[1][:-4]
++    data = PDFS[key]
++    sha = hashlib.sha256(data).hexdigest()
++    if sha in state.seen_hashes:
++        return None
++    state.seen_hashes.add(sha)
++    fname = f"openalex_{key}_{sha[:8]}.pdf"
++    (pdf_dir / fname).write_bytes(data)
++    return {"filename": fname, "title": cand.title, "doi": cand.doi, "url": cand.pdf_url,
++            "year": cand.year, "source": cand.source, "sha256": sha, "query": cand.query, "bytes": len(data)}
++
++
++def fake_extract(pdf_bytes, filename, api_key):
++    import time
++    with _lock:
++        CONCURRENT["now"] += 1
++        CONCURRENT["max"] = max(CONCURRENT["max"], CONCURRENT["now"])
++        THREADS_SEEN.add(threading.current_thread().name)
++    time.sleep(0.4)                       # a "Gemini call": long enough to overlap
++    with _lock:
++        CONCURRENT["now"] -= 1
++    key = next(k for k in MATS if f"_{k}_" in filename)
++    name, abbr, matrix, fiber, prop, val, quote = MATS[key]
++    unit = "MPa" if prop == "Tensile Strength" else "GPa"
++    mat = extraction.Material(
++        material_name=name, material_abbreviation=abbr, material_class="Composite",
++        matrix=matrix, fiber=fiber, fiber_volume_fraction="30%",
++        properties=[extraction.Property(section="Mechanical", property_name=prop, value_raw=val,
++                                        value_num=float(val), unit=unit, test_condition="23 C",
++                                        source_quote=quote, page=1)])
++    ext = extraction.Extraction(materials=[mat], doc_status="ok")
++    ext.tokens_in, ext.tokens_out = 1000, 50
++    return ext
++
++
++pdf_crawler.search_openalex = fake_search_openalex
++pdf_crawler.search_arxiv = fake_search_arxiv
++pdf_crawler.download_pdf = fake_download
++batch_ingest.extract_from_pdf = fake_extract
++
++
++def q(sql, params=()):
++    conn = agdb.connect()
++    try:
++        with conn.cursor() as cur:
++            cur.execute(sql, params) if params else cur.execute(sql)
++            try:
++                return cur.fetchall()
++            except Exception:
++                return None
++    finally:
++        conn.commit()
++        conn.close()
++
++
++orchestrator.bootstrap()
++conn = agdb.connect()
++agdb.set_config(conn, {"queries_per_cycle": 1, "max_rounds_per_cycle": 1, "max_new_pdfs_per_cycle": 5,
++                       "min_new_pdfs_per_cycle": 5, "figures_enabled": False, "link_figures": False,
++                       "expand_queries": False, "ingest_workers": 3})
++conn.close()
++
++m = orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, downloaded, pdfs_ingested, rows_inserted, errors, tokens_in, tokens_out "
++        "FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("cycle ok: 4 downloaded, 4 ingested, 4 rows, 0 errors", row[:5] == ("ok", 4, 4, 4, 0))
++check("tokens summed across workers", (row[5], row[6]) == (4000, 200))
++check("extraction really ran concurrently (>= 2 PDFs in flight at once)", CONCURRENT["max"] >= 2)
++check("workers ran on pool threads", any(t.startswith("ingest") for t in THREADS_SEEN))
++reg = q("SELECT count(*) FROM agent_doi_seen WHERE ingest_status = 'ingested'")[0][0]
++check("registry: all 4 rows 'ingested'", reg == 4)
++ev = q("SELECT count(*) FROM agent_events WHERE node = 'ingest' AND message LIKE '%rows inserted%'")[0][0]
++check("one ingest event per PDF", ev == 4)
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'ingesting 4 PDF(s) with 3 parallel workers'")[0][0]
++check("parallel-ingest event logged", ev == 1)
++check("PDFs removed after ingest", list(C.PDF_DIR.glob("*.pdf")) == [])
++rows = q('SELECT count(*) FROM "Composites_materials" WHERE source_sha1 IS NOT NULL')[0][0]
++check("4 material rows landed", rows == 4)
++credited = q("SELECT pdfs_found, rows_yielded FROM agent_queries WHERE pdfs_found > 0")
++check("the query is credited with 4 PDFs / 4 rows", credited == [(4, 4)])
++
++# workers = 1 keeps the sequential path
++THREADS_SEEN.clear(); CONCURRENT["max"] = 0
++q("DELETE FROM agent_doi_seen"); q('DELETE FROM "Composites_materials"'); q("DELETE FROM sources")
++conn = agdb.connect()
++agdb.set_config(conn, {"ingest_workers": 1})
++agdb.set_state(conn, "crawler_state", {"seen_urls": [], "seen_hashes": [], "failed": {}})
++conn.close()
++orchestrator.run_cycle(trigger="test")
++row = q("SELECT status, downloaded, pdfs_ingested, rows_inserted, errors FROM agent_runs ORDER BY id DESC LIMIT 1")[0]
++check("ingest_workers=1: same result one PDF at a time", row == ("ok", 4, 4, 4, 0) and CONCURRENT["max"] == 1)
++ev = q("SELECT count(*) FROM agent_events WHERE message LIKE 'ingesting % parallel workers'")[0][0]
++check("no parallel-ingest event when sequential", ev == 1)
++
++print()
++print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
++sys.exit(1 if fails else 0)
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+index 3754c2a..21d9a01 100644
+--- a/test_review_queue_page.py
++++ b/test_review_queue_page.py
+@@ -19,6 +19,10 @@ import sys
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ # The page test controls the schema state itself; the boot migration must
+ # not silently upgrade state A into state B.
+diff --git a/test_sources.py b/test_sources.py
+new file mode 100644
+index 0000000..a133801
+--- /dev/null
++++ b/test_sources.py
+@@ -0,0 +1,396 @@
++"""Unit tests for the Sep 2026 "more papers" crawler/orchestrator changes.
++
++No database and no network: HTTP is replaced with scripted responses. Run
++with:  python test_sources.py
++Covers: per-host circuit breaker (budget 429s), arXiv query builder, gate
++relief without abstract, OpenAlex repository-first URL ranking + landing
++page, Semantic Scholar bulk gating, citation_pdf_url fallback, the
++orchestrator skipping a closed source, the datasheet-round schedule, the
++topic walk cursors and the query grid.
++"""
++import json
++import os
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++os.environ["AGENT_USE_S2"] = "0"
++os.environ["AGENT_USE_OPENALEX_TOPICS"] = "0"
++os.environ["AGENT_USE_DATASHEETS"] = "0"
++
++import pdf_crawler as pc
++from agent import agdb, orchestrator, query_grid
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++# --- fake HTTP ---------------------------------------------------------------
++
++class FakeResp:
++    def __init__(self, status, headers=None, body=b"", url="", json_body=None):
++        self.status_code = status
++        self.headers = headers or {}
++        self._body = body if isinstance(body, bytes) else body.encode()
++        self.url = url
++        self._json = json_body
++        if json_body is not None:
++            self._body = json.dumps(json_body).encode()
++            self.headers.setdefault("Content-Type", "application/json")
++
++    @property
++    def text(self):
++        return self._body.decode(errors="replace")
++
++    def json(self):
++        if self._json is None:
++            return json.loads(self._body.decode())
++        return self._json
++
++    def iter_content(self, chunk_size=65536):
++        yield self._body
++
++
++SCRIPT: dict = {}     # url prefix -> list of responses (popped in order) or single
++CALLS: list = []
++SLEEPS: list = []
++
++
++def fake_get(url, timeout=None, **kw):
++    if kw.get("params"):
++        import urllib.parse
++        url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(kw["params"])
++    CALLS.append(url)
++    for prefix, resp in SCRIPT.items():
++        if url.startswith(prefix):
++            if isinstance(resp, list):
++                return resp.pop(0) if len(resp) > 1 else resp[0]
++            return resp
++    return FakeResp(404)
++
++
++pc.SESSION.get = fake_get
++pc.time.sleep = lambda s: SLEEPS.append(s)
++pc.THROTTLE.wait = lambda url: None
++
++# --- 1. circuit breaker --------------------------------------------------------
++pc.reopen_sources()
++CALLS.clear(); SLEEPS.clear()
++budget_429 = FakeResp(429, {"Retry-After": "65169", "X-RateLimit-Remaining": "0"},
++                      json_body={"error": "Rate limit exceeded",
++                                 "message": "Insufficient budget. This request costs $0.001 "
++                                            "but you only have $0 remaining. Resets at midnight UTC."})
++SCRIPT["https://api.openalex.org/"] = budget_429
++r = pc.http_get("https://api.openalex.org/works?search=x")
++check("budget 429 returns None without retrying", r is None and len(CALLS) == 1)
++check("budget 429 does not sleep", SLEEPS == [])
++reason = pc.source_closed("api.openalex.org")
++check("host is closed with the server's reason", bool(reason) and "Insufficient budget" in reason)
++CALLS.clear()
++r = pc.http_get("https://api.openalex.org/works?search=y")
++check("closed host short-circuits (no HTTP call)", r is None and CALLS == [])
++check("other hosts unaffected", pc.source_closed("export.arxiv.org") is None)
++cands = list(pc.search_openalex("thermoplastic composite", 5))
++check("search_openalex yields nothing while closed", cands == [] and CALLS == [])
++pc.reopen_sources()
++check("reopen_sources clears the closure", pc.source_closed("api.openalex.org") is None)
++
++# short Retry-After is still a normal retry
++CALLS.clear(); SLEEPS.clear()
++SCRIPT["https://api.openalex.org/"] = [FakeResp(429, {"Retry-After": "5"}), FakeResp(200, json_body={"results": []})]
++r = pc.http_get("https://api.openalex.org/works?search=z")
++check("short Retry-After: slept then retried", SLEEPS == [5.0] and r is not None and r.status_code == 200)
++check("short Retry-After does not close the host", pc.source_closed("api.openalex.org") is None)
++
++# a huge Retry-After closes even without the X-RateLimit header
++CALLS.clear(); SLEEPS.clear()
++SCRIPT["https://api.semanticscholar.org/"] = FakeResp(429, {"Retry-After": "7200"})
++r = pc.http_get("https://api.semanticscholar.org/graph/v1/paper/search/bulk?query=a")
++check("Retry-After above cap closes the host", r is None and pc.source_closed("api.semanticscholar.org") is not None and SLEEPS == [])
++pc.reopen_sources()
++
++# --- 2. arXiv query builder ------------------------------------------------------
++q = pc.arxiv_search_query("thermoplastic composite mechanical properties")
++check("arXiv: phrase becomes ANDed terms", q == "all:thermoplastic AND all:composite AND all:mechanical")
++q = pc.arxiv_search_query("PA66 glass fiber composite mechanical properties")
++check("arXiv: matrix and reinforcement beat generic words", q == "all:pa66 AND all:glass AND (all:fiber OR all:fibre)")
++q = pc.arxiv_search_query("carbon fiber PEEK composite tensile properties")
++check("arXiv: PEEK kept, fibre spelled both ways", "all:peek" in q and "(all:fiber OR all:fibre)" in q and q.count(" AND ") == 2)
++q2 = pc.arxiv_search_query("carbon fiber PEEK composite tensile properties", max_terms=2)
++check("arXiv: two-term fallback drops the weakest term", q2 == "(all:fiber OR all:fibre) AND all:peek" or q2 == "all:carbon AND all:peek")
++check("arXiv: single word passes through", pc.arxiv_search_query("PEEK") == "all:peek")
++
++# search_arxiv retries broader when the specific query is empty
++CALLS.clear()
++EMPTY = '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
++ONE = ('<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>'
++       '<title>Carbon fibre PEEK laminates: tensile modulus</title><summary>thermoplastic composite '
++       'carbon fiber PEEK tensile strength</summary><published>2024-01-01</published>'
++       '<link title="pdf" href="https://arxiv.org/pdf/2401.00001"/></entry></feed>')
++SCRIPT["https://export.arxiv.org/"] = [FakeResp(200, body=EMPTY), FakeResp(200, body=ONE)]
++got = list(pc.search_arxiv("carbon fiber PEEK composite tensile properties", 5))
++check("arXiv: empty result triggers one broader retry", len(CALLS) == 2 and len(got) == 1)
++check("arXiv: retry used fewer terms", CALLS[1].count("AND") < CALLS[0].count("AND"))
++
++# --- 3. gate relief ----------------------------------------------------------------
++check("gate: full score with abstract", pc.effective_min_score(4, "some abstract") == 4)
++check("gate: relief without abstract", pc.effective_min_score(4, "") == 2)
++check("gate: floor at 1", pc.effective_min_score(1, "") == 1)
++check("_passes_gate: title-only paper accepted with relief",
++      pc._passes_gate("Fatigue of thermoplastic laminates", "", "https://x/a.pdf", 4))
++check("_passes_gate: irrelevant title rejected", not pc._passes_gate("Bird migration", "", "https://x/b.pdf", 4))
++
++# --- 4. OpenAlex URL ranking + candidate ------------------------------------------
++work = {
++    "display_name": "Interlaminar shear strength of carbon fibre PEEK laminates",
++    "doi": "https://doi.org/10.1/abc", "publication_year": 2023,
++    "abstract_inverted_index": {"thermoplastic": [0], "composite": [1], "tensile": [2]},
++    "best_oa_location": {"pdf_url": "https://www.mdpi.com/x/pdf", "landing_page_url": "https://www.mdpi.com/x",
++                         "version": "publishedVersion", "source": {"type": "journal"}},
++    "locations": [
++        {"pdf_url": "https://www.mdpi.com/x/pdf", "source": {"type": "journal"}},
++        {"pdf_url": "https://hal.science/hal-1/document", "landing_page_url": "https://hal.science/hal-1",
++         "version": "acceptedVersion", "source": {"type": "repository"}},
++        {"pdf_url": "https://europepmc.org/articles/PMC1?pdf=render", "version": "publishedVersion",
++         "source": {"type": "repository"}},
++        {"pdf_url": "https://x.org/slides.pdf", "source": {"type": "repository"}},
++    ],
++}
++urls, landing = pc._rank_oa_urls(work)
++check("ranking: repository publishedVersion first", urls[0].startswith("https://europepmc.org"))
++check("ranking: repository acceptedVersion second", urls[1].startswith("https://hal.science"))
++check("ranking: publisher URL last", urls[-1] == "https://www.mdpi.com/x/pdf")
++check("ranking: junk URL dropped", not any("slides" in u for u in urls))
++check("ranking: landing page comes from the first ranked location", landing == "https://hal.science/hal-1")
++cand = pc._openalex_work_to_candidate(work, "q", 4)
++check("candidate: pdf_url is the top-ranked URL, alts follow", cand.pdf_url == urls[0] and cand.alt_urls == urls[1:])
++check("candidate: doi stripped of prefix", cand.doi == "10.1/abc")
++work_noabs = dict(work, abstract_inverted_index=None,
++                  display_name="Consolidation quality of AFP-made thermoplastic parts")
++check("candidate: title-only work passes with relief",
++      pc._openalex_work_to_candidate(work_noabs, "q", 4) is not None)
++check("candidate: title-only work rejected without relief",
++      pc._openalex_work_to_candidate(dict(work_noabs, display_name="Bird migration"), "q", 4) is None)
++
++# OpenAlex request carries the key and the OA-status filter
++pc.OPENALEX_API_KEY = "k-test"
++CALLS.clear()
++SCRIPT["https://api.openalex.org/"] = FakeResp(200, json_body={"results": [work]})
++got = list(pc.search_openalex("thermoplastic composite", 3))
++check("openalex request has api_key, oa_status filter and per-page>=25",
++      "api_key=k-test" in CALLS[0] and "oa_status:gold%7Chybrid%7Cgreen" in CALLS[0].replace("|", "%7C")
++      and "per-page=25" in CALLS[0])
++check("openalex yields the ranked candidate", len(got) == 1 and got[0].pdf_url.startswith("https://europepmc.org"))
++pc.OPENALEX_API_KEY = ""
++
++# topic page call
++CALLS.clear()
++SCRIPT["https://api.openalex.org/"] = FakeResp(200, json_body={"results": [work], "meta": {"next_cursor": "abc"}})
++cands, nxt = pc.list_openalex_topic("T11664", 50, "*", 4, query="topic:x")
++check("topic page: filter call (no search=), cursor and sort present",
++      "search=" not in CALLS[0] and "topics.id:T11664" in CALLS[0] and "cursor=" in CALLS[0]
++      and "cited_by_count" in CALLS[0])
++check("topic page: candidates + next cursor", len(cands) == 1 and nxt == "abc" and cands[0].query == "topic:x")
++SCRIPT["https://api.openalex.org/"] = FakeResp(200, json_body={"results": [], "meta": {"next_cursor": None}})
++cands, nxt = pc.list_openalex_topic("T11664", 50, "abc", 4)
++check("topic page: exhausted → next cursor None", cands == [] and nxt is None)
++pc.close_source("api.openalex.org", 100, "test")
++cands, nxt = pc.list_openalex_topic("T11664", 50, "abc", 4)
++check("topic page: closed source keeps the cursor", cands == [] and nxt == "abc")
++pc.reopen_sources()
++
++# --- 5. Semantic Scholar bulk ------------------------------------------------------
++papers = [
++    {"title": "Glass fiber polypropylene composite tensile modulus", "abstract": "thermoplastic composite tensile",
++     "year": 2020, "externalIds": {"DOI": "10.2/a"}, "openAccessPdf": {"url": "https://www.mdpi.com/a/pdf"}},
++    {"title": "PEEK carbon fibre laminate fatigue", "abstract": "thermoplastic composite laminate",
++     "year": 2021, "externalIds": {"DOI": "10.2/b"}, "openAccessPdf": {"url": "https://osti.gov/b.pdf"}},
++    {"title": "arXiv-only preprint on PEEK composites", "abstract": "thermoplastic composite",
++     "year": 2022, "externalIds": {"ArXiv": "2201.1"}, "openAccessPdf": {"url": "https://arxiv.org/pdf/2201.1"}},
++    {"title": "No pdf thermoplastic composite", "abstract": "", "year": 2019, "externalIds": {}, "openAccessPdf": None},
++    {"title": "Bird migration", "abstract": "", "year": 2018, "externalIds": {"DOI": "10.2/c"},
++     "openAccessPdf": {"url": "https://x/c.pdf"}},
++]
++CALLS.clear()
++SCRIPT["https://api.semanticscholar.org/"] = FakeResp(200, json_body={"total": 5, "data": papers})
++got = list(pc.search_semantic_scholar("thermoplastic composite", 1))
++check("S2: bulk endpoint with openAccessPdf flag", "search/bulk" in CALLS[0] and "openAccessPdf=" in CALLS[0])
++check("S2: limit keeps the highest-scoring gated paper", len(got) == 1 and got[0].title.startswith("PEEK"))
++got = list(pc.search_semantic_scholar("thermoplastic composite", 10))
++check("S2: arXiv-only, no-pdf and irrelevant papers dropped", [g.doi for g in got] == ["10.2/b", "10.2/a"])
++
++# --- 6. citation_pdf_url fallback ------------------------------------------------------
++pc.robots_allows = lambda url: True
++HTML1 = '<html><head><meta name="citation_pdf_url" content="/files/paper.pdf"></head></html>'
++HTML2 = '<html><head><meta content="https://r.org/p.pdf" name="citation_pdf_url"></head></html>'
++HTML3 = '<html><head><link rel="alternate" type="application/pdf" href="alt.pdf"></head></html>'
++SCRIPT["https://r.org/land1"] = FakeResp(200, {"Content-Type": "text/html"}, HTML1, url="https://r.org/land1")
++SCRIPT["https://r.org/land2"] = FakeResp(200, {"Content-Type": "text/html"}, HTML2, url="https://r.org/land2")
++SCRIPT["https://r.org/land3"] = FakeResp(200, {"Content-Type": "text/html"}, HTML3, url="https://r.org/land3")
++SCRIPT["https://r.org/none"] = FakeResp(200, {"Content-Type": "text/html"}, "<html></html>", url="https://r.org/none")
++check("landing: meta name/content order resolved relative", pc.pdf_url_from_landing_page("https://r.org/land1") == "https://r.org/files/paper.pdf")
++check("landing: meta content/name order", pc.pdf_url_from_landing_page("https://r.org/land2") == "https://r.org/p.pdf")
++check("landing: <link type=application/pdf>", pc.pdf_url_from_landing_page("https://r.org/land3") == "https://r.org/alt.pdf")
++check("landing: nothing found → None", pc.pdf_url_from_landing_page("https://r.org/none") is None)
++
++# download_pdf uses the landing page only after every listed URL failed
++attempts = []
++
++
++def fake_download_url(cand, url, pdf_dir, state):
++    attempts.append(url)
++    if url == "https://r.org/files/paper.pdf":
++        return {"filename": "ok.pdf", "url": url}
++    return None
++
++
++_real_download_url = pc._download_url
++_real_unpaywall = pc.unpaywall_pdf_url
++pc._download_url = fake_download_url
++pc.unpaywall_pdf_url = lambda doi: None
++st = pc.CrawlerState(Path(tempfile.mkdtemp()) / "state.json")
++c = pc.Candidate(title="t", pdf_url="https://pub/x.pdf", source="openalex", doi="10.1/x",
++                 alt_urls=["https://repo/x.pdf"], landing_url="https://r.org/land1")
++row = pc.download_pdf(c, Path(tempfile.mkdtemp()), st)
++check("download_pdf: landing fallback after primary, alt and Unpaywall",
++      row is not None and attempts == ["https://pub/x.pdf", "https://repo/x.pdf", "https://r.org/files/paper.pdf"])
++check("download_pdf: landing page marked final (one look ever)", "https://r.org/land1" in st.seen_urls)
++attempts.clear()
++row = pc.download_pdf(c, Path(tempfile.mkdtemp()), st)
++check("download_pdf: landing page not re-fetched", attempts == ["https://pub/x.pdf", "https://repo/x.pdf"] and row is None)
++pc._download_url = _real_download_url
++pc.unpaywall_pdf_url = _real_unpaywall
++
++# --- 7. orchestrator: closed source is skipped, one event per cycle -------------------
++EVENTS = []
++STATE_KV: dict = {}
++
++
++class Conn:
++    def close(self):
++        pass
++
++
++agdb.connect = lambda: Conn()
++agdb.log_event = lambda conn, message, level="info", node="", run_id=None: EVENTS.append((level, node, message))
++agdb.get_state = lambda conn, key, default=None: STATE_KV.get(key, default)
++agdb.set_state = lambda conn, key, value: STATE_KV.__setitem__(key, value)
++agdb.seen_doi = lambda conn, doi: False
++agdb.record_download = lambda conn, rec: None
++
++
++def cand(title, url, doi=""):
++    return pc.Candidate(title=title, pdf_url=url, source="openalex", doi=doi,
++                        abstract="thermoplastic composite tensile carbon fiber PEEK")
++
++
++pc.search_openalex = lambda query, limit: iter([cand("oa " + query, f"https://oa/{query}.pdf", "10.9/" + query)])
++pc.search_arxiv = lambda query, limit: iter([cand("ax " + query, f"https://ax/{query}.pdf")])
++pc.search_semantic_scholar = lambda query, limit: iter([cand("s2 " + query, f"https://s2/{query}.pdf")])
++
++cfg = {"max_per_query": 5, "min_relevance_score": 4, "use_openalex": True, "use_arxiv": True,
++       "use_semantic_scholar": True, "use_ntrs": False}
++state = {"run_id": 1, "cfg": cfg, "metrics": {}}
++pc.close_source("api.openalex.org", 600, "HTTP 429: Insufficient budget")
++got = orchestrator._discover_round(Conn(), state, [(1, "q1"), (2, "q2")], 1)
++check("closed source skipped, other sources still searched",
++      sorted(c.source for c in got) == ["openalex"] * 4 and all(not c.title.startswith("oa") for c in got))
++warns = [e for e in EVENTS if e[0] == "warn" and "openalex skipped" in e[2]]
++check("one warn event for the closed source (not per query)", len(warns) == 1)
++orchestrator._discover_round(Conn(), state, [(3, "q3")], 2)
++warns = [e for e in EVENTS if e[0] == "warn" and "openalex skipped" in e[2]]
++check("still one warn event across rounds of the same cycle", len(warns) == 1)
++summary = [e for e in EVENTS if e[1] == "discover" and e[2].startswith("round 1:")][0][2]
++check("round summary carries a per-source breakdown", "arxiv 2" in summary and "semantic_scholar 2" in summary)
++pc.reopen_sources()
++
++# --- 8. datasheet round schedule ------------------------------------------------------
++EVENTS.clear(); STATE_KV.clear()
++crawled = []
++
++
++def fake_seed(seed):
++    crawled.append(seed)
++    yield pc.Candidate(title="TDS", pdf_url=f"{seed}/tds1.pdf", source="datasheet", query=seed)
++    yield pc.Candidate(title="TDS2", pdf_url=f"{seed}/tds2.pdf", source="datasheet", query=seed)
++
++
++pc.crawl_datasheet_seed = fake_seed
++downloaded = []
++
++
++def fake_download(c, pdf_dir, st):
++    downloaded.append(c.pdf_url)
++    st.mark_final(c.pdf_url)
++    return {"filename": c.pdf_url.rsplit("/", 1)[-1], "url": c.pdf_url, "source": "datasheet",
++            "title": c.title, "doi": "", "sha256": c.pdf_url, "query": c.query}
++
++
++pc.download_pdf = fake_download
++cs = pc.CrawlerState(Path(tempfile.mkdtemp()) / "state.json")
++dcfg = {"use_datasheets": True, "datasheet_seed_urls": "https://a; https://b; https://c",
++        "datasheet_hours": 24, "datasheet_seeds_per_cycle": 2}
++dl = []
++n = orchestrator._datasheet_round(Conn(), {"run_id": 2, "cfg": dcfg, "metrics": {}}, dcfg, cs, set(), dl, 10)
++check("datasheet: two due seeds crawled per cycle", crawled == ["https://a", "https://b"] and n == 4)
++n = orchestrator._datasheet_round(Conn(), {"run_id": 3, "cfg": dcfg, "metrics": {}}, dcfg, cs, set(), [], 10)
++check("datasheet: third seed next cycle, crawled ones parked for 24 h", crawled[-1] == "https://c" and len(crawled) == 3)
++n = orchestrator._datasheet_round(Conn(), {"run_id": 4, "cfg": dcfg, "metrics": {}}, dcfg, cs, set(), [], 10)
++check("datasheet: nothing due → no crawl", len(crawled) == 3 and n == 0)
++STATE_KV["datasheet_seeds"]["https://a"]["last"] -= 25 * 3600
++n = orchestrator._datasheet_round(Conn(), {"run_id": 5, "cfg": dcfg, "metrics": {}}, dcfg, cs, set(), [], 10)
++check("datasheet: seed due again after 24 h, already-seen PDFs skipped", crawled[-1] == "https://a" and n == 0)
++n = orchestrator._datasheet_round(Conn(), {"run_id": 6, "cfg": dcfg, "metrics": {}}, dcfg, cs, set(), [{}] * 10, 10)
++check("datasheet: skipped when the cap is already reached", n == 0 and len(crawled) == 4)
++check("datasheet: disabled by config", orchestrator._datasheet_round(
++    Conn(), {"run_id": 7, "cfg": {}, "metrics": {}}, {"use_datasheets": False}, cs, set(), [], 10) == 0)
++
++# --- 9. topic walk ---------------------------------------------------------------------
++EVENTS.clear(); STATE_KV.clear()
++pages = []
++
++
++def fake_topic(tid, per_page, cursor, min_score, query="", sort=""):
++    pages.append((tid, cursor))
++    if cursor == "*":
++        return [cand(f"{tid} p1", f"https://t/{tid}/1.pdf")], "c2"
++    return [cand(f"{tid} p2", f"https://t/{tid}/2.pdf")], None
++
++
++pc.list_openalex_topic = fake_topic
++tcfg = {"use_openalex_topics": True, "use_openalex": True,
++        "openalex_topic_names": "T11664 Fiber-reinforced polymer composites; T10219 Mechanical Behavior of Composites",
++        "openalex_topics_per_cycle": 1, "openalex_topic_page": 50, "min_relevance_score": 4}
++got = orchestrator._discover_topics(Conn(), {"run_id": 8, "cfg": tcfg, "metrics": {}}, tcfg)
++check("topics: ids parsed from config, one topic per cycle", pages == [("T11664", "*")] and len(got) == 1)
++check("topics: cursor persisted", STATE_KV.get("openalex_topic_cursor:T11664") == "c2")
++got = orchestrator._discover_topics(Conn(), {"run_id": 9, "cfg": tcfg, "metrics": {}}, tcfg)
++check("topics: round-robin to the other topic", pages[-1] == ("T10219", "*"))
++got = orchestrator._discover_topics(Conn(), {"run_id": 10, "cfg": tcfg, "metrics": {}}, tcfg)
++check("topics: back to the first topic at its saved cursor", pages[-1] == ("T11664", "c2"))
++check("topics: exhausted topic parked as done", STATE_KV.get("openalex_topic_cursor:T11664") == "done")
++got = orchestrator._discover_topics(Conn(), {"run_id": 11, "cfg": tcfg, "metrics": {}}, tcfg)
++got = orchestrator._discover_topics(Conn(), {"run_id": 12, "cfg": tcfg, "metrics": {}}, tcfg)
++check("topics: a done topic is skipped", ("T11664", "done") not in pages)
++pc.close_source("api.openalex.org", 600, "HTTP 429: budget")
++st12 = {"run_id": 13, "cfg": tcfg, "metrics": {}}
++got = orchestrator._discover_topics(Conn(), st12, tcfg)
++check("topics: closed OpenAlex → no call, one warn", got == [] and any("openalex skipped" in e[2] for e in EVENTS))
++pc.reopen_sources()
++
++# --- 10. query grid ------------------------------------------------------------------
++qs = query_grid.build()
++check("grid: a few hundred distinct intents", 200 <= len(qs) <= 600 and len(set(qs)) == len(qs))
++check("grid: deterministic", qs == query_grid.build())
++check("grid: covers PEEK, PPS and glass/carbon fibre", any("PEEK" in q for q in qs) and any("PPS" in q for q in qs)
++      and any("glass fiber" in q for q in qs) and any("carbon fiber" in q for q in qs))
++
++print()
++print("all tests passed" if not fails else f"{len(fails)} FAILED: {fails}")
++sys.exit(1 if fails else 0)

@@ -1,0 +1,2 @@
+SUPERSEDED by ..\space_update_20260928c (lanes + parallel ingestion + candidate queue, one push).
+Use this folder only if you already pushed it before "c" existed.

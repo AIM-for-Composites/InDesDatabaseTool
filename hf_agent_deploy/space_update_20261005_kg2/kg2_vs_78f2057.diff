@@ -1,0 +1,2175 @@
+diff --git a/README.md b/README.md
+index 0eba1dd..149bfd0 100644
+--- a/README.md
++++ b/README.md
+@@ -58,7 +58,7 @@ interval, so the Space works autonomously while it is up — no viewers needed.
+ | **Review Queue** | all `status != 'ok'` rows with origin filter, the figure crops behind figure-estimate rows, CSV export, origin-scoped human promote-to-ok |
+ | **Runs & Logs** | cycle history (status chips, durations, live-refreshing while a cycle runs) with per-PDF results, event stream grouped per run |
+ | **Database** | material-first browser (one expander per material with the process type and conditions of each property; 📈 marks figure-derived estimates) + raw-table browser (incl. the `figures` provenance table) with filters, pagination, CSV export |
+-| **Knowledge Graph** | every row of the three material tables (flagged rows included) as one graph: whole-database map, matrix and fiber pairs, single-node view with the measured values, their sources and processing routes; rebuilt when the tables change and swapped into the open page; JSON and Neo4j exports |
++| **Knowledge Graph** | every row of the three material tables as one graph, the review queue included and marked as such: whole-database map, matrix and fiber pairs, single-node view with the measured values; each value opens to its page, quoted sentence, flag reason, figure picture, processing route and date added; rebuilt when the tables change and swapped into the open page; JSON and Neo4j exports |
+ 
+ UI: single light theme + design system in `agent/ui_theme.py` (tokens, CSS,
+ altair theme, KPI/pill/chip/empty-state components); pages compose those
+@@ -143,40 +143,63 @@ The **Knowledge Graph** page shows the whole database as one graph and keeps it
+ current without anyone running anything.
+ 
+ - **What is in it.** `agent/kg.py` reads every row of `Polymers`, `Fibers` and
+-  `Composites_materials` through a server-side cursor (no row limit, flagged
+-  rows included, the `image` bytes left out) and builds the graph: materials,
+-  properties, property categories, polymer and fiber families, manufacturers,
+-  source documents (DOI, year and lane from `agent_doi_seen`) and process
+-  types. Every measured value keeps its status, page, SI value and route.
++  `Composites_materials` through a server-side cursor (no row limit, the
++  `image` bytes left out) and every row of `figures`, and builds the graph:
++  materials, properties, property categories, polymer and fiber families,
++  manufacturers, source documents (DOI, year and lane from `agent_doi_seen`),
++  figures and process types. Every measured value keeps its status, page, SI
++  value, route, the day it was added and the figure it was read off or cites.
++- **The review queue is in it.** Rows with `status != 'ok'` are not left out:
++  each is marked "review queue" with its status and `flag_reason`, and the
++  switch above the graph shows all values, the verified ones, or only the
++  queue (counts, map and lists follow the switch). Promoting a row in the
++  Review Queue page changes the fingerprint, so the graph follows.
++- **Where a value was found.** Opening a value (the arrow at the start of its
++  row) shows the page, the quoted sentence (`source_quote`), the model's
++  comment, the figure with its picture, the route's own name, quote, page and
++  grounding status, and the date, model and prompt version of the record.
++  These fields live in separate detail files of 2,000 values each
++  (`static/kg/d/<build>/<n>.json.gz`), fetched when a value is opened, so the
++  main file stays small as the database grows.
++- **Figures.** Every harvested figure is a node, linked to its document and to
++  the values read off it or citing it. The pictures of figures with values
++  are copied from `figures.image_bytes` to `static/kg/fig/<figure_id>.png` in
++  the background (20 per query, at most 4 minutes per run of the timer job,
++  only what is not on disk yet; after a restart this takes a few minutes).
++  `AGENT_KG_FIGURES` = `linked` (default) | `all` (every stored crop) | `off`.
+ - **When it rebuilds.** A fingerprint (per table: rows, verified rows, newest
+-  `extracted_at`, rows with a process type) is compared with the one the
+-  current graph was built from. It is read right after every cycle, every
+-  `AGENT_KG_REFRESH_MINUTES` (default 10; 0 switches the timer off) by the
+-  scheduler job `kg-refresh`, and when someone opens the page (at most every
+-  20 s). The graph is rebuilt only when the fingerprint changed, so an idle
+-  database costs three small aggregate queries per check.
++  `extracted_at`, rows with a process type; and the number of figures) is
++  compared with the one the current graph was built from. It is read right
++  after every cycle, every `AGENT_KG_REFRESH_MINUTES` (default 10; 0 switches
++  the timer off) by the scheduler job `kg-refresh`, and when someone opens the
++  page (at most every 20 s). The graph is rebuilt only when the fingerprint
++  changed, so an idle database costs four small aggregate queries per check.
+ - **How the open page follows.** The graph is written to `static/kg/`
+   (`kg-data.json`, `kg-data.json.gz`, `kg-meta.json`) and served by Streamlit
+   at `/app/static/kg/...` (`enableStaticServing` in `.streamlit/config.toml`;
+   the Dockerfile makes the folder writable; `AGENT_KG_STATIC_DIR` moves it).
+   The explorer (`agent/kg_explorer.html`, canvas + d3 from cdnjs) asks for
+   `kg-meta.json` every `AGENT_KG_POLL_SECONDS` (default 60) and swaps the new
+-  graph in, keeping the open node and the zoom. If the folder cannot be
+-  written, the data is embedded in the page instead and a reload picks up
+-  changes.
++  graph in, keeping the open node and the zoom. Each build has its own detail
++  folder (the one before is kept for pages still showing it). If the folder
++  cannot be written, the graph and the value details are embedded in the page
++  instead, a reload picks up changes, and figure pictures are not shown.
+ - **What is inferred.** Polymer and fiber families are assigned by pattern
+   rules, and property names are merged for case, spelling and a short synonym
+   list. Everything else is the database as stored. The map is computed from
+   names and counts, not simulated: the same database always gives the same
+   picture, and it shifts only where families grow.
+ - **Exports.** The published JSON can be read from outside the Space
+-  (`https://<space host>/app/static/kg/kg-data.json`). The page also offers a
+-  Neo4j zip (nodes.csv, relationships.csv, load script; one Measurement node
+-  per value). `python -m agent.kg --out DIR` writes the same files and a
+-  stand-alone explorer.html from the configured database.
+-- **Cost.** On the 1 Oct snapshot (34,768 rows): build 1.5 to 1.8 s, 4.7 MB of
+-  JSON, 0.8 MB compressed. At ten times that size: build 14 s, 41 MB / 7 MB,
+-  about 1 GB of memory at the peak of the build. No model calls.
++  (`https://<space host>/app/static/kg/kg-data.json`; `detail.dir` in it
++  names the folder of the detail files). The page also offers a Neo4j zip
++  (nodes.csv, relationships.csv, load script; one Measurement node per value
++  with its quote, flag reason, day added and review-queue mark; Figure nodes).
++  `python -m agent.kg --out DIR` writes the same files, the figure pictures
++  and a stand-alone explorer.html from the configured database.
++- **Cost.** On the 1 Oct snapshot (34,768 rows, 1,093 figures in the test
++  copy): build about 3 s, 5.6 MB of JSON, 0.9 MB compressed. At ten times the
++  rows: build about 20 s, 46 MB / 7 MB, about 0.7 GB of memory at the peak.
++  No model calls.
+ 
+ ## Figure & graph mining (in-cycle)
+ 
+diff --git a/agent/kg.py b/agent/kg.py
+index c5874e6..b2977d3 100644
+--- a/agent/kg.py
++++ b/agent/kg.py
+@@ -1,8 +1,9 @@
+ """Knowledge graph of the agent database, rebuilt from the live tables.
+ 
+ One streamed pass over every property row of Polymers / Fibers /
+-Composites_materials (no row limit; flagged rows are included and keep their
+-status) plus the DOI registry gives the data behind the Knowledge Graph page:
++Composites_materials (no row limit; rows in the review queue are included and
++keep their status), the `figures` table and the DOI registry gives the data
++behind the Knowledge Graph page:
+ 
+     (Material)-[HAS_MATRIX]->(Polymer family)       composites
+     (Material)-[HAS_FIBER]->(Fiber family)          composites
+@@ -11,17 +12,22 @@ status) plus the DOI registry gives the data behind the Knowledge Graph page:
+     (Material)-[HAS_PROPERTY]->(Property)-[IN_CATEGORY]->(Category)
+     (Material)-[REPORTED_IN]->(Source document)
+     (Material)-[PROCESSED_BY]->(Process type)       rows that carry a route
++    (Material)-[SHOWN_IN]->(Figure)-[IN_DOCUMENT]->(Source document)
+ 
+-and one compact record per measured value (value as printed, SI value, test
+-condition, status, page, processing route), so every number stays traceable
+-to a document and a page.
++and, per measured value, one compact record (value as printed, SI value, test
++condition, status, page, processing route, day added, figure) plus one detail
++record (the quoted sentence, the flag reason, comment, model, prompt, the
++route's own quote), so every number stays traceable to a document, a page and
++a sentence. The detail records are published as separate small files that the
++explorer fetches when a value is opened; the figure crops are copied from the
++`figures` table to image files the same way (`export_figures`).
+ 
+ The graph follows the database by itself. `current()` compares a cheap
+ fingerprint of the tables (row counts, verified counts, newest extraction
+-time, rows with a processing route) with the one the cached graph was built
+-from and rebuilds only when it changed; `refresh()` is the same check for the
+-scheduler, so the published files stay current with no page open. Nothing
+-here writes to the database.
++time, rows with a processing route, number of figures) with the one the cached
++graph was built from and rebuilds only when it changed; `refresh()` is the
++same check for the scheduler, so the published files stay current with no page
++open. Nothing here writes to the database.
+ 
+ What is inferred here and not by the extraction agent:
+   * polymer and fiber FAMILIES, by the pattern rules below (first match wins);
+@@ -31,7 +37,7 @@ What is inferred here and not by the extraction agent:
+     moves only what the new rows touch.
+ 
+ Standalone use (needs the same DB_* / DATABASE_URL environment as the app):
+-    python -m agent.kg --out ./kg_export      # kg-data.json(.gz), explorer.html, Neo4j CSVs
++    python -m agent.kg --out ./kg_export      # data, detail files, figures, explorer.html, Neo4j CSVs
+ """
+ from __future__ import annotations
+ 
+@@ -49,8 +55,9 @@ import os
+ import re
+ import threading
+ import time
++import shutil
+ import zipfile
+-from datetime import datetime, timezone
++from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Any, Optional
+ 
+@@ -58,7 +65,7 @@ log = logging.getLogger("agent.kg")
+ 
+ TABLES = ("Polymers", "Fibers", "Composites_materials")
+ TABLE_CLASS = {"Polymers": "Polymer", "Fibers": "Fiber", "Composites_materials": "Composite"}
+-FORMAT_VERSION = 2
++FORMAT_VERSION = 3
+ 
+ # Columns read from each material table (aliased to NULL where a table lacks
+ # one, so the builder also runs against a database from before a migration).
+@@ -70,8 +77,39 @@ _ROW_COLS = (
+     ("unit_canonical", "text"), ("value_si", "double precision"), ("status", "text"),
+     ("source_pdf", "text"), ("page", "integer"),
+     ("process_type", "text"), ("process_conditions", "text"),
++    # where and when the value was found, and why it was flagged (the detail files)
++    ("extracted_at", "text"), ("source_quote", "text"), ("flag_reason", "text"),
++    ("comments", "text"), ("model", "text"), ("prompt_version", "text"), ("origin", "text"),
++    ("figure_id", "text"), ("figure_ref", "text"),
++    ("process_name", "text"), ("process_quote", "text"), ("process_page", "integer"),
++    ("process_status", "text"),
+ )
+ 
++# One record per measured value in `meas` (positions are part of the format):
++#   0 material node   1 property node   2 source node   3 value as printed
++#   4 test condition  5 status index    6 page          7 SI value   8 SI unit
++#   9 process node or None   10 process conditions   11 day added   12 figure node
++# Trailing empty fields are dropped. The day is counted from DAY0.
++DAY0 = date(2020, 1, 1)
++
++# What does not fit a table row goes to detail files, DETAIL_SHARD values per
++# file, fetched when a value is opened: the quoted sentence, the flag reason,
++# the comment, model and prompt, and the route's own name, quote and page.
++DETAIL_SHARD = 2000
++DETAIL_FIELDS = ("quote", "flag_reason", "comments", "model", "prompt", "origin", "figure_ref",
++                 "process_name", "process_quote", "process_page", "process_status")
++_QUOTE_MAX = 600        # characters kept of a quote or comment
++
++# Figure crops are copied from the `figures` table to static files, this many
++# per query. Which ones: AGENT_KG_FIGURES = linked (default: figures that a
++# value was read off or that a value cites), all (every stored crop), off.
++FIGURE_BATCH = 20
++
++
++def figure_mode() -> str:
++    m = os.environ.get("AGENT_KG_FIGURES", "linked").strip().lower()
++    return m if m in ("linked", "all", "off") else "linked"
++
+ # Known statuses keep a fixed index (the explorer labels them); any other
+ # status the pipeline writes later is appended and shown by its own name.
+ STATUS = ["ok", "figure_estimate", "unit_review", "unverified", "out_of_range", "empty_value"]
+@@ -294,6 +332,10 @@ def fingerprint(conn) -> str:
+             cur.execute(f"SELECT count(*), {ok}, {newest}, {proc} FROM {_q(t)}")
+             n, n_ok, mx, n_proc = cur.fetchone()
+         parts.append(f"{t}:{n}:{n_ok}:{mx}:{n_proc}")
++    if "figure_id" in _columns(conn, "figures"):
++        with conn.cursor() as cur:
++            cur.execute("SELECT count(*) FROM figures")
++            parts.append(f"figures:{cur.fetchone()[0]}")
+     try:
+         conn.rollback()
+     except Exception:
+@@ -301,6 +343,46 @@ def fingerprint(conn) -> str:
+     return "|".join(parts)
+ 
+ 
++_FIG_NO = re.compile(r"^\s*(fig(?:ure)?|scheme|table|chart)\s*\.?\s*(S?\d+[a-z]?)", re.I)
++_FIG_WORD = {"fig": "Fig.", "figure": "Fig.", "scheme": "Scheme", "table": "Table", "chart": "Chart"}
++
++
++def figure_label(caption: str, page: Any) -> str:
++    """'Fig. 8, p. 9' from a caption that starts with its number; 'Figure, p. 9' otherwise."""
++    m = _FIG_NO.match(caption or "")
++    head = f"{_FIG_WORD[m.group(1).lower()]} {m.group(2)}" if m else "Figure"
++    return f"{head}, p. {page}" if page not in (None, "") else head
++
++
++def _figures(conn) -> dict[str, dict]:
++    """figure_id -> what the `figures` table knows about it (never the image bytes)."""
++    have = _columns(conn, "figures")
++    if "figure_id" not in have:
++        return {}
++
++    def col(c: str, typ: str = "text") -> str:
++        return _q(c) if c in have else f"NULL::{typ} AS {_q(c)}"
++
++    img = "(image_bytes IS NOT NULL)" if "image_bytes" in have else "false"
++    out: dict[str, dict] = {}
++    try:
++        with conn.cursor() as cur:
++            cur.execute(f"SELECT figure_id, {col('source_pdf')}, {col('page', 'integer')}, "
++                        f"{col('caption')}, {col('figure_kind')}, {col('mining_status')}, "
++                        f"{img} AS has_img, {col('width_px', 'integer')}, "
++                        f"{col('height_px', 'integer')} FROM figures")
++            for fid, src, page, cap, kind, mstat, has_img, w, h in cur.fetchall():
++                fid = clean(fid)
++                if fid:
++                    out[fid] = {"src": clean(src), "page": page, "cap": clean(cap),
++                                "kind": clean(kind) or "other", "ms": clean(mstat),
++                                "img": bool(has_img), "w": w, "h": h}
++        conn.rollback()
++    except Exception:
++        conn.rollback()
++    return out
++
++
+ def _provenance(conn) -> dict[str, dict]:
+     """filename -> {doi, title, year, lane} from the agent's DOI registry."""
+     out: dict[str, dict] = {}
+@@ -348,11 +430,37 @@ def _mode(counter: Optional[dict]) -> str:
+     return max(counter.items(), key=lambda kv: (kv[1], kv[0]))[0]
+ 
+ 
++def _day(ts: Any) -> Optional[int]:
++    """Days from DAY0 to the date at the start of a timestamp string; None if unreadable."""
++    s = str(ts or "")[:10]
++    try:
++        return (date(int(s[0:4]), int(s[5:7]), int(s[8:10])) - DAY0).days
++    except (ValueError, IndexError):
++        return None
++
++
++def _cut(s: Any, n: int = _QUOTE_MAX) -> str:
++    s = clean(s)
++    return s if len(s) <= n else s[:n - 1] + "…"
++
++
+ def build(conn) -> dict:
+     """Read every property row and return the explorer data (a JSON-able dict)."""
++    return build_all(conn)[0]
++
++
++def build_all(conn, pack: bool = False) -> tuple[dict, list]:
++    """The explorer data and, in the same order as its `meas`, one detail
++    record per value (DETAIL_FIELDS; model, prompt and origin as indexes into
++    the tables in data['detail']).
++
++    With `pack`, the second item is the detail files instead (gzipped JSON,
++    DETAIL_SHARD records each), compressed while the rows stream by, so the
++    quoted sentences of a large database never sit in memory all at once."""
+     t0 = time.time()
+     prov = _provenance(conn)
+     ingested = _ingested(conn)
++    fig_meta = _figures(conn)
+ 
+     nodes: list[dict] = []
+     index: dict[tuple, int] = {}
+@@ -372,11 +480,36 @@ def build(conn) -> dict:
+     e_mp: dict[tuple, list] = {}         # (material, property) -> [n, n_ok]
+     e_ms: dict[tuple, list] = {}         # (material, source)
+     e_mk: dict[tuple, list] = {}         # (material, process type)
++    e_mg: dict[tuple, list] = {}         # (material, figure)
+     meas: list[list] = []
++    details: list[list] = []
++    shards: list[bytes] = []
+     canon_cache: dict[str, str] = {}
+     by_table = {}
+     by_status: dict[str, int] = collections.Counter()
+-    n_proc_rows = 0
++    by_origin: dict[str, int] = collections.Counter()
++    n_proc_rows = n_fig_rows = 0
++    newest_day: Optional[int] = None
++    tables: dict[str, dict] = {"model": {}, "prompt": {}, "origin": {}}
++
++    def tix(kind: str, value: Any) -> Any:
++        """Index of a short repeated string in its table ('' stays '')."""
++        v = clean(value)
++        if not v:
++            return ""
++        t = tables[kind]
++        i = t.get(v)
++        if i is None:
++            i = t[v] = len(t)
++        return i
++
++    def bump(emap: dict, key: tuple, ok: bool) -> None:
++        w = emap.get(key)
++        if w is None:
++            emap[key] = [1, 1 if ok else 0]
++        else:
++            w[0] += 1
++            w[1] += ok
+ 
+     for table in TABLES:
+         have = _columns(conn, table)
+@@ -390,7 +523,9 @@ def build(conn) -> dict:
+             cur.itersize = 5000
+             cur.execute(_select(table, have))
+             for (mkey, abbr, grade, mfr, matrix, fiber, mclass, section, pname, cond, value,
+-                 unit, value_raw, unit_c, value_si, status, src, page, ptype, pcond) in cur:
++                 unit, value_raw, unit_c, value_si, status, src, page, ptype, pcond,
++                 added, quote, reason, comments, model, prompt, origin, fig_id, fig_ref,
++                 route_name, route_quote, route_page, route_status) in cur:
+                 by_table[table] += 1
+                 mkey = clean(mkey) or clean(abbr) or clean(grade) or "(unlabeled)"
+                 mi = node(("M", table, mkey), t="M", tb=table, n=0, v=0)
+@@ -407,7 +542,17 @@ def build(conn) -> dict:
+                             d[val] = d.get(val, 0) + 1
+                 st = status or "ok"
+                 by_status[st] += 1
++                by_origin[clean(origin) or "text"] += 1
+                 ok = st == "ok"
++                day = _day(added)
++                if day is not None:
++                    if newest_day is None or day > newest_day:
++                        newest_day = day
++                    md = nodes[mi]
++                    if "d0" not in md or day < md["d0"]:
++                        md["d0"] = day
++                    if "d1" not in md or day > md["d1"]:
++                        md["d1"] = day
+                 raw_name = pname or ""
+                 pc = canon_cache.get(raw_name)
+                 if pc is None:
+@@ -429,13 +574,8 @@ def build(conn) -> dict:
+                     nd = nodes[i]
+                     nd["n"] += 1
+                     nd["v"] += ok
+-                for emap, key in ((e_mp, (mi, pi)), (e_ms, (mi, si))):
+-                    w = emap.get(key)
+-                    if w is None:
+-                        emap[key] = [1, 1 if ok else 0]
+-                    else:
+-                        w[0] += 1
+-                        w[1] += ok
++                bump(e_mp, (mi, pi), ok)
++                bump(e_ms, (mi, si), ok)
+                 val = clean(value_raw) or clean(value)
+                 unit = clean(unit)
+                 if unit and unit.lower() not in val.lower():
+@@ -446,23 +586,70 @@ def build(conn) -> dict:
+                     statuses.append(st)
+                 rec = [mi, pi, si, val, clean(cond), sx, page if page is not None else "",
+                        _num(value_si), clean(unit_c)]
++                ki = gi = None
++                route_cond = ""
+                 ptype = clean(ptype)
+                 if ptype:
+                     n_proc_rows += 1
+                     ki = node(("K", ptype), t="K", l=ptype, n=0, v=0)
+                     nodes[ki]["n"] += 1
+                     nodes[ki]["v"] += ok
+-                    w = e_mk.get((mi, ki))
+-                    if w is None:
+-                        e_mk[(mi, ki)] = [1, 1 if ok else 0]
+-                    else:
+-                        w[0] += 1
+-                        w[1] += ok
+-                    rec.append(ki)
+-                    rec.append(clean(pcond))
++                    bump(e_mk, (mi, ki), ok)
++                    route_cond = clean(pcond)
++                fig_id = clean(fig_id)
++                if fig_id:
++                    n_fig_rows += 1
++                    gi = node(("G", fig_id), t="G", f=fig_id, n=0, v=0)
++                    nodes[gi]["n"] += 1
++                    nodes[gi]["v"] += ok
++                    bump(e_mg, (mi, gi), ok)
++                tail = [ki, route_cond, day, gi]
++                while tail and tail[-1] in (None, ""):
++                    tail.pop()
++                rec.extend(tail)
+                 meas.append(rec)
++                det = [_cut(quote), _cut(reason, 300), _cut(comments), tix("model", model),
++                       tix("prompt", prompt), tix("origin", origin), _cut(fig_ref, 40),
++                       _cut(route_name, 200), _cut(route_quote), route_page or "",
++                       clean(route_status)]
++                while det and det[-1] == "":
++                    det.pop()
++                details.append(det)
++                if pack and len(details) == DETAIL_SHARD:
++                    shards.extend(encode_details(details))
++                    details = []
+         conn.rollback()   # end the read-only transaction the cursor ran in
+ 
++    # ---- figures: every harvested figure, with or without values -----------
++    for fid in fig_meta:
++        node(("G", fid), t="G", f=fid, n=0, v=0)
++    n_fig_img = n_fig_shown = 0
++    pictures = figure_mode()
++    for gi, nd in enumerate(nodes):
++        if nd["t"] != "G":
++            continue
++        f = fig_meta.get(nd["f"]) or {}
++        nd["l"] = figure_label(f.get("cap", ""), f.get("page"))
++        nd["k"] = f.get("kind") or "other"
++        if f.get("page") is not None:
++            nd["pg"] = f["page"]
++        if f.get("cap"):
++            nd["cap"] = _cut(f["cap"], 420)
++        if f.get("img"):
++            n_fig_img += 1
++            # `img`: the picture is copied to a file the explorer can show;
++            # `dbimg`: it stays in the database only (see figure_mode)
++            if pictures == "all" or (pictures == "linked" and nd["n"]):
++                nd["img"] = 1
++                n_fig_shown += 1
++                if f.get("w") and f.get("h"):
++                    nd["w"], nd["h"] = f["w"], f["h"]
++            else:
++                nd["dbimg"] = 1
++        si = index.get(("S", f.get("src", ""))) if f.get("src") else None
++        if si is not None:
++            nd["s"] = si
++
+     # ---- materials: label, families, manufacturer ---------------------------
+     edges: list[list] = []
+     fam_of: dict[int, tuple] = {}
+@@ -503,11 +690,12 @@ def build(conn) -> dict:
+             edges.append([mi, ui, "MADE_BY"])
+             fam_members[ui].append(mi)
+ 
+-    # families and manufacturers count materials (n) and materials with at
+-    # least one verified value (v)
++    # families and manufacturers count materials: all (n), those with at least
++    # one verified value (v), those with at least one value in the review queue (q)
+     for hub, members in fam_members.items():
+         nodes[hub]["n"] = len(members)
+         nodes[hub]["v"] = sum(1 for m in members if nodes[m]["v"])
++        nodes[hub]["q"] = sum(1 for m in members if nodes[m]["n"] > nodes[m]["v"])
+ 
+     # ---- properties: category ---------------------------------------------
+     for pi, sd in secs.items():
+@@ -534,9 +722,13 @@ def build(conn) -> dict:
+         if ingested.get(fn):
+             nd["ing"] = ingested[fn]
+ 
+-    for emap, typ in ((e_mp, "HAS_PROPERTY"), (e_ms, "REPORTED_IN"), (e_mk, "PROCESSED_BY")):
++    for emap, typ in ((e_mp, "HAS_PROPERTY"), (e_ms, "REPORTED_IN"), (e_mk, "PROCESSED_BY"),
++                      (e_mg, "SHOWN_IN")):
+         for (a_, b_), (w, wok) in emap.items():
+             edges.append([a_, b_, typ, w, wok])
++    for gi, nd in enumerate(nodes):
++        if nd["t"] == "G" and "s" in nd:
++            edges.append([gi, nd["s"], "IN_DOCUMENT"])
+ 
+     extra = layout(nodes, fam_of, e_ms)
+ 
+@@ -545,9 +737,14 @@ def build(conn) -> dict:
+     n_ok = by_status.get("ok", 0)
+     for nd in nodes:
+         nd.pop("_key", None)
++
++    def names(kind: str) -> list:
++        return [k for k, _ in sorted(tables[kind].items(), key=lambda kv: kv[1])]
++
+     data = {
+         "v": FORMAT_VERSION,
+         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
++        "day0": DAY0.isoformat(),
+         "counts": {
+             "rows": n_rows, "verified": n_ok, "flagged": n_rows - n_ok,
+             "values": len(meas),
+@@ -555,17 +752,30 @@ def build(conn) -> dict:
+             "manufacturers": counts["U"], "polymer_families": counts["P"],
+             "fiber_families": counts["F"], "categories": counts["C"],
+             "process_types": counts["K"], "rows_with_process": n_proc_rows,
++            "figures": counts["G"], "figures_with_image": n_fig_img, "figures_shown": n_fig_shown,
++            "figures_with_values": sum(1 for nd in nodes if nd["t"] == "G" and nd["n"]),
++            "rows_with_figure": n_fig_rows,
++            "newest": (DAY0 + timedelta(days=newest_day)).isoformat() if newest_day is not None else "",
+             "edges": len(edges), "by_table": by_table, "by_status": dict(by_status),
++            "by_origin": dict(by_origin),
+         },
+         "status": statuses,
+         "nodes": nodes,
+         "edges": edges,
+         "meas": meas,
++        # where the per-value detail files are, and how to read them; `dir`
++        # is filled in when the graph is published
++        "detail": {"shard": DETAIL_SHARD, "n": math.ceil(len(meas) / DETAIL_SHARD),
++                   "fields": list(DETAIL_FIELDS), "models": names("model"),
++                   "prompts": names("prompt"), "origins": names("origin")},
+         "clusters": extra["clusters"],
+         "groups": extra["groups"],
+         "build_seconds": round(time.time() - t0, 2),
+     }
+-    return data
++    if pack:
++        shards.extend(encode_details(details))
++        return data, shards
++    return data, details
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -573,7 +783,11 @@ def build(conn) -> dict:
+ # ---------------------------------------------------------------------------
+ _GOLDEN = math.pi * (3.0 - math.sqrt(5.0))
+ _SPACING = 7.5          # distance scale between neighbouring material dots
++_FIG_SPACING = 5.5      # ... and between figure marks
+ _TOP_PROPS = 14         # properties shown per category on the map
++FIGURE_KIND_LABEL = {"property_plot": "Property plots", "table_image": "Tables as images",
++                     "micrograph": "Micrographs", "photo": "Photos", "schematic": "Schematics",
++                     "chemical_structure": "Chemical structures", "other": "Other figures"}
+ 
+ 
+ def _h(s: str) -> float:
+@@ -694,16 +908,32 @@ def layout(nodes: list[dict], fam_of: dict, e_ms: dict) -> dict:
+                      key=lambda i: (-nodes[i]["n"], nodes[i]["l"]))
+     k_r = (26.0 + 12.0 * math.sqrt(len(k_nodes))) if k_nodes else 0.0
+ 
++    # ---- figures that carry values: one disc per kind of figure -------------
++    fig_kind: dict[tuple, list] = collections.defaultdict(list)
++    for i, nd in enumerate(nodes):
++        if nd["t"] == "G" and nd.get("n"):
++            fig_kind[("G", nd.get("k") or "other")].append(i)
++    g_info = {cid: _FIG_SPACING * math.sqrt(len(mem) + 3.6) + 10.0 for cid, mem in fig_kind.items()}
++    packed["G"] = _pack([(cid, _step(r)) for cid, r in g_info.items()]) if g_info else {}
++    extent["G"] = max((math.hypot(x, y) + g_info[cid] for cid, (x, y) in packed["G"].items()),
++                      default=0.0)
++
+     # ---- where the groups sit ---------------------------------------------
+     gap = 70.0
+     cx_p = -(extent["P"] + gap / 2) if extent["P"] else 0.0
+     cx_f = (extent["F"] + gap / 2) if extent["F"] else 0.0
+     top_y = -(max(extent["P"], extent["F"], 60.0) + gap + extent["R"])
+-    bot_y = max(extent["P"], extent["F"], 60.0) + gap + max(extent["O"], k_r, 30.0)
+-    cx_o = -(k_r + gap / 2) if (extent["O"] and k_r) else 0.0
+-    cx_k = (extent["O"] + gap / 2) if (extent["O"] and k_r) else 0.0
+-    centre = {"P": (cx_p, 0.0), "F": (cx_f, 0.0), "O": (cx_o, bot_y), "R": (0.0, top_y),
+-              "K": (cx_k, bot_y)}
++    # bottom row, left to right: materials without a family, processing
++    # routes, figures; centred as a row
++    row = [(g, r) for g, r in (("O", extent["O"]), ("K", k_r), ("G", extent["G"])) if r]
++    bot_y = max(extent["P"], extent["F"], 60.0) + gap + max([r for _, r in row] + [30.0])
++    width = sum(2 * r for _, r in row) + gap * max(0, len(row) - 1)
++    centre = {"P": (cx_p, 0.0), "F": (cx_f, 0.0), "R": (0.0, top_y),
++              "O": (0.0, bot_y), "K": (0.0, bot_y), "G": (0.0, bot_y)}
++    x = -width / 2
++    for g, r in row:
++        centre[g] = (x + r, bot_y)
++        x += 2 * r + gap
+ 
+     def put(i: int, x: float, y: float) -> None:
+         nodes[i]["x"] = int(round(x))
+@@ -765,10 +995,27 @@ def layout(nodes: list[dict], fam_of: dict, e_ms: dict) -> dict:
+                          "rd": int(round(k_r)), "l": "Processing routes", "g": "process",
+                          "n": len(k_nodes)})
+ 
++    for cid, mem in fig_kind.items():
++        gx, gy = centre["G"]
++        px, py = packed["G"][cid]
++        cx, cy = gx + px, gy + py
++        label = FIGURE_KIND_LABEL.get(cid[1], cid[1].replace("_", " ").capitalize())
++        phase = 2 * math.pi * _h("fig:" + cid[1])
++        # figures of one document sit next to each other along the spiral
++        mem = sorted(mem, key=lambda i: (nodes[nodes[i]["s"]].get("f", "") if "s" in nodes[i] else "",
++                                         nodes[i].get("pg") or 0, nodes[i]["f"]))
++        for j, gi in enumerate(mem, start=1):
++            rr = _FIG_SPACING * math.sqrt(j + 0.6)
++            th = j * _GOLDEN + phase
++            put(gi, cx + rr * math.cos(th), cy + rr * math.sin(th))
++        clusters.append({"x": int(round(cx)), "y": int(round(cy)), "r": int(round(g_info[cid])),
++                         "rd": int(round(g_info[cid])), "l": label, "g": "figure", "n": len(mem)})
++
+     groups = []
+     titles = {"P": "Matrix families", "F": "Reinforcement families",
+-              "O": "No family recognized", "R": "Properties", "K": "Processing routes"}
+-    for g in ("P", "F", "O", "R"):
++              "O": "No family recognized", "R": "Properties", "K": "Processing routes",
++              "G": "Figures with values"}
++    for g in ("P", "F", "O", "R", "G"):
+         if extent[g]:
+             groups.append({"x": int(round(centre[g][0])), "y": int(round(centre[g][1])),
+                            "r": int(round(extent[g])), "l": titles[g]})
+@@ -786,7 +1033,10 @@ class Snapshot:
+     counts: dict
+     json: bytes
+     gz: bytes
+-    static: Optional[dict] = None        # {"json": url, "gz": url} once published
++    details: list = dataclasses.field(default_factory=list)   # gzipped JSON, DETAIL_SHARD values each
++    build_id: str = ""                   # names the folder the detail files are published in
++    figure_ids: list = dataclasses.field(default_factory=list)   # figures whose picture the explorer shows
++    static: Optional[dict] = None        # URLs of the published files, once published
+     _neo4j: Optional[bytes] = None
+ 
+     @property
+@@ -796,17 +1046,40 @@ class Snapshot:
+     def data(self) -> dict:
+         return json.loads(self.json.decode("utf-8"))
+ 
++    def detail_records(self) -> list:
++        """Every detail record, in the order of `meas`."""
++        out: list = []
++        for blob in self.details:
++            out.extend(json.loads(gzip.decompress(blob).decode("utf-8")))
++        return out
++
++    def details_gz(self) -> bytes:
++        """All detail files as one (a list of the per-file lists), for a page
++        that embeds its data instead of fetching it."""
++        shards = [json.loads(gzip.decompress(b).decode("utf-8")) for b in self.details]
++        return gzip.compress(_dumps(shards), compresslevel=6, mtime=0)
++
+     def neo4j_zip(self) -> bytes:
+         if self._neo4j is None:
+-            self._neo4j = neo4j_zip(self.data())
++            self._neo4j = neo4j_zip(self.data(), self.detail_records())
+         return self._neo4j
+ 
+ 
++def _dumps(obj: Any) -> bytes:
++    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
++
++
+ def encode(data: dict) -> tuple[bytes, bytes]:
+-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
++    raw = _dumps(data)
+     return raw, gzip.compress(raw, compresslevel=6, mtime=0)
+ 
+ 
++def encode_details(details: list) -> list:
++    """The detail records as gzipped JSON files of DETAIL_SHARD values each."""
++    return [gzip.compress(_dumps(details[k:k + DETAIL_SHARD]), compresslevel=6, mtime=0)
++            for k in range(0, len(details), DETAIL_SHARD)]
++
++
+ def static_dir() -> Path:
+     """`static/kg` next to app.py: Streamlit serves it at /app/static/kg/ when
+     server.enableStaticServing is on (the Dockerfile makes it writable)."""
+@@ -824,16 +1097,34 @@ def publish(snap: Snapshot) -> Optional[dict]:
+     d = static_dir()
+     try:
+         d.mkdir(parents=True, exist_ok=True)
++
++        def put(path: Path, blob: bytes) -> None:
++            tmp = path.with_name(path.name + ".tmp")
++            tmp.write_bytes(blob)
++            os.replace(tmp, path)
++
++        # The detail files go first, into a folder of their own per build: a
++        # page that still shows the previous graph keeps reading the previous
++        # folder (value positions differ between builds).
++        ddir = d / "d" / (snap.build_id or snap.version)
++        ddir.mkdir(parents=True, exist_ok=True)
++        for k, blob in enumerate(snap.details):
++            put(ddir / f"{k}.json.gz", blob)
+         meta = {"generated_at": snap.built_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "version": snap.version, "counts": snap.counts,
+-                "files": {"json": "kg-data.json", "gz": "kg-data.json.gz"}}
++                "files": {"json": "kg-data.json", "gz": "kg-data.json.gz",
++                          "details": f"d/{ddir.name}/<n>.json.gz", "figures": "fig/<figure_id>.png"}}
+         for name, blob in (("kg-data.json", snap.json), ("kg-data.json.gz", snap.gz),
+                            ("kg-meta.json", json.dumps(meta, indent=1).encode("utf-8"))):
+-            tmp = d / (name + ".tmp")
+-            tmp.write_bytes(blob)
+-            os.replace(tmp, d / name)
++            put(d / name, blob)
++        # keep this build's folder and the one before it
++        old = sorted((p for p in (d / "d").iterdir() if p.is_dir() and p.name != ddir.name),
++                     key=lambda p: p.stat().st_mtime, reverse=True)
++        for p in old[1:]:
++            shutil.rmtree(p, ignore_errors=True)
+         snap.static = {"json": f"{STATIC_URL}/kg-data.json", "gz": f"{STATIC_URL}/kg-data.json.gz",
+-                       "meta": f"{STATIC_URL}/kg-meta.json"}
++                       "meta": f"{STATIC_URL}/kg-meta.json", "base": f"{STATIC_URL}/",
++                       "fig": f"{STATIC_URL}/fig/"}
+         return snap.static
+     except Exception as exc:
+         log.info("knowledge graph not published as static files (%s); the page embeds it", exc)
+@@ -841,6 +1132,75 @@ def publish(snap: Snapshot) -> Optional[dict]:
+         return None
+ 
+ 
++_SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")
++
++
++def figure_file(figure_id: str) -> str:
++    """File name of a figure crop under static/kg/fig/ (also used by the explorer)."""
++    return _SAFE_ID.sub("_", figure_id) + ".png"
++
++
++def export_figures(conn=None, seconds: float = 240.0, ids: Optional[list] = None) -> dict:
++    """Copy the pictures the explorer shows (the current graph's figures with
++    `img`, or `ids`) from the `figures` table to static/kg/fig/, those not on
++    disk yet. Figures with most values go first. Stops after `seconds`; the
++    next call continues. Returns {"total", "on_disk", "written", "left"}."""
++    out = {"total": 0, "on_disk": 0, "written": 0, "left": 0}
++    own = conn is None
++    t0 = time.time()
++    if ids is None:
++        ids = list(_snap.figure_ids) if _snap is not None else []
++    wanted = set(ids)
++    if not wanted:
++        return out
++    try:
++        fdir = static_dir() / "fig"
++        fdir.mkdir(parents=True, exist_ok=True)
++        if own:
++            conn = _connect()
++        have = _columns(conn, "figures")
++        if "figure_id" not in have or "image_bytes" not in have:
++            return out
++        order = "COALESCE(n_values, 0) DESC, figure_id" if "n_values" in have else "figure_id"
++        with conn.cursor() as cur:
++            cur.execute(f"SELECT figure_id FROM figures WHERE image_bytes IS NOT NULL ORDER BY {order}")
++            ids = [r[0] for r in cur.fetchall() if r[0] in wanted]
++        conn.rollback()
++        on_disk = {p.name for p in fdir.iterdir() if p.suffix == ".png"}
++        todo = [i for i in ids if figure_file(i) not in on_disk]
++        out.update(total=len(ids), on_disk=len(ids) - len(todo), left=len(todo))
++        for k in range(0, len(todo), FIGURE_BATCH):
++            if time.time() - t0 > seconds:
++                break
++            with conn.cursor() as cur:
++                cur.execute("SELECT figure_id, image_bytes FROM figures WHERE figure_id = ANY(%s)",
++                            (todo[k:k + FIGURE_BATCH],))
++                rows = cur.fetchall()
++            conn.rollback()
++            for fid, blob in rows:
++                if not blob:
++                    continue
++                path = fdir / figure_file(fid)
++                tmp = path.with_name(path.name + ".tmp")
++                tmp.write_bytes(bytes(blob))
++                os.replace(tmp, path)
++                out["written"] += 1
++        out["on_disk"] += out["written"]
++        out["left"] = out["total"] - out["on_disk"]
++        if out["written"]:
++            log.info("knowledge graph: %s figure pictures copied in %.0fs (%s of %s on disk)",
++                     out["written"], time.time() - t0, out["on_disk"], out["total"])
++    except Exception as exc:
++        log.info("knowledge graph: figure pictures not copied (%s)", exc)
++    finally:
++        if own and conn is not None:
++            try:
++                conn.close()
++            except Exception:
++                pass
++    return out
++
++
+ _lock = threading.Lock()
+ _snap: Optional[Snapshot] = None
+ _checked_at = 0.0
+@@ -854,16 +1214,23 @@ def _connect():
+ 
+ def _rebuild(conn, fp: str) -> Snapshot:
+     t0 = time.time()
+-    data = build(conn)
++    data, shards = build_all(conn, pack=True)
++    build_id = hashlib.md5((fp + "|" + data["generated_at"]).encode()).hexdigest()[:12]
++    data["detail"]["dir"] = "d/" + build_id
+     raw, gz = encode(data)
+     snap = Snapshot(fingerprint=fp, built_at=datetime.now(timezone.utc),
+-                    seconds=round(time.time() - t0, 2), counts=data["counts"], json=raw, gz=gz)
++                    seconds=round(time.time() - t0, 2), counts=data["counts"], json=raw, gz=gz,
++                    details=shards, build_id=build_id,
++                    figure_ids=[n["f"] for n in data["nodes"] if n["t"] == "G" and n.get("img")])
+     publish(snap)
+     c = data["counts"]
+     log.info("knowledge graph rebuilt in %.1fs: %s rows, %s materials, %s properties, "
+-             "%s sources (%.1f MB json, %.1f MB gz)", snap.seconds, f"{c['rows']:,}",
+-             f"{c['materials']:,}", f"{c['properties']:,}", f"{c['sources']:,}",
+-             len(raw) / 1e6, len(gz) / 1e6)
++             "%s sources, %s figures of which %s shown (%.1f MB json, %.1f MB gz, %.1f MB of "
++             "details in %s files)",
++             snap.seconds, f"{c['rows']:,}", f"{c['materials']:,}", f"{c['properties']:,}",
++             f"{c['sources']:,}", f"{c['figures']:,}", f"{c['figures_shown']:,}",
++             len(raw) / 1e6, len(gz) / 1e6,
++             sum(len(b) for b in snap.details) / 1e6, len(snap.details))
+     return snap
+ 
+ 
+@@ -918,7 +1285,7 @@ def reset() -> None:
+ # Neo4j export
+ # ---------------------------------------------------------------------------
+ _LABEL = {"M": "Material", "P": "Polymer", "F": "Fiber", "R": "Property", "S": "Source",
+-          "U": "Manufacturer", "C": "Category", "K": "Process"}
++          "U": "Manufacturer", "C": "Category", "K": "Process", "G": "Figure"}
+ 
+ _CYPHER = """// AIM composites knowledge graph: load into Neo4j 5
+ // Put nodes.csv and relationships.csv in the database's import folder, then run this file.
+@@ -934,7 +1301,10 @@ CALL { WITH r
+       n.year = r.year, n.value = r.value, n.value_si = toFloatOrNull(r.value_si),
+       n.unit_canonical = r.unit_canonical, n.test_condition = r.test_condition, n.status = r.status,
+       n.page = r.page, n.process_type = r.process_type, n.process_conditions = r.process_conditions,
+-      n.measurements = toIntegerOrNull(r.measurements), n.verified = toIntegerOrNull(r.verified)
++      n.measurements = toIntegerOrNull(r.measurements), n.verified = toIntegerOrNull(r.verified),
++      n.added = r.added, n.origin = r.origin, n.source_quote = r.source_quote,
++      n.flag_reason = r.flag_reason, n.in_review_queue = (r.in_review_queue = 'yes'),
++      n.figure_kind = r.figure_kind, n.caption = r.caption, n.figure_id = r.figure_id
+ } IN TRANSACTIONS OF 5000 ROWS;
+ 
+ MATCH (n:Node) WHERE n.kind = 'Material' SET n:Material;
+@@ -945,6 +1315,7 @@ MATCH (n:Node) WHERE n.kind = 'Source' SET n:Source;
+ MATCH (n:Node) WHERE n.kind = 'Manufacturer' SET n:Manufacturer;
+ MATCH (n:Node) WHERE n.kind = 'Category' SET n:Category;
+ MATCH (n:Node) WHERE n.kind = 'Process' SET n:Process;
++MATCH (n:Node) WHERE n.kind = 'Figure' SET n:Figure;
+ MATCH (n:Node) WHERE n.kind = 'Measurement' SET n:Measurement;
+ 
+ LOAD CSV WITH HEADERS FROM 'file:///relationships.csv' AS r
+@@ -966,13 +1337,20 @@ CALL { WITH r
+ // 2. Which processing routes were used for a matrix family
+ // MATCH (:Polymer {name:'PEEK'})<-[:HAS_MATRIX|IS_A]-(m:Material)-[:HAS_MEASUREMENT]->(x)-[:MADE_WITH]->(k:Process)
+ // RETURN k.name, count(DISTINCT m) AS materials, count(x) AS values ORDER BY values DESC;
++// 3. Everything waiting in the review queue for one document, with the reason and the figure it was read from
++// MATCH (s:Source)<-[:REPORTED_IN]-(x:Measurement {in_review_queue: true}) WHERE s.doi = '10.xxxx/yyyy'
++// OPTIONAL MATCH (x)-[:FROM_FIGURE]->(g:Figure)
++// RETURN x.name, x.status, x.flag_reason, x.page, g.name, g.caption;
+ """
+ 
+ 
+-def neo4j_zip(data: dict) -> bytes:
++def neo4j_zip(data: dict, details: Optional[list] = None) -> bytes:
+     """nodes.csv + relationships.csv + load script, with one Measurement node
+-    per value (the full graph, not the aggregated edges)."""
++    per value (the full graph, not the aggregated edges). With `details`
++    (Snapshot.detail_records()) every Measurement also carries its quote and
++    flag reason."""
+     nodes, status = data["nodes"], data["status"]
++    origins = (data.get("detail") or {}).get("origins") or []
+     nid = lambda i: f"{nodes[i]['t']}{i}"  # noqa: E731
+     nbuf, rbuf = io.StringIO(), io.StringIO()
+     nw, rw = csv.writer(nbuf), csv.writer(rbuf)
+@@ -980,29 +1358,45 @@ def neo4j_zip(data: dict) -> bytes:
+                  "matrix_as_reported", "fiber_as_reported", "manufacturer_as_reported",
+                  "category", "lane", "pdf_filename", "doi", "year", "measurements", "verified",
+                  "value", "value_si", "unit_canonical", "test_condition", "status", "page",
+-                 "process_type", "process_conditions"])
++                 "process_type", "process_conditions", "added", "origin", "source_quote",
++                 "flag_reason", "in_review_queue", "figure_kind", "caption", "figure_id"])
+     for i, n in enumerate(nodes):
++        fig = n["t"] == "G"
+         nw.writerow([nid(i), _LABEL.get(n["t"], n["t"]), n.get("l", ""), n.get("c", ""),
+                      n.get("ab", ""), n.get("g", ""), n.get("mx", ""), n.get("fb", ""),
+-                     n.get("mf", ""), n.get("sec", ""), n.get("lane", ""), n.get("f", ""),
++                     n.get("mf", ""), n.get("sec", ""), n.get("lane", ""),
++                     "" if fig else n.get("f", ""),
+                      n.get("doi", ""), n.get("yr", ""), n.get("n", ""), n.get("v", ""),
+-                     "", "", "", "", "", "", "", ""])
++                     "", "", "", "", "", n.get("pg", "") if fig else "", "", "",
++                     "", "", "", "", "", n.get("k", "") if fig else "", n.get("cap", ""),
++                     n.get("f", "") if fig else ""])
+     rw.writerow(["start", "end", "type"])
+     for e in data["edges"]:
+-        if e[2] in ("HAS_MATRIX", "HAS_FIBER", "IS_A", "MADE_BY", "IN_CATEGORY"):
++        if e[2] in ("HAS_MATRIX", "HAS_FIBER", "IS_A", "MADE_BY", "IN_CATEGORY", "IN_DOCUMENT"):
+             rw.writerow([nid(e[0]), nid(e[1]), e[2]])
++    ok_ix = status.index("ok") if "ok" in status else -1
+     for j, m in enumerate(data["meas"]):
+         xid = f"X{j}"
+         k = m[9] if len(m) > 9 else None
++        day = m[11] if len(m) > 11 else None
++        g = m[12] if len(m) > 12 else None
++        det = details[j] if details and j < len(details) else []
++        dget = lambda ix: det[ix] if len(det) > ix else ""  # noqa: E731
++        origin = dget(5)
+         nw.writerow([xid, "Measurement", f"{nodes[m[1]]['l']}: {m[3]}", "", "", "", "", "", "",
+                      "", "", "", "", "", "", "", m[3], "" if m[7] is None else m[7], m[8], m[4],
+                      status[m[5]] if m[5] < len(status) else "", m[6],
+-                     nodes[k]["l"] if k is not None else "", m[10] if len(m) > 10 else ""])
++                     nodes[k]["l"] if k is not None else "", m[10] if len(m) > 10 else "",
++                     (DAY0 + timedelta(days=day)).isoformat() if day is not None else "",
++                     origins[origin] if isinstance(origin, int) and origin < len(origins) else "",
++                     dget(0), dget(1), "no" if m[5] == ok_ix else "yes", "", "", ""])
+         rw.writerow([nid(m[0]), xid, "HAS_MEASUREMENT"])
+         rw.writerow([xid, nid(m[1]), "OF_PROPERTY"])
+         rw.writerow([xid, nid(m[2]), "REPORTED_IN"])
+         if k is not None:
+             rw.writerow([xid, nid(k), "MADE_WITH"])
++        if g is not None:
++            rw.writerow([xid, nid(g), "FROM_FIGURE"])
+     out = io.BytesIO()
+     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+         z.writestr("nodes.csv", nbuf.getvalue())
+@@ -1010,12 +1404,16 @@ def neo4j_zip(data: dict) -> bytes:
+         z.writestr("load_neo4j.cypher", _CYPHER)
+         z.writestr("README.txt",
+                    "AIM composites knowledge graph, generated %s from the live agent database.\n"
+-                   "%s measured values, %s materials, %s properties, %s source documents.\n"
++                   "%s measured values, %s materials, %s properties, %s source documents, "
++                   "%s figures.\n"
++                   "Measurement nodes with in_review_queue = yes are flagged rows that no person "
++                   "has checked yet; flag_reason says why. Figure pictures are not in this file: "
++                   "they are served by the Space at /app/static/kg/fig/<figure_id>.png.\n"
+                    "Families (Polymer, Fiber nodes) and merged property names are inferred by "
+                    "rules in agent/kg.py, not by the extraction agent.\n"
+                    % (data.get("generated_at", ""), f"{data['counts']['values']:,}",
+                       f"{data['counts']['materials']:,}", f"{data['counts']['properties']:,}",
+-                      f"{data['counts']['sources']:,}"))
++                      f"{data['counts']['sources']:,}", f"{data['counts'].get('figures', 0):,}"))
+     return out.getvalue()
+ 
+ 
+@@ -1027,16 +1425,24 @@ _BOOT_MARK = "/*__KG_BOOT__*/"
+ 
+ 
+ def explorer_html(*, data_url: str = "", gz_url: str = "", meta_url: str = "",
+-                  inline_gz: Optional[bytes] = None, theme: str = "dark", live: bool = True,
+-                  embedded: bool = True, title: str = "AIM Composites Knowledge Graph",
+-                  poll_seconds: int = 60) -> str:
++                  inline_gz: Optional[bytes] = None, detail_base: str = "", fig_base: str = "",
++                  inline_details_gz: Optional[bytes] = None, theme: str = "dark",
++                  live: bool = True, embedded: bool = True,
++                  title: str = "AIM Composites Knowledge Graph", poll_seconds: int = 60) -> str:
+     """The explorer with its boot configuration filled in. Give it URLs to
+     fetch the data from, or `inline_gz` to embed the data in the page. With
+     `meta_url` the open page checks that small file every `poll_seconds` and
+-    swaps in the new graph when the database has changed."""
++    swaps in the new graph when the database has changed.
++
++    `detail_base` is the folder the data file's `detail.dir` is relative to
++    (the per-value detail files); `inline_details_gz` embeds them instead.
++    `fig_base` is where the figure pictures are (`<fig_base><figure_id>.png`);
++    without it figures are listed but not shown."""
++    b64 = lambda b: base64.b64encode(b).decode("ascii") if b else ""  # noqa: E731
+     boot = {"dataUrl": data_url, "gzUrl": gz_url, "metaUrl": meta_url, "theme": theme,
+             "live": live, "embedded": embedded, "title": title, "pollSeconds": poll_seconds,
+-            "inline": base64.b64encode(inline_gz).decode("ascii") if inline_gz else ""}
++            "detailBase": detail_base, "figBase": fig_base,
++            "inline": b64(inline_gz), "inlineDetails": b64(inline_details_gz)}
+     html = _TEMPLATE.read_text(encoding="utf-8")
+     return html.replace(_BOOT_MARK, "window.KG_BOOT = " + json.dumps(boot) + ";", 1)
+ 
+@@ -1046,14 +1452,18 @@ def _main() -> int:
+     ap = argparse.ArgumentParser(description="Export the knowledge graph from the configured database")
+     ap.add_argument("--out", default="kg_export")
+     ap.add_argument("--no-neo4j", action="store_true")
++    ap.add_argument("--no-figures", action="store_true", help="do not copy the figure pictures")
+     args = ap.parse_args()
+     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+     out = Path(args.out)
+     out.mkdir(parents=True, exist_ok=True)
+     os.environ.setdefault("AGENT_KG_STATIC_DIR", str(out))
+     snap = current(force=True)
++    if not args.no_figures:
++        print("figure pictures:", export_figures(seconds=3600))
+     (out / "explorer.html").write_text(
+-        explorer_html(inline_gz=snap.gz, theme="auto", live=False, embedded=False), encoding="utf-8")
++        explorer_html(inline_gz=snap.gz, inline_details_gz=snap.details_gz(), fig_base="fig/",
++                      theme="auto", live=False, embedded=False), encoding="utf-8")
+     if not args.no_neo4j:
+         (out / "aim-kg-neo4j.zip").write_bytes(snap.neo4j_zip())
+     print(json.dumps(snap.counts, indent=1))
+diff --git a/agent/kg_explorer.html b/agent/kg_explorer.html
+index cfb0050..78035d0 100644
+--- a/agent/kg_explorer.html
++++ b/agent/kg_explorer.html
+@@ -10,7 +10,7 @@
+   --bg: #f3f5f8; --panel: #ffffff; --panel-2: #f7f9fb; --line: #dbe1e9; --line-2: #c5cdd8;
+   --fg: #17202b; --fg-2: #4c5969; --fg-3: #77838f;
+   --accent: #1c5cab; --accent-soft: #e4eefb;
+-  --m: #2a78d6; --p: #eb6834; --f: #1baf7a; --r: #eda100; --s: #e87ba4; --u: #008300; --c: #8a94a0; --k: #4a3aa7;
++  --m: #2a78d6; --p: #eb6834; --f: #1baf7a; --r: #eda100; --s: #e87ba4; --u: #008300; --c: #8a94a0; --k: #4a3aa7; --g: #0f8f9c;
+   --ok: #0f7a4d; --ok-soft: #e1f3ea; --warn: #9a5b00; --warn-soft: #fbeed6;
+   --edge: #b5bfcc; --edge-hi: #44566b; --ring: rgba(23,32,43,0.10); --ring-fill: rgba(23,32,43,0.025);
+   --display: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+@@ -22,7 +22,7 @@
+   --bg: #0e0e0e; --panel: #151515; --panel-2: #1c1c1b; --line: rgba(255,255,255,0.12); --line-2: rgba(255,255,255,0.22);
+   --fg: #f3f3f1; --fg-2: #c2c1bb; --fg-3: #8f8e88;
+   --accent: #6da7ec; --accent-soft: rgba(57,135,229,0.18);
+-  --m: #3987e5; --p: #d95926; --f: #199e70; --r: #c98500; --s: #d55181; --u: #2a9a2a; --c: #8f8e88; --k: #9085e9;
++  --m: #3987e5; --p: #d95926; --f: #199e70; --r: #c98500; --s: #d55181; --u: #2a9a2a; --c: #8f8e88; --k: #9085e9; --g: #35b6c4;
+   --ok: #5fd35f; --ok-soft: rgba(12,163,12,0.16); --warn: #fab219; --warn-soft: rgba(250,178,25,0.14);
+   --edge: #4a4a45; --edge-hi: #c2c1bb; --ring: rgba(255,255,255,0.10); --ring-fill: rgba(255,255,255,0.022);
+   color-scheme: dark;
+@@ -40,13 +40,16 @@ h1 { font: 700 18px/1.15 var(--display); margin: 0; letter-spacing: -0.01em; }
+ .sub { color: var(--fg-2); font-size: 12.5px; }
+ .sub b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+ .head-main { flex: 1 1 300px; min-width: 0; display: grid; gap: 2px; }
+-.toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg-2); }
+-.toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
++.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 6px; overflow: hidden; }
++.seg button { border: 0; background: transparent; padding: 5px 10px; font-size: 12.5px; color: var(--fg-2); }
++.seg button + button { border-left: 1px solid var(--line-2); }
++.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--fg); font-weight: 600; }
++.seg button .n { font-weight: 400; color: var(--fg-3); font-variant-numeric: tabular-nums; margin-left: 4px; }
+ .live { display: inline-flex; align-items: center; gap: 6px; }
+ .live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+ .grown { color: var(--ok); font-weight: 600; }
+ 
+-main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 270px minmax(0, 1fr) minmax(320px, 440px); gap: 0; }
++main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 270px minmax(0, 1fr) minmax(320px, 490px); gap: 0; }
+ .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+ #find { border-right: 1px solid var(--line); }
+ #detail { border-left: 1px solid var(--line); }
+@@ -66,6 +69,7 @@ main { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 270p
+ .sw.U { background: var(--u); clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%); }
+ .sw.C { background: var(--c); border-radius: 50%; }
+ .sw.K { background: transparent; border: 2.5px solid var(--k); border-radius: 50%; }
++.sw.G { background: var(--g); width: 12px; height: 8px; border-radius: 1px; }
+ #results { flex: 1 1 auto; overflow: auto; border-top: 1px solid var(--line); }
+ .res { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 8px; align-items: center; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 7px 14px; }
+ .res:hover, .res.cur { background: var(--accent-soft); }
+@@ -107,13 +111,41 @@ table.wide { min-width: 640px; }
+ th { text-align: left; font-weight: 500; color: var(--fg-3); padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line-2); white-space: nowrap; }
+ td { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+ td.v { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; overflow-wrap: normal; }
+-td.c { color: var(--fg-2); }
++/* a long descriptive value wraps instead of pushing the source column out of view */
++td.v .vv { max-width: 168px; white-space: normal; overflow-wrap: anywhere; }
++td.c { color: var(--fg-2); min-width: 84px; }
+ td.src { color: var(--fg-2); white-space: nowrap; overflow-wrap: normal; }
+ td.nm { min-width: 104px; }
++td.nm small.sub { display: block; font-size: 11.5px; margin-top: 1px; }
++td.nm small.sub .link { color: var(--fg-2); }
+ td.pr small { color: var(--fg-3); display: block; }
+-.pill { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
++.pill { display: inline-block; font: 11px/1.45 var(--body); padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+ .pill.ok { background: var(--ok-soft); color: var(--ok); }
+ .pill.fl { background: var(--warn-soft); color: var(--warn); }
++td.v small.why, td.src small.when { display: block; color: var(--fg-3); font: 11px/1.3 var(--body); white-space: nowrap; }
++.xbtn { flex: none; border: 0; background: transparent; color: var(--fg-3); padding: 0 5px 0 0; font-size: 11px; line-height: 1.6; width: 16px; }
++.lead { display: flex; align-items: flex-start; }
++.lead > span { min-width: 0; }
++.xbtn:hover { color: var(--accent); }
++tr.more-row > td { background: var(--panel-2); padding: 9px 0 10px; border-bottom: 1px solid var(--line-2); }
++/* the opened block keeps the width of the panel even when the table is wider and scrolls sideways */
++.more-in { position: sticky; left: 0; width: var(--w, auto); max-width: var(--w, none); padding: 0 10px 0 16px; }
++.more-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; font-size: 12.5px; }
++.more-grid dt { color: var(--fg-3); white-space: nowrap; }
++.more-grid dd { margin: 0; overflow-wrap: anywhere; }
++.quote { border-left: 3px solid var(--line-2); padding: 1px 0 1px 8px; color: var(--fg-2); }
++.rq-box { border: 1px solid var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 6px 9px; margin: 0 0 8px; font-size: 12.5px; }
++.rq-box b { color: var(--warn); }
++.figimg { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; background: #fff; margin: 8px 0 2px; }
++.figimg.thumb { max-height: 190px; width: auto; cursor: pointer; }
++.fig-note { font-size: 12px; color: var(--fg-3); padding: 6px 0; }
++.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 10px; }
++.gallery button { border: 1px solid var(--line); background: var(--panel-2); border-radius: 6px; padding: 5px; text-align: left; font-size: 11.5px; color: var(--fg-2); min-width: 0; }
++.gallery button:hover { border-color: var(--accent); }
++.gallery img { display: block; width: 100%; height: 96px; object-fit: contain; background: #fff; border-radius: 3px; margin-bottom: 4px; }
++.gallery .cap { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.bars { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; font-size: 13px; }
++.bars .n { color: var(--fg-2); font-variant-numeric: tabular-nums; text-align: right; }
+ .more { margin: 8px 0 14px; }
+ .stat-row { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--fg-2); margin-top: 6px; }
+ .stat-row b { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+@@ -124,7 +156,7 @@ td.pr small { color: var(--fg-3); display: block; }
+ 
+ body.embedded h1 { display: none; }
+ body.embedded header { padding: 8px 14px; }
+-body.embedded main { grid-template-columns: 250px minmax(0, 1fr) minmax(300px, 400px); }
++body.embedded main { grid-template-columns: 240px minmax(0, 1fr) minmax(300px, 480px); }
+ body.embedded { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+ @media (max-width: 1050px) {
+   html, body { height: auto; }
+@@ -144,7 +176,11 @@ body.embedded { border: 1px solid var(--line); border-radius: 10px; overflow: hi
+     <h1 id="title">AIM Composites Knowledge Graph</h1>
+     <div class="sub" id="summary">Loading the graph…</div>
+   </div>
+-  <label class="toggle" for="okOnly"><input type="checkbox" id="okOnly"> Verified values only</label>
++  <div class="seg" id="mode" role="group" aria-label="Which values to show">
++    <button data-mode="all" aria-pressed="true">All values</button>
++    <button data-mode="ok" aria-pressed="false">Verified</button>
++    <button data-mode="rq" aria-pressed="false">Review queue</button>
++  </div>
+ </header>
+ 
+ <main>
+@@ -189,17 +225,22 @@ applyTheme();
+ if (BOOT.title) { document.getElementById('title').textContent = BOOT.title; }
+ if (BOOT.embedded) document.body.classList.add('embedded');
+ 
+-const TYPE = { M: 'Material', P: 'Polymer family', F: 'Fiber family', R: 'Property', S: 'Source document', U: 'Manufacturer', C: 'Property category', K: 'Processing route' };
+-const TYPE_PL = { M: 'Materials', P: 'Polymer families', F: 'Fiber families', R: 'Properties', S: 'Sources', U: 'Manufacturers', K: 'Processing routes' };
+-const STATUS_NAME = { ok: 'verified', figure_estimate: 'graph estimate', unit_review: 'unit check', unverified: 'not found in text', out_of_range: 'out of range', empty_value: 'empty' };
+-const REL = { HAS_MATRIX: 'matrix', HAS_FIBER: 'reinforcement', IS_A: 'is a', MADE_BY: 'made by', HAS_PROPERTY: 'has values for', REPORTED_IN: 'reported in', IN_CATEGORY: 'category', PROCESSED_BY: 'made by this route', CO: 'used together' };
+-const WEIGHTED = { HAS_PROPERTY: 1, REPORTED_IN: 1, PROCESSED_BY: 1 };
++const TYPE = { M: 'Material', P: 'Polymer family', F: 'Fiber family', R: 'Property', S: 'Source document', U: 'Manufacturer', C: 'Property category', K: 'Processing route', G: 'Figure' };
++const TYPE_PL = { M: 'Materials', P: 'Polymer families', F: 'Fiber families', R: 'Properties', S: 'Sources', U: 'Manufacturers', K: 'Processing routes', G: 'Figures' };
++const STATUS_NAME = { ok: 'verified', figure_estimate: 'read off a figure', unit_review: 'unit to check', unverified: 'not found in the text', out_of_range: 'out of range', empty_value: 'empty value' };
++const ROUTE_STATUS = { grounded: 'found in the text', grounded_off_page: 'found in the text, on another page', conditions_unverified: 'a number in the conditions was not found in the text', ungrounded: 'the quoted sentence was not found in the text', unchecked: 'not checked (no text available)' };
++const FIG_KIND = { property_plot: 'Property plot', table_image: 'Table as an image', micrograph: 'Micrograph', photo: 'Photo', schematic: 'Schematic', chemical_structure: 'Chemical structure', other: 'Other figure' };
++const REL = { HAS_MATRIX: 'matrix', HAS_FIBER: 'reinforcement', IS_A: 'is a', MADE_BY: 'made by', HAS_PROPERTY: 'has values for', REPORTED_IN: 'reported in', IN_CATEGORY: 'category', PROCESSED_BY: 'made by this route', SHOWN_IN: 'values linked to this figure', IN_DOCUMENT: 'figure in this document', CO: 'used together' };
++const WEIGHTED = { HAS_PROPERTY: 1, REPORTED_IN: 1, PROCESSED_BY: 1, SHOWN_IN: 1 };
+ const HUB = 'PFU';
+ const $ = id => document.getElementById(id);
+ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+ const fmt = n => Number(n || 0).toLocaleString('en-US');
+ 
+-let D, N, adj, measBy = { m: [], p: [], s: [], k: [] }, okOnly = false, typeFilter = null, STATUS_LABEL = [], OK = 0;
++let D, N, adj, measBy = { m: [], p: [], s: [], k: [], g: [] }, mode = 'all', typeFilter = null, STATUS_LABEL = [], OK = 0;
++/* mode: 'all' every value, 'ok' verified only, 'rq' only what is waiting in the review queue */
++const keepM = m => mode === 'all' || (mode === 'ok') === (m[5] === OK);
++const MODE_WORD = { all: '', ok: 'verified ', rq: 'review-queue ' };
+ let view = { kind: 'map' }, history = [];
+ let gNodes = [], gLinks = [], sim = null, transform = null, hover = null, colors = {}, autoFit = true;
+ let mapNodes = [], mapEdges = [], mapReady = false, mapMoving = false, mapIdle = null;
+@@ -238,7 +279,8 @@ function init(data) { setData(data, false); startPolling(); }
+ function setData(data, keep) {
+   const prevKey = keep && view.kind === 'node' && N ? nodeKey(N[view.i]) : null;
+   const prevKind = keep ? view.kind : null, prevT = keep ? transform : null;
+-  D = data; N = D.nodes; measBy = { m: [], p: [], s: [], k: [] }; mapReady = false; hover = null;
++  D = data; N = D.nodes; measBy = { m: [], p: [], s: [], k: [], g: [] }; mapReady = false; hover = null; detCache = new Map();
++  DAY0 = Date.parse((D.day0 || '2020-01-01') + 'T00:00:00Z');
+   STATUS_LABEL = (D.status || []).map(s => STATUS_NAME[s] || String(s).replace(/_/g, ' '));
+   OK = Math.max(0, (D.status || ['ok']).indexOf('ok'));
+   adj = N.map(() => []);
+@@ -250,6 +292,7 @@ function setData(data, keep) {
+   D.meas.forEach((m, j) => {
+     (measBy.m[m[0]] ||= []).push(j); (measBy.p[m[1]] ||= []).push(j); (measBy.s[m[2]] ||= []).push(j);
+     if (m[9] != null) (measBy.k[m[9]] ||= []).push(j);
++    if (m[12] != null) (measBy.g[m[12]] ||= []).push(j);
+   });
+   // older data files carry no material counts on families and manufacturers
+   if (!N.some(n => HUB.includes(n.t) && n.n)) {
+@@ -265,12 +308,14 @@ function setData(data, keep) {
+   const fresh = BOOT.live
+     ? `<span class="live"><i></i>live from the database, rebuilt ${esc(when)}</span>`
+     : (when ? 'snapshot ' + esc(when) : '');
+-  $('summary').innerHTML = `<b>${fmt(cnt0('M'))}</b> materials · <b>${fmt(cnt0('R'))}</b> properties · <b>${fmt(cnt0('S'))}</b> source documents · <b>${fmt(total)}</b> measured values, <b>${fmt(ok)}</b> verified${fresh ? ' · ' + fresh : ''}${grown}`;
+-  const hasK = cnt0('K') > 0;
+-  if (typeFilter === 'K' && !hasK) typeFilter = null;
+-  const chipTypes = Object.keys(TYPE_PL).filter(t => t !== 'K' || hasK);
++  const nFig = cnt0('G');
++  $('summary').innerHTML = `<b>${fmt(cnt0('M'))}</b> materials · <b>${fmt(cnt0('R'))}</b> properties · <b>${fmt(cnt0('S'))}</b> source documents${nFig ? ` · <b>${fmt(nFig)}</b> figures` : ''} · <b>${fmt(total)}</b> measured values${fresh ? ' · ' + fresh : ''}${grown}`;
++  const hasK = cnt0('K') > 0, hasG = nFig > 0;
++  if ((typeFilter === 'K' && !hasK) || (typeFilter === 'G' && !hasG)) typeFilter = null;
++  const chipTypes = Object.keys(TYPE_PL).filter(t => (t !== 'K' || hasK) && (t !== 'G' || hasG));
+   $('chips').innerHTML = chipTypes.map(t => `<button class="chip" data-t="${t}" aria-pressed="${t === typeFilter}"><i class="sw ${t}"></i>${TYPE_PL[t]}</button>`).join('');
+-  $('legend').innerHTML = ['M', 'P', 'F', 'R', 'S', 'U'].concat(hasK ? ['K'] : []).map(t => `<span><i class="sw ${t}"></i>${TYPE[t]}</span>`).join('') + '<span style="color:var(--fg-3)">Size = number of values or materials. Click a node to open it.</span>';
++  $('legend').innerHTML = ['M', 'P', 'F', 'R', 'S', 'U'].concat(hasK ? ['K'] : [], hasG ? ['G'] : []).map(t => `<span><i class="sw ${t}"></i>${TYPE[t]}</span>`).join('') + '<span style="color:var(--fg-3)">Size = number of values or materials. Click a node to open it.</span>';
++  document.querySelectorAll('#mode button').forEach(b => { const k = b.dataset.mode; b.innerHTML = (k === 'all' ? 'All values' : k === 'ok' ? 'Verified' : 'Review queue') + `<span class="n">${fmt(k === 'all' ? total : k === 'ok' ? ok : total - ok)}</span>`; });
+   if (!wired) { wire(); wired = true; }
+   history = [];
+   if (keep) {
+@@ -285,7 +330,7 @@ function setData(data, keep) {
+ function wire() {
+   $('chips').addEventListener('click', e => { const b = e.target.closest('.chip'); if (!b) return; typeFilter = typeFilter === b.dataset.t ? null : b.dataset.t; document.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', c.dataset.t === typeFilter)); search(); });
+   $('q').addEventListener('input', search);
+-  $('okOnly').addEventListener('change', e => { okOnly = e.target.checked; mapReady = false; search(); render(); });
++  $('mode').addEventListener('click', e => { const b = e.target.closest('button[data-mode]'); if (b) setMode(b.dataset.mode); });
+   $('mapBtn').addEventListener('click', () => go({ kind: 'map' }));
+   $('pairsBtn').addEventListener('click', () => go({ kind: 'pairs' }));
+   $('locate').addEventListener('click', () => { if (view.kind === 'node') go({ kind: 'map', focus: view.i }); });
+@@ -312,22 +357,31 @@ function startPolling() {
+   }, every);
+ }
+ 
+-const cnt = n => okOnly ? (n.v || 0) : (n.n || 0);
+-const ew = e => WEIGHTED[e.t] ? (okOnly ? e.wok : e.w) : 1;
++/* How much of a node or an edge is in view under the current mode. Families and manufacturers
++   count materials: all of them, those with a verified value (v), those with a flagged one (q). */
++const cnt = n => mode === 'ok' ? (n.v || 0) : mode === 'rq' ? (n.q != null ? n.q : (n.n || 0) - (n.v || 0)) : (n.n || 0);
++const ew = e => WEIGHTED[e.t] ? (mode === 'ok' ? e.wok : mode === 'rq' ? e.w - e.wok : e.w) : 1;
++function setMode(m) {
++  if (m === mode) return;
++  mode = m; mapReady = false;
++  document.querySelectorAll('#mode button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
++  search(); render();
++}
+ function go(v) { history.push(view); if (history.length > 50) history.shift(); view = v; render(); }
+ 
+ /* ---------- search ---------- */
+ function search() {
+   const q = $('q').value.trim().toLowerCase();
+-  let pool = N.filter(n => n.t !== 'C' && (!typeFilter || n.t === typeFilter) && cnt(n) > 0);
++  // figures without values are listed only when figures are asked for
++  let pool = N.filter(n => n.t !== 'C' && (!typeFilter || n.t === typeFilter) && (cnt(n) > 0 || (n.t === 'G' && typeFilter === 'G' && mode === 'all')));
+   let res;
+   if (!q) res = pool.sort((a, b) => cnt(b) - cnt(a)).slice(0, 60);
+   else {
+-    const hit = n => { const l = n.l.toLowerCase(); const extra = ((n.ab || '') + ' ' + (n.g || '') + ' ' + (n.mf || '') + ' ' + (n.doi || '') + ' ' + (n.f || '')).toLowerCase(); return l === q ? 4 : l.startsWith(q) ? 3 : l.includes(q) ? 2 : extra.includes(q) ? 1 : 0; };
++    const hit = n => { const l = n.l.toLowerCase(); const extra = ((n.ab || '') + ' ' + (n.g || '') + ' ' + (n.mf || '') + ' ' + (n.doi || '') + ' ' + (n.f || '') + ' ' + (n.cap || '') + ' ' + (n.t === 'G' && n.s != null ? N[n.s].l : '')).toLowerCase(); return l === q ? 4 : l.startsWith(q) ? 3 : l.includes(q) ? 2 : extra.includes(q) ? 1 : 0; };
+     res = pool.map(n => [hit(n), n]).filter(x => x[0]).sort((a, b) => b[0] - a[0] || cnt(b[1]) - cnt(a[1])).slice(0, 80).map(x => x[1]);
+   }
+-  $('results').innerHTML = res.length ? res.map(n => `<button class="res${view.i === n.i ? ' cur' : ''}" data-go="${n.i}"><i class="sw ${n.t}"></i><span class="t">${esc(n.l)}${n.t === 'M' && (n.g || n.mf) ? ` <small>${esc([n.g, n.mf].filter(Boolean).join(' · '))}</small>` : ''}</span><span class="n">${fmt(cnt(n))}</span></button>`).join('')
+-    : `<div class="hint">Nothing matches${okOnly ? ' among verified values. Untick “Verified values only” to include flagged rows.' : '.'}</div>`;
++  $('results').innerHTML = res.length ? res.map(n => `<button class="res${view.i === n.i ? ' cur' : ''}" data-go="${n.i}"><i class="sw ${n.t}"></i><span class="t">${esc(n.l)}${n.t === 'M' && (n.g || n.mf) ? ` <small>${esc([n.g, n.mf].filter(Boolean).join(' · '))}</small>` : n.t === 'G' && n.s != null ? ` <small>${esc(N[n.s].l)}</small>` : ''}</span><span class="n">${fmt(cnt(n))}</span></button>`).join('')
++    : `<div class="hint">Nothing matches${mode === 'ok' ? ' among verified values. Choose “All values” to include the review queue.' : mode === 'rq' ? ' in the review queue. Choose “All values” to search everything.' : '.'}</div>`;
+   if (!q && res.length) $('results').insertAdjacentHTML('afterbegin', `<div class="hint">Most-connected ${typeFilter ? TYPE_PL[typeFilter].toLowerCase() : 'nodes'}. The number is ${typeFilter && HUB.includes(typeFilter) ? 'materials' : 'values or materials'}.</div>`);
+ }
+ 
+@@ -363,6 +417,7 @@ function buildEgo(i) {
+     add(by('P'), 3, 'polymer families'); add(by('F'), 3, 'fiber families'); add(by('U'), 2, 'manufacturers');
+     add(by('K').sort((a, b) => b.wv - a.wv), 5, 'processing routes', x => x.wv);
+     add(by('S').sort((a, b) => b.wv - a.wv), 10, 'sources', x => x.wv);
++    add(by('G').sort((a, b) => b.wv - a.wv), 5, 'figures', x => x.wv);
+     add(by('R').sort((a, b) => b.wv - a.wv || b.size - a.size), 26, 'properties', x => x.wv);
+   } else if (c.t === 'P' || c.t === 'F') {
+     add(by('M').sort((a, b) => b.size - a.size), 36, 'materials');
+@@ -372,6 +427,9 @@ function buildEgo(i) {
+     add(by('M').sort((a, b) => b.wv - a.wv || b.size - a.size), 40, 'materials', x => x.wv); add(by('C'), 1, 'categories');
+   } else if (c.t === 'S' || c.t === 'K') {
+     add(by('M').sort((a, b) => b.wv - a.wv), 40, 'materials', x => x.wv);
++    if (c.t === 'S') add(by('G').sort((a, b) => b.size - a.size), 12, 'figures');
++  } else if (c.t === 'G') {
++    add(by('S'), 1, 'documents'); add(by('M').sort((a, b) => b.wv - a.wv), 30, 'materials', x => x.wv);
+   } else if (c.t === 'U') {
+     add(by('M').sort((a, b) => b.size - a.size), 40, 'materials');
+   } else { add(by('R').sort((a, b) => b.size - a.size), 40, 'properties'); }
+@@ -379,8 +437,8 @@ function buildEgo(i) {
+ }
+ 
+ /* ---------- the whole-database map (positions come with the data) ---------- */
+-const MAPR = { M: [1.5, 0.42, 8], S: [1.3, 0.30, 6], P: [4, 0.3, 9], F: [4, 0.3, 9], R: [2.5, 0.32, 13], C: [5, 0, 5], K: [3, 0.4, 12] };
+-const MINPX = { M: 1.15, S: 1.15, P: 3.4, F: 3.4, R: 2.2, C: 2.6, K: 2.6 }, MAXPX = { M: 9, S: 6.5, P: 12, F: 12, R: 13, C: 7, K: 12 };
++const MAPR = { M: [1.5, 0.42, 8], S: [1.3, 0.30, 6], P: [4, 0.3, 9], F: [4, 0.3, 9], R: [2.5, 0.32, 13], C: [5, 0, 5], K: [3, 0.4, 12], G: [1.4, 0.34, 5] };
++const MINPX = { M: 1.15, S: 1.15, P: 3.4, F: 3.4, R: 2.2, C: 2.6, K: 2.6, G: 1.15 }, MAXPX = { M: 9, S: 6.5, P: 12, F: 12, R: 13, C: 7, K: 12, G: 7 };
+ const effR = (n, k) => Math.min(Math.max(n.r, MINPX[n.t] / k), MAXPX[n.t] / k);
+ function buildMap() {
+   mapNodes = [];
+@@ -398,7 +456,7 @@ function buildMap() {
+     if (t !== 'REPORTED_IN' && t !== 'HAS_FIBER' && t !== 'IN_CATEGORY') continue;
+     const a = on.get(e[0]), b = on.get(e[1]);
+     if (!a || !b) continue;
+-    if (t === 'REPORTED_IN' && !(okOnly ? e[4] : e[3])) continue;
++    if (t === 'REPORTED_IN' && !(mode === 'ok' ? e[4] : mode === 'rq' ? e[3] - e[4] : e[3])) continue;
+     mapEdges.push({ a, b, t });
+   }
+   gNodes = mapNodes; gLinks = [];
+@@ -453,7 +511,7 @@ function drawMap() {
+     if (!inView(n.x, n.y, 30)) continue;
+     const r = effR(n, k);
+     ctx.globalAlpha = !hi ? (n.t === 'S' ? 0.85 : 1) : (hi.has(n.i) ? 1 : 0.24);
+-    if (r * k < 1.7 && (n.t === 'M' || n.t === 'S')) { ctx.fillStyle = colors[n.t.toLowerCase()]; ctx.fillRect(n.x - r, n.y - r, 2 * r, 2 * r); continue; }
++    if (r * k < 1.7 && (n.t === 'M' || n.t === 'S' || n.t === 'G')) { ctx.fillStyle = colors[n.t.toLowerCase()]; ctx.fillRect(n.x - r, n.y - r, 2 * r, 2 * r); continue; }
+     shape(n.t, n.x, n.y, r);
+     if (n.t === 'S' || n.t === 'K') { ctx.fillStyle = colors.bg; ctx.fill(); ctx.lineWidth = Math.max(1.2 / k, r * 0.34); ctx.strokeStyle = colors[n.t.toLowerCase()]; ctx.stroke(); }
+     else { ctx.fillStyle = colors[n.t.toLowerCase()]; ctx.fill(); if (r * k > 3.5) { ctx.lineWidth = 1 / k; ctx.strokeStyle = colors.bg; ctx.stroke(); } }
+@@ -487,7 +545,7 @@ function drawMap() {
+     for (const n of mapNodes) {
+       if (n.t === 'P' || n.t === 'F' || n.t === 'C' || n.t === 'S') continue;
+       const rp = effR(n, k) * k, hot = hi && hi.has(n.i) && hi.size < 40;
+-      if ((hot || (n.t === 'M' ? (k >= 2.2 && rp >= 3.4) : (rp >= 4.5 && k >= 0.9))) && inView(n.x, n.y, 0)) cand.push(n);
++      if ((hot || (n.t === 'M' ? (k >= 2.2 && rp >= 3.4) : n.t === 'G' ? k >= 5 : (rp >= 4.5 && k >= 0.9))) && inView(n.x, n.y, 0)) cand.push(n);
+     }
+     cand.sort((a, b) => b.size - a.size);
+     let nl = 0;
+@@ -502,7 +560,7 @@ function drawMap() {
+ 
+ /* ---------- canvas ---------- */
+ const cv = $('cv'), ctx = cv.getContext('2d'); let W = 0, H = 0, dpr = 1;
+-function readColors() { const cs = getComputedStyle(document.documentElement); for (const k of ['m', 'p', 'f', 'r', 's', 'u', 'c', 'k', 'fg', 'fg-2', 'fg-3', 'bg', 'panel', 'edge', 'edge-hi', 'accent', 'ring', 'ring-fill']) colors[k] = cs.getPropertyValue('--' + k).trim(); }
++function readColors() { const cs = getComputedStyle(document.documentElement); for (const k of ['m', 'p', 'f', 'r', 's', 'u', 'c', 'k', 'g', 'fg', 'fg-2', 'fg-3', 'bg', 'panel', 'edge', 'edge-hi', 'accent', 'ring', 'ring-fill']) colors[k] = cs.getPropertyValue('--' + k).trim(); }
+ function resize() { const r = $('canvasWrap').getBoundingClientRect(); W = r.width; H = r.height; dpr = Math.min(devicePixelRatio || 1, 2); cv.width = W * dpr; cv.height = H * dpr; if (autoFit) { if (view.kind === 'map') fitMap(view.focus); else fit(); } draw(); }
+ function setupCanvas() {
+   transform = d3.zoomIdentity;
+@@ -529,8 +587,9 @@ function tip(ev, n) {
+   const d = N[n.i]; const l = gLinks.find(l => (l.source === n || l.target === n));
+   let rel = '';
+   if (!n.center && l) rel = l.t === 'CO' ? `Used together in ${fmt(l.w)} composite material${l.w > 1 ? 's' : ''}` : WEIGHTED[l.t] ? `${fmt(l.w)} value${l.w > 1 ? 's' : ''}` : REL[l.t];
+-  const sub = d.t === 'M' ? [d.c, d.g, d.mf].filter(Boolean).join(' · ') : d.t === 'S' ? [d.lane, d.yr].filter(Boolean).join(' · ') : d.t === 'R' ? d.sec : '';
+-  t.innerHTML = `<div class="k">${TYPE[d.t]}${sub ? ' · ' + esc(sub) : ''}</div><div><b>${esc(d.l)}</b></div>${rel && view.kind === 'node' ? `<div class="k">${esc(rel)}</div>` : ''}<div class="k">${HUB.includes(d.t) ? fmt(cnt(d)) + ' materials' : d.t === 'C' ? '' : fmt(cnt(d)) + ' values'}</div>`;
++  const sub = d.t === 'M' ? [d.c, d.g, d.mf].filter(Boolean).join(' · ') : d.t === 'S' ? [d.lane, d.yr].filter(Boolean).join(' · ') : d.t === 'R' ? d.sec : d.t === 'G' ? (FIG_KIND[d.k] || '') : '';
++  const more = d.t === 'G' ? `${d.s != null ? `<div class="k">${esc(N[d.s].l.slice(0, 90))}</div>` : ''}${d.cap ? `<div class="k">${esc(d.cap.slice(0, 140))}${d.cap.length > 140 ? '…' : ''}</div>` : ''}` : '';
++  t.innerHTML = `<div class="k">${TYPE[d.t]}${sub ? ' · ' + esc(sub) : ''}</div><div><b>${esc(d.l)}</b></div>${more}${rel && view.kind === 'node' ? `<div class="k">${esc(rel)}</div>` : ''}<div class="k">${HUB.includes(d.t) ? fmt(cnt(d)) + ' materials' : d.t === 'C' ? '' : fmt(cnt(d)) + ' ' + MODE_WORD[mode] + 'values'}</div>`;
+   t.hidden = false; const r = $('canvasWrap').getBoundingClientRect(); let x = ev.clientX - r.left + 14, y = ev.clientY - r.top + 14;
+   if (x + 310 > r.width) x = Math.max(4, ev.clientX - r.left - t.offsetWidth - 14); if (y + t.offsetHeight > r.height) y = r.height - t.offsetHeight - 4; t.style.left = x + 'px'; t.style.top = y + 'px';
+ }
+@@ -539,6 +598,7 @@ function shape(t, x, y, r) {
+   if (t === 'P' || t === 'S') { const s = r * 0.9; ctx.roundRect ? ctx.roundRect(x - s, y - s, 2 * s, 2 * s, Math.min(3, s / 2)) : ctx.rect(x - s, y - s, 2 * s, 2 * s); }
+   else if (t === 'F') { const s = r * 1.2; ctx.moveTo(x, y - s); ctx.lineTo(x + s, y + s * 0.8); ctx.lineTo(x - s, y + s * 0.8); ctx.closePath(); }
+   else if (t === 'R') { const s = r * 1.15; ctx.moveTo(x, y - s); ctx.lineTo(x + s, y); ctx.lineTo(x, y + s); ctx.lineTo(x - s, y); ctx.closePath(); }
++  else if (t === 'G') { const w = r * 1.25, h = r * 0.85; ctx.rect(x - w, y - h, 2 * w, 2 * h); }
+   else if (t === 'U') { for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k; ctx[k ? 'lineTo' : 'moveTo'](x + r * 1.1 * Math.cos(a), y + r * 1.1 * Math.sin(a)); } ctx.closePath(); }
+   else ctx.arc(x, y, r, 0, 2 * Math.PI);
+ }
+@@ -604,83 +664,177 @@ function layout(g) {
+ }
+ 
+ /* ---------- details ---------- */
++let DAY0 = Date.parse('2020-01-01T00:00:00Z'), detCache = new Map(), inlineDet = null;
++const fmtDay = (d, long) => d == null ? '' : new Date(DAY0 + d * 864e5).toLocaleDateString('en-GB', long ? { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'short', timeZone: 'UTC' });
++const figSrc = n => (BOOT.figBase && n.img) ? BOOT.figBase + String(n.f).replace(/[^A-Za-z0-9_.-]/g, '_') + '.png' : '';
++const hasDetails = () => !!(BOOT.inlineDetails || (D.detail && D.detail.dir && BOOT.detailBase));
++/* The quoted sentence, flag reason, comment, model and prompt of each value live in separate
++   files of D.detail.shard values each; one is fetched when a value in it is opened. */
++function loadShard(k) {
++  if (detCache.has(k)) return detCache.get(k);
++  const p = (async () => {
++    if (BOOT.inlineDetails) {
++      if (!inlineDet) inlineDet = (async () => { const bin = atob(BOOT.inlineDetails), buf = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i); return gunzip(buf); })();
++      return (await inlineDet)[k] || [];
++    }
++    const r = await fetch(BOOT.detailBase + D.detail.dir + '/' + k + '.json.gz');
++    if (!r.ok) throw new Error('HTTP ' + r.status);
++    return gunzip(await r.arrayBuffer());
++  })();
++  detCache.set(k, p); p.catch(() => detCache.delete(k));
++  return p;
++}
+ const nodeBtn = (i, extra = '') => `<button class="link" data-go="${i}">${esc(N[i].l)}</button>${extra}`;
+-function pill(st) { return st === OK ? '<span class="pill ok">verified</span>' : `<span class="pill fl">${esc(STATUS_LABEL[st] || 'flagged')}</span>`; }
+-function measTable(js, cols, limit = 120) {
+-  js = js.filter(j => !okOnly || D.meas[j][5] === OK);
+-  if (!js.length) return `<p class="hint" style="padding:0 0 12px">No ${okOnly ? 'verified ' : ''}values here${okOnly ? '. Untick “Verified values only” to see flagged rows.' : '.'}</p>`;
++function pill(st) { return st === OK ? '<span class="pill ok">verified</span>' : `<span class="pill fl" title="Flagged by a check and not yet confirmed by a person">review queue</span><small class="why">${esc(STATUS_LABEL[st] || 'flagged')}</small>`; }
++function measTable(js, cols, limit = 120, own = false) {
++  js = js.filter(j => keepM(D.meas[j]));
++  if (!js.length) return `<p class="hint" style="padding:0 0 12px">No ${MODE_WORD[mode]}values here${mode === 'all' ? '.' : '. Choose “All values” to see everything.'}</p>`;
+   if (js.some(j => D.meas[j][9] != null) && !cols.includes('k')) cols = cols.slice(0, cols.indexOf('c') + 1).concat(['k'], cols.slice(cols.indexOf('c') + 1));
+-  const head = { m: 'Material', p: 'Property', v: 'Value', c: 'Condition', k: 'Process', s: 'Source' };
++  /* 'mp' is the property with its material under it; with own = true the table belongs to one
++     document, so the last column says where in it (page, figure, day) without naming it again */
++  const head = { m: 'Material', p: 'Property', mp: 'Property, material', v: 'Value', c: 'Condition', k: 'Process', s: own ? 'Where' : 'Source' };
+   const id = 'tb' + Math.random().toString(36).slice(2, 8);
+-  const row = j => { const m = D.meas[j]; return '<tr>' + cols.map(k => k === 'm' ? `<td class="nm">${nodeBtn(m[0])}</td>` : k === 'p' ? `<td class="nm">${nodeBtn(m[1])}</td>` : k === 'v' ? `<td class="v">${esc(m[3])}${okOnly ? '' : '<br>' + pill(m[5])}</td>` : k === 'c' ? `<td class="c">${esc(m[4])}</td>` : k === 'k' ? `<td class="c pr">${m[9] != null ? nodeBtn(m[9]) + (m[10] ? `<small>${esc(m[10])}</small>` : '') : ''}</td>` : `<td class="src"><button class="link" data-go="${m[2]}" title="${esc(N[m[2]].l)}">${esc(N[m[2]].lane || 'source')}</button>${m[6] !== '' && m[6] != null ? ' p.' + esc(m[6]) : ''}</td>`).join('') + '</tr>'; };
++  const xb = j => `<button class="xbtn" data-x="${j}" data-span="${cols.length}" aria-expanded="false" aria-label="Where this value was found" title="Where this value was found">▸</button>`;
++  const row = j => { const m = D.meas[j]; return `<tr>` + cols.map((k, ci) => { const lead = ci === 0 ? xb(j) : '';
++    return k === 'mp' ? `<td class="nm"><div class="lead">${lead}<span>${nodeBtn(m[1])}<small class="sub">${nodeBtn(m[0])}</small></span></div></td>` : k === 'm' ? `<td class="nm">${lead ? `<div class="lead">${lead}<span>${nodeBtn(m[0])}</span></div>` : nodeBtn(m[0])}</td>` : k === 'p' ? `<td class="nm">${lead ? `<div class="lead">${lead}<span>${nodeBtn(m[1])}</span></div>` : nodeBtn(m[1])}</td>` : k === 'v' ? `<td class="v"><div class="vv">${esc(m[3])}</div>${mode === 'ok' ? '' : pill(m[5])}</td>` : k === 'c' ? `<td class="c">${esc(m[4])}</td>` : k === 'k' ? `<td class="c pr">${m[9] != null ? nodeBtn(m[9]) + (m[10] ? `<small>${esc(m[10])}</small>` : '') : ''}</td>`
++      : `<td class="src">${own ? '' : `<button class="link" data-go="${m[2]}" title="${esc(N[m[2]].l)}">${esc(N[m[2]].lane || 'source')}</button> `}${m[6] !== '' && m[6] != null ? 'p.' + esc(m[6]) : ''}${m[12] != null ? ` · <button class="link" data-go="${m[12]}" title="${esc(N[m[12]].l)}">fig</button>` : ''}${m[11] != null ? `<small class="when">added ${fmtDay(m[11])}</small>` : ''}</td>`; }).join('') + '</tr>'; };
+   window.__more = window.__more || {}; window.__more[id] = { js, row, at: limit };
+   return `<div class="tbl-wrap"><table${cols.includes('k') ? ' class="wide"' : ''}><thead><tr>${cols.map(k => `<th>${head[k]}</th>`).join('')}</tr></thead><tbody id="${id}">${js.slice(0, limit).map(row).join('')}</tbody></table></div>` +
+     (js.length > limit ? `<button class="btn more" data-more="${id}">Show more (${fmt(js.length - limit)} left)</button>` : '<div style="height:12px"></div>');
+ }
+ document.addEventListener('click', e => { const b = e.target.closest('[data-more]'); if (!b) return; const s = window.__more[b.dataset.more]; const next = s.js.slice(s.at, s.at + 300); $(b.dataset.more).insertAdjacentHTML('beforeend', next.map(s.row).join('')); s.at += 300; if (s.at >= s.js.length) b.remove(); else b.textContent = `Show more (${fmt(s.js.length - s.at)} left)`; });
+-function nodeList(items, limit = 150) {
+-  return items.slice(0, limit).map(([i, c]) => `<button class="list-btn" data-go="${i}"><i class="sw ${N[i].t}"></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(N[i].l)}${N[i].g ? ` <small style="color:var(--fg-3)">${esc(N[i].g)}</small>` : ''}</span><span class="n">${c}</span></button>`).join('') +
++/* What a value row opens into: where it was found (page, quoted sentence, figure), why it is in
++   the review queue, the route of its specimen, and when and by which model it was added. */
++function moreHtml(j, rec, err) {
++  const m = D.meas[j], F = D.detail || {}, src = N[m[2]];
++  const g = i => rec && rec[i] != null && rec[i] !== '' ? rec[i] : '';
++  const origin = rec ? (F.origins || [])[rec[5]] || '' : '';
++  const dim = s => `<span style="color:var(--fg-3)">${s}</span>`;
++  let h = '';
++  if (m[5] !== OK) h += `<div class="rq-box"><b>In the review queue</b> · ${esc(STATUS_LABEL[m[5]] || 'flagged')}${g(1) ? `<br>${esc(g(1))}` : ''}<br>${dim('Kept out of search until a person has checked it against the source.')}</div>`;
++  const rows = [];
++  const where = [m[6] !== '' && m[6] != null ? 'page ' + esc(m[6]) : '', origin === 'figure' ? 'read off a figure' : ''].filter(Boolean).join(', ') || dim('page not recorded');
++  const pending = rec ? '' : `<div class="fig-note">${err ? esc(err) : hasDetails() ? 'Loading the quoted sentence…' : 'The quoted sentence is not available in this view.'}</div>`;
++  rows.push(['Found on', where + (g(0) ? `<div class="quote">“${esc(g(0))}”</div>` : pending)]);
++  if (m[12] != null) { const fg = N[m[12]], u = figSrc(fg);
++    rows.push([origin === 'figure' ? 'Figure' : 'Cites figure', nodeBtn(m[12]) + (g(6) ? ' ' + dim('(' + esc(g(6)) + ')') : '') + (u ? `<img class="figimg thumb" loading="lazy" src="${esc(u)}" alt="${esc(fg.l)}" data-go="${m[12]}">` : '')]); }
++  if (g(2)) rows.push(['Comment', esc(g(2))]);
++  if (m[9] != null || g(7)) rows.push(['Processing', (m[9] != null ? nodeBtn(m[9]) : '') + (g(7) ? `<div>${esc(g(7))}</div>` : '') + (m[10] ? `<div style="color:var(--fg-2)">${esc(m[10])}</div>` : '') + (g(8) ? `<div class="quote">“${esc(g(8))}”${g(9) ? ' ' + dim('p.' + esc(g(9))) : ''}</div>` : '') + (g(10) ? `<div>${dim(esc(ROUTE_STATUS[g(10)] || g(10)))}</div>` : '')]);
++  rows.push(['Source', nodeBtn(m[2]) + (src.doi ? ` · <a class="ext" href="https://doi.org/${esc(encodeURI(src.doi))}" target="_blank" rel="noopener noreferrer">${esc(src.doi)}</a>` : '')]);
++  const meta = [m[11] != null ? 'added ' + fmtDay(m[11], true) : '', rec && (F.models || [])[rec[3]] ? 'model ' + esc(F.models[rec[3]]) : '', rec && (F.prompts || [])[rec[4]] ? 'prompt ' + esc(F.prompts[rec[4]]) : '', origin && origin !== 'figure' ? 'from the ' + esc(origin) : ''].filter(Boolean).join(' · ');
++  if (meta) rows.push(['Record', meta]);
++  return h + `<dl class="more-grid">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
++}
++document.addEventListener('click', async e => {
++  const b = e.target.closest('.xbtn'); if (!b) return;
++  const tr = b.closest('tr'), j = +b.dataset.x;
++  if (b.getAttribute('aria-expanded') === 'true') { const nx = tr.nextElementSibling; if (nx && nx.classList.contains('more-row')) nx.remove(); b.setAttribute('aria-expanded', 'false'); b.textContent = '▸'; return; }
++  b.setAttribute('aria-expanded', 'true'); b.textContent = '▾';
++  const wrap = tr.closest('.tbl-wrap');
++  tr.insertAdjacentHTML('afterend', `<tr class="more-row"><td colspan="${b.dataset.span}"><div class="more-in"${wrap ? ` style="--w:${wrap.clientWidth}px"` : ''}>${moreHtml(j, null)}</div></td></tr>`);
++  const cell = tr.nextElementSibling.firstElementChild.firstElementChild;
++  if (!hasDetails()) return;
++  const gen = D.generated_at;
++  try { const shard = await loadShard(Math.floor(j / D.detail.shard)); if (D.generated_at === gen && cell.isConnected) cell.innerHTML = moreHtml(j, shard[j % D.detail.shard] || []); }
++  catch (err) { if (D.generated_at === gen && cell.isConnected) cell.innerHTML = moreHtml(j, null, 'The quoted sentence could not be loaded. Reload the page to try again.'); }
++});
++document.addEventListener('click', e => { const b = e.target.closest('[data-setmode]'); if (b) setMode(b.dataset.setmode); });
++/* a picture that is not on disk yet (they are copied from the database in the background) */
++document.addEventListener('error', e => { const im = e.target; if (!im || im.tagName !== 'IMG') return;
++  if (im.closest('.gallery')) { im.remove(); return; }
++  if (im.classList.contains('figimg')) { const d = document.createElement('div'); d.className = 'fig-note'; d.textContent = 'The picture is not available yet. Pictures are copied from the database in the background after a restart; look again in a few minutes.'; im.replaceWith(d); } }, true);
++function nodeList(items, limit = 150, own = false) {
++  const sub = n => n.g ? n.g : n.t === 'G' ? (own ? (n.cap || '') : n.s != null ? N[n.s].l : '') : '';
++  return items.slice(0, limit).map(([i, c]) => `<button class="list-btn" data-go="${i}"><i class="sw ${N[i].t}"></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(N[i].l)}${sub(N[i]) ? ` <small style="color:var(--fg-3)">${esc(sub(N[i]))}</small>` : ''}</span><span class="n">${c}</span></button>`).join('') +
+     (items.length > limit ? `<p class="hint" style="padding:8px 0">${fmt(items.length - limit)} more. Use Find to narrow down.</p>` : '');
+ }
+ function numStats(js) {
+-  const by = new Map(); for (const j of js) { const m = D.meas[j]; if ((okOnly && m[5] !== OK) || m[7] == null || !m[8]) continue; (by.get(m[8]) || by.set(m[8], []).get(m[8])).push(m[7]); }
++  const by = new Map(); for (const j of js) { const m = D.meas[j]; if (!keepM(m) || m[7] == null || !m[8]) continue; (by.get(m[8]) || by.set(m[8], []).get(m[8])).push(m[7]); }
+   let best = null; for (const [u, v] of by) if (!best || v.length > best[1].length) best = [u, v];
+   if (!best || best[1].length < 5) return '';
+   const v = best[1].sort((a, b) => a - b), q = p => v[Math.min(v.length - 1, Math.floor(p * (v.length - 1)))];
+   const f = x => Math.abs(x) >= 1000 || (Math.abs(x) < 0.01 && x !== 0) ? x.toExponential(2) : +x.toPrecision(3);
+-  return `<div class="stat-row"><span>median <b>${f(q(0.5))}</b></span><span>middle half <b>${f(q(0.25))} to ${f(q(0.75))}</b></span><span>range <b>${f(v[0])} to ${f(v[v.length - 1])}</b></span><span>${fmt(v.length)} values, converted to SI base units (Pa, K, kg/m³…)</span></div>`;
++  return `<div class="stat-row"><span>median <b>${f(q(0.5))}</b></span><span>middle half <b>${f(q(0.25))} to ${f(q(0.75))}</b></span><span>range <b>${f(v[0])} to ${f(v[v.length - 1])}</b></span><span>${fmt(v.length)} ${MODE_WORD[mode]}values, converted to SI base units (Pa, K, kg/m³…)</span></div>`;
+ }
+ function byProcess(js) {
+-  const c = new Map(); for (const j of js) { const m = D.meas[j]; if (m[9] == null || (okOnly && m[5] !== OK)) continue; c.set(m[9], (c.get(m[9]) || 0) + 1); }
++  const c = new Map(); for (const j of js) { const m = D.meas[j]; if (m[9] == null || !keepM(m)) continue; c.set(m[9], (c.get(m[9]) || 0) + 1); }
+   return [...c.entries()].sort((a, b) => b[1] - a[1]);
+ }
+-function detail() {
+-  const el = $('detailBody');
+-  if (view.kind !== 'node') {
+-    const top = t => N.filter(n => n.t === t && cnt(n)).sort((a, b) => cnt(b) - cnt(a)).slice(0, 8).map(n => [n.i, fmt(cnt(n))]);
+-    const C = D.counts || {}, withK = C.rows_with_process || 0;
+-    const intro = view.kind === 'map'
+-      ? `<p style="margin:6px 0 0;color:var(--fg-2)">Every dot is one material in the database. Materials sit around their matrix family (composites and neat polymers) or their fiber family; the ring around each family holds the documents that reported them. The most measured properties are grouped by category at the top; the ${fmt(N.filter(n => n.t === 'R').length - mapNodes.filter(n => n.t === 'R').length)} rarer ones are reachable through Find and through each material.</p>
+-         <p style="margin:8px 0 0;color:var(--fg-2)">Scroll to zoom, drag to move, hover to see what a node is connected to, click to open it.</p>`
+-      : `<p style="margin:6px 0 0;color:var(--fg-2)">Which matrix families and reinforcements are combined in the composites. Click any node, or search on the left.</p>`;
+-    const kline = withK
+-      ? `<p style="margin:8px 0 0;color:var(--fg-2)"><b style="color:var(--fg);font-variant-numeric:tabular-nums">${fmt(withK)}</b> values carry the processing route of their specimen.</p>`
+-      : (C.rows != null ? `<p style="margin:8px 0 0;color:var(--fg-3)">No value carries a processing route yet. Routes appear here as the agent ingests documents with the current extraction prompt.</p>` : '');
+-    el.innerHTML = `<div class="d-head"><div class="d-type">Start here</div><div class="d-title">${view.kind === 'map' ? 'The whole database as a graph' : 'Matrix and fiber pairs'}</div>${intro}
+-      <p style="margin:8px 0 0;color:var(--fg-2)">Each material links to its matrix polymer, its reinforcement, its manufacturer, the properties measured on it and the documents that reported them. Every value keeps its test condition, source and page.</p>${kline}</div>
++/* small pictures of a list of figure nodes; each opens its figure */
++function gallery(figs, limit = 8) {
++  const shown = figs.filter(i => figSrc(N[i])).slice(0, limit);
++  if (!shown.length) return '';
++  return `<div class="gallery">${shown.map(i => `<button data-go="${i}" title="${esc(N[i].cap || N[i].l)}"><img loading="lazy" src="${esc(figSrc(N[i]))}" alt=""><span class="cap">${esc(N[i].l)}${N[i].n ? ' · ' + fmt(N[i].n) + (N[i].n === 1 ? ' value' : ' values') : ''}</span></button>`).join('')}</div>`;
++}
++function startPanel() {
++  const top = t => N.filter(n => n.t === t && cnt(n)).sort((a, b) => cnt(b) - cnt(a)).slice(0, 8).map(n => [n.i, fmt(cnt(n))]);
++  const C = D.counts || {}, withK = C.rows_with_process || 0, rows = C.rows ?? D.meas.length, okN = C.verified ?? 0, flagged = rows - okN;
++  const intro = view.kind === 'map'
++    ? `<p style="margin:6px 0 0;color:var(--fg-2)">Every dot is one material in the database. Materials sit around their matrix family (composites and neat polymers) or their fiber family; the ring around each family holds the documents that reported them. The most measured properties are grouped by category at the top; the ${fmt(N.filter(n => n.t === 'R').length - mapNodes.filter(n => n.t === 'R').length)} rarer ones are reachable through Find and through each material.${C.figures_with_values ? ' Figures that values were read from sit at the bottom, by kind.' : ''}</p>
++       <p style="margin:8px 0 0;color:var(--fg-2)">Scroll to zoom, drag to move, hover to see what a node is connected to, click to open it.</p>`
++    : `<p style="margin:6px 0 0;color:var(--fg-2)">Which matrix families and reinforcements are combined in the composites. Click any node, or search on the left.</p>`;
++  const kline = withK
++    ? `<p style="margin:8px 0 0;color:var(--fg-2)"><b style="color:var(--fg);font-variant-numeric:tabular-nums">${fmt(withK)}</b> values carry the processing route of their specimen.</p>`
++    : (C.rows != null ? `<p style="margin:8px 0 0;color:var(--fg-3)">No value carries a processing route yet. Routes appear here as the agent ingests documents with the current extraction prompt.</p>` : '');
++  const bs = Object.entries(C.by_status || {}).filter(([s, n]) => s !== 'ok' && n).sort((a, b) => b[1] - a[1]);
++  const rq = flagged ? `<div class="sec"><h3>Review queue <span>values</span></h3>
++      <p style="margin:0 0 8px;color:var(--fg-2)"><b style="color:var(--fg);font-variant-numeric:tabular-nums">${fmt(flagged)}</b> of ${fmt(rows)} values (${Math.round(100 * flagged / Math.max(rows, 1))}%) were flagged by a check and wait for a person. They are all in the graph, marked “review queue”, with the reason on each value.</p>
++      <div class="bars">${bs.map(([s, n]) => `<span>${esc((STATUS_NAME[s] || s.replace(/_/g, ' ')).replace(/^./, c => c.toUpperCase()))}</span><span class="n">${fmt(n)}</span>`).join('')}</div>
++      <button class="btn" data-setmode="${mode === 'rq' ? 'all' : 'rq'}" style="margin:10px 0 6px">${mode === 'rq' ? 'Show all values again' : 'Show only the review queue'}</button></div>` : '';
++  const figs = N.filter(n => n.t === 'G' && cnt(n)).sort((a, b) => cnt(b) - cnt(a)).slice(0, 6).map(n => n.i);
++  const fg = C.figures ? `<div class="sec"><h3>Figures <span>values</span></h3>
++      <p style="margin:0 0 8px;color:var(--fg-2)"><b style="color:var(--fg);font-variant-numeric:tabular-nums">${fmt(C.figures)}</b> figures were harvested from the documents. ${fmt(C.rows_with_figure || 0)} values are linked to ${fmt(C.figures_with_values || 0)} of them${BOOT.figBase && C.figures_shown ? `, and the picture is shown for ${fmt(C.figures_shown)}` : ''}. Choose “Figures” under Find to list them.</p>
++      ${gallery(figs, 4)}${nodeList(figs.map(i => [i, fmt(cnt(N[i]))]))}</div>` : '';
++  const latest = N.filter(n => n.t === 'S' && n.ing && cnt(n)).sort((a, b) => b.ing.localeCompare(a.ing)).slice(0, 6).map(n => [n.i, esc(n.ing.slice(0, 10))]);
++  return `<div class="d-head"><div class="d-type">Start here</div><div class="d-title">${view.kind === 'map' ? 'The whole database as a graph' : 'Matrix and fiber pairs'}</div>${intro}
++      <p style="margin:8px 0 0;color:var(--fg-2)">Each material links to its matrix polymer, its reinforcement, its manufacturer, the properties measured on it and the documents that reported them. Open any value (▸) to see the page and the sentence it was found in, when it was added, and why it was flagged.</p>${kline}</div>
++      ${rq}${fg}
++      ${latest.length ? `<div class="sec"><h3>Latest documents <span>added</span></h3>${nodeList(latest)}</div>` : ''}
+       <div class="sec"><h3>Most common matrix families <span>materials</span></h3>${nodeList(top('P'))}</div>
+       <div class="sec"><h3>Most common reinforcements <span>materials</span></h3>${nodeList(top('F'))}</div>
+       <div class="sec"><h3>Most measured properties <span>values</span></h3>${nodeList(top('R'))}</div>
+       ${top('K').length ? `<div class="sec"><h3>Processing routes <span>values</span></h3>${nodeList(top('K'))}</div>` : ''}<div style="height:14px"></div>`;
+-    return;
+-  }
++}
++function detail() {
++  const el = $('detailBody');
++  if (view.kind !== 'node') { el.innerHTML = startPanel(); return; }
+   const n = N[view.i], nb = adj[n.i];
+   const fam = t => nb.filter(e => N[e.o].t === t).map(e => nodeBtn(e.o)).join(', ');
+-  let h = `<div class="d-head"><div class="d-type"><i class="sw ${n.t}"></i>${TYPE[n.t]}${n.c ? ' · ' + esc(n.c) : ''}</div><div class="d-title">${esc(n.l)}</div>`;
+-  const counts = `<div class="stat-row"><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div>`;
++  const figsOf = () => nb.filter(e => N[e.o].t === 'G').sort((a, b) => (N[b.o].n || 0) - (N[a.o].n || 0) || (N[a.o].pg || 0) - (N[b.o].pg || 0)).map(e => e.o);
++  let h = `<div class="d-head"><div class="d-type"><i class="sw ${n.t}"></i>${TYPE[n.t]}${n.c ? ' · ' + esc(n.c) : ''}${n.t === 'G' && FIG_KIND[n.k] ? ' · ' + FIG_KIND[n.k] : ''}</div><div class="d-title">${esc(n.l)}</div>`;
++  const counts = `<div class="stat-row"><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> in the review queue</span></div>`;
++  const facts = f => `<dl class="facts">${f.filter(x => x[1]).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
+   if (n.t === 'M') {
+     const routes = byProcess(measBy.m[n.i] || []).map(([k, c]) => nodeBtn(k, ` <span style="color:var(--fg-3)">(${fmt(c)})</span>`)).join(', ');
+-    const f = [['Abbreviation', esc(n.ab)], ['Trade grade', esc(n.g)], ['Manufacturer', fam('U') || esc(n.mf)], ['Matrix family', fam('P')], ['Matrix as reported', n.c === 'Composite' ? esc(n.mx) : ''], ['Fiber family', fam('F')], ['Fiber as reported', esc(n.fb)], ['Processing routes', routes]].filter(x => x[1]);
+-    h += `<dl class="facts">${f.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${counts}</div>`;
++    const figs = figsOf();
++    const added = n.d0 != null ? (n.d0 === n.d1 ? fmtDay(n.d0, true) : fmtDay(n.d0, true) + ' to ' + fmtDay(n.d1, true)) : '';
++    h += facts([['Abbreviation', esc(n.ab)], ['Trade grade', esc(n.g)], ['Manufacturer', fam('U') || esc(n.mf)], ['Matrix family', fam('P')], ['Matrix as reported', n.c === 'Composite' ? esc(n.mx) : ''], ['Fiber family', fam('F')], ['Fiber as reported', esc(n.fb)], ['Processing routes', routes],
++      ['Figures', figs.slice(0, 8).map(i => nodeBtn(i)).join(', ') + (figs.length > 8 ? ` and ${fmt(figs.length - 8)} more` : '')], ['Values added', added]]) + counts + '</div>';
+     const js = (measBy.m[n.i] || []).slice().sort((a, b) => (N[D.meas[a][1]].sec || '').localeCompare(N[D.meas[b][1]].sec || '') || N[D.meas[a][1]].l.localeCompare(N[D.meas[b][1]].l));
+     h += `<div class="sec"><h3>Measured values</h3>${measTable(js, ['p', 'v', 'c', 's'])}</div>`;
+   } else if (n.t === 'R') {
+     const js = measBy.p[n.i] || [];
+-    h += `<div class="stat-row"><span>category <b>${esc(n.sec)}</b></span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div>${numStats(js)}</div>`;
++    h += `<div class="stat-row"><span>category <b>${esc(n.sec)}</b></span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> in the review queue</span></div>${numStats(js)}</div>`;
+     const sorted = js.slice().sort((a, b) => (D.meas[b][7] ?? -Infinity) - (D.meas[a][7] ?? -Infinity));
+     h += `<div class="sec"><h3>Values across materials <span>highest first</span></h3>${measTable(sorted, ['m', 'v', 'c', 's'])}</div>`;
+   } else if (n.t === 'S') {
+-    const js = measBy.s[n.i] || [];
++    const js = measBy.s[n.i] || [], figs = figsOf();
+     const doi = n.doi ? `<a class="ext" href="https://doi.org/${esc(encodeURI(n.doi))}" target="_blank" rel="noopener noreferrer">${esc(n.doi)}</a>` : '';
+-    const f = [['DOI', doi], ['Year', esc(n.yr)], ['Found through', esc(n.lane)], ['File', n.f ? `<span style="font-family:var(--mono);font-size:12px">${esc(n.f)}</span>` : ''], ['Ingested', n.ing ? esc(n.ing) + ' UTC' : '']].filter(x => x[1]);
+-    h += `<dl class="facts">${f.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${counts}</div>`;
+-    h += `<div class="sec"><h3>Values from this document</h3>${measTable(js, ['m', 'p', 'v', 'c'])}</div>`;
++    h += facts([['DOI', doi], ['Year', esc(n.yr)], ['Found through', esc(n.lane)], ['File', n.f ? `<span style="font-family:var(--mono);font-size:12px">${esc(n.f)}</span>` : ''], ['Added', n.ing ? esc(n.ing) + ' UTC' : ''], ['Figures', figs.length ? fmt(figs.length) + ' harvested, ' + fmt(figs.filter(i => N[i].n).length) + ' with values' : '']]) + counts + '</div>';
++    if (figs.length) h += `<div class="sec"><h3>Figures in this document <span>values</span></h3>${gallery(figs)}${nodeList(figs.map(i => [i, fmt(N[i].n || 0)]), 40, true)}</div>`;
++    h += `<div class="sec"><h3>Values from this document</h3>${measTable(js, ['mp', 'v', 'c', 's'], 120, true)}</div>`;
++  } else if (n.t === 'G') {
++    const js = measBy.g[n.i] || [], u = figSrc(n);
++    h += facts([['Document', n.s != null ? nodeBtn(n.s) : ''], ['Page', n.pg != null ? esc(n.pg) : ''], ['Kind', FIG_KIND[n.k] || esc(n.k)], ['Caption', esc(n.cap)]]) + counts;
++    h += u ? `<img class="figimg" src="${esc(u)}" alt="${esc(n.cap || n.l)}"${n.w && n.h ? ` width="${n.w}" height="${n.h}"` : ''}>` : `<div class="fig-note">${n.img ? 'Pictures are not available in this view.' : n.dbimg ? 'The picture of this figure is stored in the database (figures table) but is not shown here, because no value is linked to it.' : 'No picture is stored for this figure (it was harvested before pictures were kept, or it was too large).'}</div>`;
++    h += '</div>';
++    h += `<div class="sec"><h3>Values linked to this figure</h3>${js.length ? measTable(js, ['mp', 'v', 'c', 's'], 120, true) : '<p class="hint" style="padding:0 0 12px">No value was read from this figure.</p>'}</div>`;
+   } else if (n.t === 'K') {
+     const js = measBy.k[n.i] || [];
+     const mats = nb.filter(e => N[e.o].t === 'M' && ew(e) > 0).sort((a, b) => ew(b) - ew(a));
+-    h += `<div class="stat-row"><span><b>${fmt(mats.length)}</b> materials</span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> flagged</span></div></div>`;
++    h += `<div class="stat-row"><span><b>${fmt(mats.length)}</b> materials</span><span><b>${fmt(n.v || 0)}</b> verified values</span><span><b>${fmt((n.n || 0) - (n.v || 0))}</b> in the review queue</span></div></div>`;
+     h += `<div class="sec"><h3>Materials made by this route <span>values</span></h3>${nodeList(mats.map(e => [e.o, fmt(ew(e))]), 60)}</div>`;
+-    h += `<div class="sec"><h3>Values measured on specimens made this way</h3>${measTable(js, ['m', 'p', 'v', 'c', 'k', 's'])}</div>`;
++    h += `<div class="sec"><h3>Values measured on specimens made this way</h3>${measTable(js, ['mp', 'v', 'c', 'k', 's'])}</div>`;
+   } else {
+     const mats = nb.filter(e => N[e.o].t === 'M' && cnt(N[e.o])).sort((a, b) => cnt(N[b.o]) - cnt(N[a.o]));
+     h += `<div class="stat-row"><span><b>${fmt(mats.length)}</b> materials</span></div></div>`;
+diff --git a/agent/scheduler.py b/agent/scheduler.py
+index 4852ff3..06d3db9 100644
+--- a/agent/scheduler.py
++++ b/agent/scheduler.py
+@@ -183,7 +183,9 @@ def _cycle_job() -> None:
+     except Exception:
+         log.exception("scheduled cycle failed")
+     if float(getattr(C, "KG_REFRESH_MINUTES", 0) or 0) > 0:
+-        _kg_job()   # the graph follows the database: rebuild right after a cycle
++        # the graph follows the database: rebuild right after a cycle (the
++        # pictures of new figures follow on the timer, off this thread)
++        _kg_job(figures=False)
+     # A cycle that found the queue low asked for a pass: run it now, on this
+     # job's thread, so it never overlaps the next cycle (max_instances=1).
+     req = _discovery_requested()
+@@ -201,12 +203,15 @@ def _discovery_job() -> None:
+         log.exception("scheduled discovery pass failed")
+ 
+ 
+-def _kg_job() -> None:
+-    """Rebuild the knowledge graph if the tables changed (agent/kg.py). Reads
+-    only; a failure here never touches a cycle."""
++def _kg_job(figures: bool = True) -> None:
++    """Rebuild the knowledge graph if the tables changed (agent/kg.py) and,
++    on the timer, copy figure pictures that are not on disk yet. Reads only; a
++    failure here never touches a cycle."""
+     try:
+         from agent import kg
+         kg.refresh()
++        if figures:
++            kg.export_figures()
+     except Exception:
+         log.exception("knowledge-graph refresh failed")
+ 
+diff --git a/cost_ab.py b/cost_ab.py
+index 1c1988f..b1c2c70 100644
+--- a/cost_ab.py
++++ b/cost_ab.py
+@@ -1,4 +1,4 @@
+-"""cost_ab.py — pick the Gemini model / thinking setting on evidence (30 Sep 2026).
++"""cost_ab.py — pick the Gemini model / thinking setting on evidence (30 Sep 2026; prompt 2.1 on 5 Oct).
+ 
+ Runs the agent's own text extraction (this folder's extraction.py: same
+ prompt, schema, grounding and rows as the Space) over the 10-paper gold set
+@@ -6,6 +6,8 @@ under several (model, thinking) configurations and reports, per config:
+ 
+   * real cost: tokens in / out / thinking, priced per model ($ per PDF);
+   * yield: rows per PDF, flagged share;
++  * processing routes (prompt 2.1): share of rows that carry a route, and the
++    share of those routes whose quote and numbers were found in the PDF text;
+   * recall against the hand-labelled GT rows (material properties only:
+     rows tagged Process / Service / Impact condition / Derived /
+     "not a material property" are dropped), and precision = share of the
+@@ -22,8 +24,8 @@ config, a scoring tweak) re-spends nothing for pairs already done.
+ 
+ Usage (PowerShell, from the project folder, with credits on the key):
+     $env:GEMINI_API_KEY = "..."
+-    python cost_ab\\cost_ab.py                          # the 4 default configs, all 10 papers
+     python cost_ab\\cost_ab.py --estimate               # price the run first, no calls
++    python cost_ab\\cost_ab.py                          # the 3 default configs, all 10 papers
+     python cost_ab\\cost_ab.py --configs gemini-3.5-flash:low gemini-3.5-flash-lite:low
+     python cost_ab\\cost_ab.py --papers s10853 srep23058 --skip-long
+ Defaults: --papers-dir Papers, --gt-dir GT, --out cost_ab_results.
+@@ -54,11 +56,14 @@ PRICES = {
+     "gemini-2.5-flash-lite": (0.10, 0.40),
+ }
+ DEFAULT_CONFIGS = [
+-    "gemini-3.5-flash:dynamic",        # what the live Space ran until "e"
+-    "gemini-3.5-flash:low",            # "e"
++    "gemini-3.5-flash:low",            # the Space from "e" until 1 Oct
+     "gemini-3.5-flash-lite:low",
+-    "gemini-3.5-flash-lite:dynamic",
++    "gemini-2.5-flash-lite:off",       # what the Space is set to since 1 Oct (recall never measured)
+ ]
++# Game plan, 1 Oct: take the cheapest config whose recall is within RECALL_SLACK
++# of the best one, as long as it stays under BUDGET_PER_PDF.
++RECALL_SLACK = 0.05
++BUDGET_PER_PDF = 0.17
+ DROP_SECTIONS = {"impact condition", "process", "service", "processing"}
+ DROP_COMMENT = re.compile(r"derived|not a material property", re.I)
+ NUM = re.compile(r"[-+]?\d+(?:[.,]\d+)?(?:\s*[x×]\s*10\s*[\^]?\s*[-−⁻]?\s*[0-9⁰¹²³⁴⁵⁶⁷⁸⁹]+)?")
+@@ -168,11 +173,14 @@ class Cell:
+     gt_rows: int = 0
+     gt_matched: int = 0
+     rows_matching_gt: int = 0
++    rows_with_route: int = 0        # rows that carry a process type (prompt 2.1)
++    routes_grounded: int = 0        # ... whose route quote and numbers are in the PDF text
+     seconds: float = 0.0
+ 
+ 
+ def extract_cached(pdf: Path, model: str, thinking: str, cache: Path, api_key: str):
+-    f = cache / f"{pdf.stem}__{model}__{thinking}.json"
++    # the prompt version is part of the key: an answer to an older prompt is not reusable
++    f = cache / f"{pdf.stem}__{model}__{thinking}__p{E.PROMPT_VERSION}.json"
+     if f.exists():
+         data = json.loads(f.read_text(encoding="utf-8"))
+         return E.extraction_from_response(data["response"], model), data.get("seconds", 0.0), True
+@@ -199,6 +207,30 @@ def extract_cached(pdf: Path, model: str, thinking: str, cache: Path, api_key: s
+     return E.extraction_from_response(captured["json"], model), secs, False
+ 
+ 
++GROUNDED = tuple(getattr(E, "PROCESS_STATUS_GROUNDED", ("grounded", "grounded_off_page")))
++
++
++def pick_line(summary: dict) -> str:
++    """The game plan's rule applied to the table: cheapest config within
++    RECALL_SLACK of the best recall."""
++    scored = {k: s for k, s in summary.items() if s["gt_recall"] is not None and s["ok"]}
++    if not scored:
++        return "No pick: no config returned rows for a PDF with ground truth (see the status per paper below)."
++    best = max(s["gt_recall"] for s in scored.values())
++    near = {k: s for k, s in scored.items() if s["gt_recall"] >= best - RECALL_SLACK}
++    k = min(near, key=lambda c: near[c]["usd_per_pdf"])
++    s = near[k]
++    note = "" if s["usd_per_pdf"] <= BUDGET_PER_PDF else \
++        f" It is over the ${BUDGET_PER_PDF:.2f} per PDF the budget allows."
++    short = [f"{c} {v['ok']}/{v['pdfs']}" for c, v in summary.items() if v["ok"] < v["pdfs"]]
++    if short:
++        note += (" Not every config answered every PDF (" + ", ".join(short) + "), so the comparison is "
++                 "not like for like: rerun (answers already received are cached) before deciding.")
++    return (f"Pick by the game plan's rule (cheapest config within {RECALL_SLACK:.2f} recall of the best, "
++            f"{best:.2f}): **{k}** at ${s['usd_per_pdf']:.3f} per PDF, recall {s['gt_recall']:.2f}.{note} "
++            f"Recall here is the rough matching rule, good for ranking configs, not the paper's number.")
++
++
+ def main() -> int:
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     ap.add_argument("--papers-dir", default="Papers")
+@@ -240,6 +272,8 @@ def main() -> int:
+     if not api_key:
+         print("set GEMINI_API_KEY first"); return 1
+     out = Path(a.out); cache = out / "cache"; cache.mkdir(parents=True, exist_ok=True)
++    print(f"extraction prompt {E.PROMPT_VERSION}; {len(papers)} PDFs x {len(configs)} configs; "
++          f"answers cached under {cache}")
+     gt = {p.name: (load_gt(g) if (g := gt_for(p, Path(a.gt_dir))) else []) for p in papers}
+ 
+     cells: list[Cell] = []
+@@ -268,6 +302,10 @@ def main() -> int:
+                 rows_by[(key, p.name)] = rows
+                 c.rows = len(rows)
+                 c.flagged = sum(1 for r in rows if r.status != "ok")
++                routed = [r for r in rows if (getattr(r, "process_type", "") or "").strip()]
++                c.rows_with_route = len(routed)
++                c.routes_grounded = sum(1 for r in routed
++                                        if getattr(r, "process_status", "") in GROUNDED)
+                 rn = [(row_nums(r), _words(r.property_name)) for r in rows]
+                 c.gt_matched = sum(1 for g in gt[p.name]
+                                    if any(matches(g["nums"], g["words"], n, w) for n, w in rn))
+@@ -295,9 +333,11 @@ def main() -> int:
+              f"{len(papers)} PDFs; GT rows = material properties only; match = number within 1 % + a shared "
+              f"property word. Cost at list price (USD per M in/out): "
+              + ", ".join(f"{m} {price(m)[0]:g}/{price(m)[1]:g}" for m, _ in configs) + ".", "",
++             f"Extraction prompt {E.PROMPT_VERSION}. Route = the row carries a process type; grounded = the "
++             "quote naming the route and every number in its conditions are in the PDF text.", "",
+              "| config | PDFs ok | $ / PDF | tokens in / out / thinking per PDF | rows / PDF | flagged | "
+-             f"GT recall | precision vs GT | agrees with {base} |",
+-             "|---|---|---|---|---|---|---|---|---|"]
++             f"GT recall | precision vs GT | agrees with {base} | rows with a route | routes grounded |",
++             "|---|---|---|---|---|---|---|---|---|---|---|"]
+     summary = {}
+     for model, think in configs:
+         key = f"{model}:{think}"
+@@ -312,13 +352,19 @@ def main() -> int:
+                         "tokens_in": sum(c.tokens_in for c in cs), "tokens_out": sum(c.tokens_out for c in cs),
+                         "tokens_thinking": sum(c.tokens_thinking for c in cs), "rows": rows,
+                         "flagged": sum(c.flagged for c in ok), "gt_recall": (gtm / gtr) if gtr else None,
+-                        "precision": prec, "agreement": agree.get(key)}
++                        "precision": prec, "agreement": agree.get(key),
++                        "rows_with_route": sum(c.rows_with_route for c in ok),
++                        "routes_grounded": sum(c.routes_grounded for c in ok),
++                        "prompt_version": E.PROMPT_VERSION}
+         s = summary[key]
+         fmt = lambda v: "–" if v is None else f"{v:.2f}"
+         lines.append(f"| {key} | {len(ok)}/{len(cs)} | ${s['usd_per_pdf']:.3f} | "
+                      f"{s['tokens_in']//n/1e3:.0f}k / {s['tokens_out']//n/1e3:.0f}k / {s['tokens_thinking']//n/1e3:.0f}k | "
+                      f"{rows/max(1,len(ok)):.0f} | {(s['flagged']/rows if rows else 0):.0%} | {fmt(s['gt_recall'])} | "
+-                     f"{fmt(prec)} | {fmt(agree.get(key))} |")
++                     f"{fmt(prec)} | {fmt(agree.get(key))} | "
++                     f"{(s['rows_with_route']/rows if rows else 0):.0%} | "
++                     f"{(s['routes_grounded']/s['rows_with_route'] if s['rows_with_route'] else 0):.0%} |")
++    lines += ["", pick_line(summary)]
+     lines += ["", "Per paper:", "", "| config | paper | status | rows | GT matched / rows | $ |", "|---|---|---|---|---|---|"]
+     for c in cells:
+         m = c.config.split(":")[0]
+@@ -328,7 +374,7 @@ def main() -> int:
+     (out / "summary.json").write_text(json.dumps({"configs": summary,
+                                                   "cells": [dataclasses.asdict(c) for c in cells]}, indent=1),
+                                       encoding="utf-8")
+-    print("\n" + "\n".join(lines[:6 + len(configs)]))
++    print("\n" + "\n".join(lines[:10 + len(configs)]))
+     print(f"\nwritten: {out / 'summary.md'}")
+     return 0
+ 
+diff --git a/page_files/Knowledge_Graph.py b/page_files/Knowledge_Graph.py
+index 0a1c702..0316977 100644
+--- a/page_files/Knowledge_Graph.py
++++ b/page_files/Knowledge_Graph.py
+@@ -1,15 +1,18 @@
+ """Knowledge Graph — the whole database as one graph, always current.
+ 
+-agent/kg.py reads every property row (flagged rows included) and builds the
+-graph; this page shows it in an explorer (agent/kg_explorer.html) and offers
+-the same data for download. Nothing is cached beyond a fingerprint check: when
+-the tables change (a cycle ingests papers, a reviewer promotes a row, routes
+-are added), the next view or the scheduler's refresh job rebuilds the graph.
++agent/kg.py reads every property row (rows in the review queue included, and
++marked as such) and every harvested figure and builds the graph; this page
++shows it in an explorer (agent/kg_explorer.html) and offers the same data for
++download. Nothing is cached beyond a fingerprint check: when the tables change
++(a cycle ingests papers, a reviewer promotes a row, routes are added), the
++next view or the scheduler's refresh job rebuilds the graph.
+ 
+ The explorer loads its data from /app/static/kg/ when Streamlit's static file
+ serving is on and the files could be written (the Dockerfile makes that
+-directory writable); otherwise the data is embedded in the page, so the page
+-works either way.
++directory writable): the graph, the per-value detail files (quoted sentence,
++flag reason, date, model) it fetches when a value is opened, and the figure
++pictures. Otherwise the data is embedded in the page, so the page works either
++way; only the figure pictures need the static files.
+ """
+ import os
+ 
+@@ -19,6 +22,7 @@ from agent import kg, ui_theme as T
+ from agent.ui_common import status_banner
+ 
+ EXPLORER_HEIGHT = 880
++INLINE_DETAILS_MAX = 6_000_000      # bytes of compressed value details embedded when there are no static files
+ # How often the open page asks whether the graph was rebuilt (kg-meta.json).
+ try:
+     POLL_SECONDS = int(os.environ.get("AGENT_KG_POLL_SECONDS", "") or 60)
+@@ -32,9 +36,9 @@ st.html("""<style>
+ </style>""")
+ 
+ T.page_header("Knowledge Graph",
+-              "Every material, property, source document and processing route "
+-              "in the database as one graph. It is rebuilt from the live tables "
+-              "whenever they change.")
++              "Every material, property, source document, figure and processing route "
++              "in the database as one graph, the review queue included. It is rebuilt "
++              "from the live tables whenever they change.")
+ status_banner()
+ 
+ try:
+@@ -65,12 +69,18 @@ def _tiles() -> None:
+          "help": "Distinct materials across Polymers, Fibers and Composites"},
+         {"label": "Properties", "value": k["properties"],
+          "help": "Property names after merging case, spelling and listed synonyms"},
+-        {"label": "Source documents", "value": k["sources"]},
++        {"label": "Source documents", "value": k["sources"],
++         "delta": (f"{k['figures']:,} figures · {k.get('figures_with_values', 0):,} with values"
++                   if k.get("figures") else None),
++         "delta_kind": "flat",
++         "help": "Figures harvested from the documents. Values read off a figure, and "
++                 "values whose sentence cites one, link to it; the picture opens with it."},
+         {"label": "Measured values", "value": k["rows"],
+-         "delta": f"{k['verified']:,} verified · {k['flagged']:,} flagged",
++         "delta": f"{k['verified']:,} verified · {k['flagged']:,} in review",
+          "delta_kind": "flat",
+-         "help": "Every property row in the database is in the graph; flagged rows "
+-                 "keep their status and can be hidden with one switch."},
++         "help": "Every property row in the database is in the graph. Rows in the review "
++                 "queue are marked with the reason they were flagged; the switch above "
++                 "the graph shows all values, the verified ones, or only the queue."},
+         {"label": "With processing route", "value": n_proc,
+          "delta": (f"{100 * n_proc / k['rows']:.0f}% of values" if k["rows"] else None),
+          "delta_kind": "flat",
+@@ -111,11 +121,16 @@ served = _static_served()
+ if served:
+     ver = "?v=" + snap.version
+     page = kg.explorer_html(data_url=snap.static["json"] + ver, gz_url=snap.static["gz"] + ver,
+-                            meta_url=snap.static["meta"], poll_seconds=POLL_SECONDS,
++                            meta_url=snap.static["meta"], detail_base=snap.static["base"],
++                            fig_base=snap.static["fig"], poll_seconds=POLL_SECONDS,
+                             theme="dark" if T.is_dark() else "light", live=True, embedded=True)
+ else:
+-    page = kg.explorer_html(inline_gz=snap.gz, theme="dark" if T.is_dark() else "light",
+-                            live=True, embedded=True)
++    # No static files: embed the graph, and the value details too while they are
++    # small enough to send with the page. Figure pictures are not available then.
++    small = sum(len(b) for b in snap.details) <= INLINE_DETAILS_MAX
++    page = kg.explorer_html(inline_gz=snap.gz,
++                            inline_details_gz=snap.details_gz() if small else None,
++                            theme="dark" if T.is_dark() else "light", live=True, embedded=True)
+ _embed(page, EXPLORER_HEIGHT)
+ 
+ with st.container(border=True):
+@@ -135,7 +150,11 @@ with st.container(border=True):
+                 f'<a href="{T.esc(snap.static["gz"])}" target="_blank" rel="noopener">'
+                 f'compressed</a> ({len(snap.gz) / 1e6:.1f} MB) · '
+                 f'<a href="{T.esc(snap.static["meta"])}" target="_blank" rel="noopener">'
+-                f'counts and build time</a></div>')
++                f'counts and build time</a><br>The quoted sentence, flag reason, model and '
++                f'prompt of each value are in {len(snap.details):,} detail files next to it '
++                f'(the folder is named in the file, under <code>detail.dir</code>), and the '
++                f'figure pictures are at <code>{T.esc(base + snap.static["fig"])}'
++                f'&lt;figure id&gt;.png</code>.</div>')
+         else:
+             st.download_button("Graph data (JSON)", data=snap.json,
+                                file_name=f"aim_kg_{stamp}.json", mime="application/json",
+@@ -153,7 +172,8 @@ with st.container(border=True):
+                                mime="application/zip", key="kg_dl_neo4j")
+         elif st.button("Prepare the Neo4j export", key="kg_prep_neo4j",
+                        help="One Measurement node per value, linked to its material, "
+-                            "property, source and processing route; with a load script."):
++                            "property, source, figure and processing route, with its quoted "
++                            "sentence, date and review-queue mark; with a load script."):
+             st.session_state["kg_neo4j_for"] = snap.version
+             st.rerun()
+         st.html('<div class="aim-note">For Neo4j, Memgraph, NetworkX or pandas: the full graph '
+diff --git a/test_kg.py b/test_kg.py
+index 14c79b4..c49abb1 100644
+--- a/test_kg.py
++++ b/test_kg.py
+@@ -8,15 +8,20 @@ a build on seeded rows (counts, merged properties, families, processing
+ routes, an unknown status, DOI registry, one record per value); the layout
+ (every material and source placed, deterministic, clusters do not overlap);
+ the fingerprint cache (rebuild on insert and on promotion, not otherwise);
+-the published files; the Neo4j export; the explorer page in both data modes;
+-the scheduler job; and the Streamlit page with AppTest.
++figures (nodes, links from the values read off them and from the values that
++cite them, pictures copied to files); the per-value detail records (quoted
++sentence, flag reason, model) and the day a value was added; the published
++files; the Neo4j export; the explorer page in both data modes; the scheduler
++job; and the Streamlit page with AppTest.
+ """
++import gzip
+ import io
+ import json
+ import os
+ import sys
+ import tempfile
+ import zipfile
++from datetime import date
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+@@ -76,7 +81,8 @@ agdb.ensure_agent_schema(conn)
+ conn.commit()
+ empty = kg.build(conn)
+ check("empty database: builds, zero rows", empty["counts"]["rows"] == 0 and empty["nodes"] == []
+-      and empty["meas"] == [] and empty["clusters"] == [])
++      and empty["meas"] == [] and empty["clusters"] == [] and empty["detail"]["n"] == 0
++      and empty["counts"]["figures"] == 0)
+ raw, gz = kg.encode(empty)
+ check("empty database: encodes to valid JSON", json.loads(raw)["v"] == kg.FORMAT_VERSION and len(gz) > 0)
+ 
+@@ -84,7 +90,8 @@ check("empty database: encodes to valid JSON", json.loads(raw)["v"] == kg.FORMAT
+ COLS = ("material_key, material_abbreviation, material_class, trade_grade, manufacturer, matrix, "
+         "fiber, section, property_name, test_condition, value, value_raw, unit, unit_canonical, "
+         "value_si, status, origin, source_pdf, page, extracted_at, process_type, "
+-        "process_conditions, process_status")
++        "process_conditions, process_status, process_name, process_quote, process_page, "
++        "source_quote, flag_reason, comments, model, prompt_version, figure_id, figure_ref")
+ 
+ 
+ def ins(table, **kw):
+@@ -93,7 +100,10 @@ def ins(table, **kw):
+                property_name=None, test_condition=None, value=None, value_raw=None, unit=None,
+                unit_canonical=None, value_si=None, status="ok", origin="text", source_pdf=None,
+                page=None, extracted_at="2026-10-01 12:00", process_type=None,
+-               process_conditions=None, process_status=None)
++               process_conditions=None, process_status=None, process_name=None,
++               process_quote=None, process_page=None, source_quote=None, flag_reason=None,
++               comments=None, model="gemini-3.5-flash", prompt_version="2.1", figure_id=None,
++               figure_ref=None)
+     row.update(kw)
+     names = [c.strip() for c in COLS.split(",")]
+     with conn.cursor() as cur:
+@@ -101,6 +111,8 @@ def ins(table, **kw):
+                     [row[n] for n in names])
+ 
+ 
++FIG, FIG2, FIG3 = "f1a2b3c4d5e6f708", "0000aaaabbbbcccc", "9999888877776666"
++PNG = b"\x89PNG\r\n\x1a\n" + b"not a real picture, only bytes to copy"
+ S1 = "openalex_carbon_peek_laminates_for_aerostructures_aaaaaaaa.pdf"
+ S2 = "datasheet_victrex_peek_450g_bbbbbbbb.pdf"
+ S3 = "arxiv_mystery_blend_cccccccc.pdf"
+@@ -108,12 +120,16 @@ cf_peek = dict(material_key="cf/peek laminate", material_class="Composite", matr
+                fiber="AS4 carbon fiber", manufacturer="Toray Advanced Composites, Inc.", source_pdf=S1)
+ ins("Composites_materials", **cf_peek, property_name="Tensile Strength", value_raw="2100", unit="MPa",
+     unit_canonical="Pa", value_si=2.1e9, page=4, process_type="Autoclave",
+-    process_conditions="385 °C; 0.7 MPa; 20 min", process_status="grounded")
++    process_conditions="385 °C; 0.7 MPa; 20 min", process_status="grounded",
++    process_name="autoclave consolidation", process_quote="Panels were consolidated in an autoclave.",
++    process_page=2, source_quote="The tensile strength reached 2100 MPa.", comments="mean of five",
++    extracted_at="2026-09-28 08:00", figure_id=FIG, figure_ref="Fig. 3(a)")
+ ins("Composites_materials", **cf_peek, property_name="ultimate tensile strength", value_raw="2050 MPa",
+     unit="MPa", unit_canonical="Pa", value_si=2.05e9, page=5, status="unverified",
+     process_type="Compression molding / hot press", process_status="grounded")
+ ins("Composites_materials", **cf_peek, property_name="UTS", value_raw="~2000", unit="MPa",
+-    status="figure_estimate", origin="figure", page=6)
++    status="figure_estimate", origin="figure", page=6, figure_id=FIG, model="gemini-2.5-flash",
++    flag_reason="read from Figure 3 (property_plot)", source_quote="Fig. 3. Tensile strength of the laminates.")
+ ins("Composites_materials", **cf_peek, property_name="Fibre volume fraction", value_raw="60", unit="%",
+     section="Physical", page=3, status="range_review")
+ ins("Composites_materials", **cf_peek, property_name=None, value_raw="1")          # no property name
+@@ -135,9 +151,20 @@ with conn.cursor() as cur:
+                  "Carbon/PEEK laminates for aerostructures", "https://example.org/1", "2024", "openalex"))
+     cur.execute("INSERT INTO sources (pdf_filename, pdf_sha1, ingested_at) VALUES (%s, %s, %s)",
+                 (S1, "sha1-1", "2026-10-01T12:34:56"))
++    # one figure two values point at (with its picture), one nobody read a value from
++    cur.execute("INSERT INTO figures (figure_id, source_pdf, page, caption, figure_kind, n_values, "
++                "mining_status, width_px, height_px, image_bytes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
++                (FIG, S1, 6, "Figure 3: Tensile strength of the laminates.", "property_plot", 1,
++                 "mined", 800, 600, PNG))
++    cur.execute("INSERT INTO figures (figure_id, source_pdf, page, caption, figure_kind, n_values) "
++                "VALUES (%s,%s,%s,%s,%s,%s)", (FIG2, S1, 2, "", "micrograph", 0))
++    # a stored picture nobody read a value from: stays in the database
++    cur.execute("INSERT INTO figures (figure_id, source_pdf, page, caption, figure_kind, n_values, image_bytes) "
++                "VALUES (%s,%s,%s,%s,%s,%s,%s)", (FIG3, S2, 1, "Fig. 1 Granulate.", "photo", 0, PNG))
+ conn.commit()
+ 
+-d = kg.build(conn)
++d, det = kg.build_all(conn)
++check("build(): the same data as build_all()[0]", kg.build(conn)["counts"] == d["counts"])
+ c, nodes = d["counts"], d["nodes"]
+ by = lambda t: [n for n in nodes if n["t"] == t]            # noqa: E731
+ find = lambda t, label: next((i for i, n in enumerate(nodes) if n["t"] == t and n["l"] == label), None)  # noqa: E731
+@@ -173,10 +200,66 @@ check("weighted edge: material -> property carries [all, verified]",
+ auto = find("K", "Autoclave")
+ check("processing routes: nodes, edges, count", c["process_types"] == 2 and c["rows_with_process"] == 2
+       and E[(m_cf, auto, "PROCESSED_BY")] == [1, 1])
+-with_k = [m for m in d["meas"] if len(m) == 11]
+-check("record: 11 fields with a route (type index, conditions), 9 without",
+-      len(with_k) == 2 and all(len(m) == 9 for m in d["meas"] if len(m) != 11)
++with_k = [m for m in d["meas"] if m[9] is not None]
++check("record: route (type index, conditions) at 9 and 10, empty without one",
++      len(with_k) == 2 and all(m[10] == "" for m in d["meas"] if m[9] is None)
+       and any(m[9] == auto and m[10] == "385 °C; 0.7 MPa; 20 min" for m in with_k))
++day = lambda y, mo, dd: (date(y, mo, dd) - kg.DAY0).days                    # noqa: E731
++check("record: day added at 11, counted from DAY0", d["day0"] == kg.DAY0.isoformat()
++      and sorted({m[11] for m in d["meas"]}) == [day(2026, 9, 28), day(2026, 10, 1)]
++      and c["newest"] == "2026-10-01")
++check("material: first and last day a value was added",
++      (nodes[m_cf]["d0"], nodes[m_cf]["d1"]) == (day(2026, 9, 28), day(2026, 10, 1)))
++
++# ------------------------------------------------------------------- figures
++g1, g2 = (next(i for i, n in enumerate(nodes) if n["t"] == "G" and n["f"] == f) for f in (FIG, FIG2))
++g3 = next(i for i, n in enumerate(nodes) if n["t"] == "G" and n["f"] == FIG3)
++check("figures: every harvested figure is a node", c["figures"] == 3 and c["figures_with_values"] == 1
++      and c["figures_with_image"] == 2 and c["figures_shown"] == 1 and c["rows_with_figure"] == 2,
++      str({k: v for k, v in c.items() if "fig" in k}))
++check("figure: a stored picture without values is marked as database-only",
++      nodes[g3].get("dbimg") == 1 and "img" not in nodes[g3])
++os.environ["AGENT_KG_FIGURES"] = "all"
++check("figures: AGENT_KG_FIGURES=all shows every stored picture, off none",
++      kg.build(conn)["counts"]["figures_shown"] == 2
++      and (os.environ.__setitem__("AGENT_KG_FIGURES", "off") or kg.build(conn)["counts"]["figures_shown"]) == 0)
++del os.environ["AGENT_KG_FIGURES"]
++check("figure: label from the caption and page, kind, caption, picture flag",
++      nodes[g1]["l"] == "Fig. 3, p. 6" and nodes[g1]["k"] == "property_plot" and nodes[g1]["img"] == 1
++      and nodes[g1]["cap"].startswith("Figure 3") and (nodes[g1]["w"], nodes[g1]["h"]) == (800, 600),
++      str(nodes[g1]))
++check("figure: without caption or picture", nodes[g2]["l"] == "Figure, p. 2" and "img" not in nodes[g2]
++      and nodes[g2]["n"] == 0)
++check("figure labels: other numbering styles", kg.figure_label("Fig. S2b Stress-strain", 4) == "Fig. S2b, p. 4"
++      and kg.figure_label("Scheme 1. Synthesis", None) == "Scheme 1"
++      and kg.figure_label("Tensile curves", 7) == "Figure, p. 7")
++s1i = next(i for i, n in enumerate(nodes) if n["t"] == "S" and n["f"] == S1)
++check("figure: linked to its document, and to the material with [all, verified]",
++      (g1, s1i, "IN_DOCUMENT") in E and (g2, s1i, "IN_DOCUMENT") in E
++      and E[(m_cf, g1, "SHOWN_IN")] == [2, 1], str(E.get((m_cf, g1, "SHOWN_IN"))))
++with_g = [m for m in d["meas"] if len(m) > 12]
++check("record: figure node at 12 for the value read off it and the value that cites it",
++      len(with_g) == 2 and all(m[12] == g1 for m in with_g) and {m[5] for m in with_g} == {0, 1})
++check("figure counts: values linked and verified", (nodes[g1]["n"], nodes[g1]["v"]) == (2, 1))
++
++# ------------------------------------------------------------- value details
++F = d["detail"]
++check("details: one record per value, in the order of meas", len(det) == len(d["meas"]) == 8
++      and F["n"] == 1 and F["shard"] == kg.DETAIL_SHARD and F["fields"] == list(kg.DETAIL_FIELDS))
++j_fig = next(j for j, m in enumerate(d["meas"]) if len(m) > 12 and m[5] == 1)
++j_txt = next(j for j, m in enumerate(d["meas"]) if len(m) > 12 and m[5] == 0)
++check("details: quote and flag reason of the value read off a figure",
++      det[j_fig][0] == "Fig. 3. Tensile strength of the laminates."
++      and det[j_fig][1] == "read from Figure 3 (property_plot)"
++      and F["models"][det[j_fig][3]] == "gemini-2.5-flash" and F["origins"][det[j_fig][5]] == "figure")
++check("details: quote, comment, citation and the route's own quote, page and status",
++      det[j_txt][0] == "The tensile strength reached 2100 MPa." and det[j_txt][2] == "mean of five"
++      and det[j_txt][6] == "Fig. 3(a)" and det[j_txt][7] == "autoclave consolidation"
++      and det[j_txt][8] == "Panels were consolidated in an autoclave." and det[j_txt][9] == 2
++      and det[j_txt][10] == "grounded" and F["prompts"][det[j_txt][4]] == "2.1", str(det[j_txt]))
++check("details: trailing empty fields are dropped", all(not r or r[-1] != "" for r in det))
++check("review queue: materials with a flagged value counted on the family",
++      nodes[peek]["q"] == 1 and nodes[peek]["v"] == 2, f'{nodes[peek].get("q")}/{nodes[peek]["v"]}')
+ check("status: unknown status kept under its own name", "range_review" in d["status"]
+       and d["status"][:6] == kg.STATUS and c["by_status"]["range_review"] == 1)
+ rec = next(m for m in d["meas"] if m[1] == ts and m[0] == m_cf and m[5] == 0)
+@@ -206,9 +289,11 @@ cl = d["clusters"]
+ bad = [(a["l"], b["l"]) for i, a in enumerate(cl) for b in cl[i + 1:]
+        if a["g"] == b["g"] and ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5 < a["r"] + b["r"] - 1]
+ check("layout: clusters of one group do not overlap", not bad, str(bad))
+-check("layout: a cluster per family, per category and for the unknown material",
++check("layout: a cluster per family, per category, for the unknown material and for figures",
+       {x["l"] for x in cl} >= {"PEEK", "Carbon fiber", "Other composites", "Mechanical",
+-                               "Processing routes"}, str(sorted(x["l"] for x in cl)))
++                               "Processing routes", "Property plots"}, str(sorted(x["l"] for x in cl)))
++check("layout: a figure with values is on the map, one without is not",
++      "x" in nodes[g1] and "x" not in nodes[g2])
+ inside = all(((nodes[m]["x"] - k["x"]) ** 2 + (nodes[m]["y"] - k["y"]) ** 2) ** 0.5 <= k["r"]
+              for k in cl if k["l"] == "PEEK" for m in (m_cf, m_vx))
+ check("layout: materials sit inside their family's cluster", inside)
+@@ -232,12 +317,43 @@ conn.commit()
+ check("refresh: a promotion (status change) -> rebuilt",
+       kg.refresh() is True and kg.current().counts["verified"] == s_b.counts["verified"] + 1)
+ check("refresh: nothing changed -> not rebuilt", kg.refresh() is False)
++with conn.cursor() as cur:
++    cur.execute("INSERT INTO figures (figure_id, source_pdf, page, figure_kind, n_values) VALUES (%s,%s,%s,%s,0)",
++                ("ffff000011112222", S2, 1, "photo"))
++conn.commit()
++check("refresh: a new figure -> rebuilt", kg.refresh() is True and kg.current().counts["figures"] == 4)
+ 
+ # ---------------------------------------------------------------- published files
+ snap = kg.current()
+ files = sorted(os.listdir(STATIC))
+-check("publish: json, gz and meta written", files == ["kg-data.json", "kg-data.json.gz", "kg-meta.json"],
+-      str(files))
++check("publish: json, gz, meta and the detail folder written",
++      files == ["d", "kg-data.json", "kg-data.json.gz", "kg-meta.json"], str(files))
++pub = json.load(open(os.path.join(STATIC, "kg-data.json"), encoding="utf-8"))
++ddir = os.path.join(STATIC, *pub["detail"]["dir"].split("/"))
++shard0 = json.loads(gzip.decompress(open(os.path.join(ddir, "0.json.gz"), "rb").read()))
++check("publish: the data file names its detail folder, and the file holds the records",
++      pub["detail"]["dir"] == "d/" + snap.build_id and shard0 == snap.detail_records()
++      and len(shard0) == len(pub["meas"]))
++check("publish: at most two detail folders are kept (this build and the one before)",
++      len(os.listdir(os.path.join(STATIC, "d"))) <= 2 and snap.build_id in os.listdir(os.path.join(STATIC, "d")))
++check("details: more values than one file holds are split", [len(json.loads(gzip.decompress(b)))
++      for b in kg.encode_details([["q"]] * (kg.DETAIL_SHARD + 3))] == [kg.DETAIL_SHARD, 3])
++
++# ------------------------------------------------------------ figure pictures
++r1 = kg.export_figures()
++fig_file = os.path.join(STATIC, "fig", kg.figure_file(FIG))
++check("pictures: the stored crop is copied to a file, once",
++      r1 == {"total": 1, "on_disk": 1, "written": 1, "left": 0}
++      and open(fig_file, "rb").read() == PNG and os.listdir(os.path.join(STATIC, "fig")) == [kg.figure_file(FIG)],
++      str(r1))
++check("pictures: a second call copies nothing", kg.export_figures()["written"] == 0)
++check("pictures: asked for by id, a database-only picture can be copied too",
++      kg.export_figures(ids=[FIG, FIG3])["written"] == 1
++      and (os.remove(os.path.join(STATIC, "fig", kg.figure_file(FIG3))) or True))
++check("pictures: file names are safe", kg.figure_file("a/b c?.x") == "a_b_c_.x.png")
++check("pictures: out of time -> nothing copied, the rest is left for the next call",
++      (os.remove(fig_file) or kg.export_figures(seconds=-1)) == {"total": 1, "on_disk": 0, "written": 0, "left": 1})
++kg.export_figures()
+ meta = json.load(open(os.path.join(STATIC, "kg-meta.json")))
+ check("publish: meta matches the snapshot", meta["counts"]["rows"] == snap.counts["rows"]
+       and meta["version"] == snap.version and snap.static["json"].endswith("/kg-data.json"))
+@@ -262,19 +378,37 @@ check("neo4j: one Measurement node per value",
+ check("neo4j: each value linked to material, property, source (and route)",
+       sum(1 for line in rels_csv if line.endswith(",HAS_MEASUREMENT")) == n_meas
+       and sum(1 for line in rels_csv if line.endswith(",MADE_WITH")) == snap.counts["rows_with_process"])
++import csv as _csv  # noqa: E402
++nrows = list(_csv.DictReader(io.StringIO(z.read("nodes.csv").decode("utf-8"))))
++xfig = [r for r in nrows if r["label"] == "Measurement" and r["origin"] == "figure"]
++check("neo4j: figures are nodes, linked to their document and to their values",
++      sum(1 for r in nrows if r["label"] == "Figure") == snap.counts["figures"]
++      and sum(1 for line in rels_csv if line.endswith(",FROM_FIGURE")) == snap.counts["rows_with_figure"]
++      and sum(1 for line in rels_csv if line.endswith(",IN_DOCUMENT")) == snap.counts["figures"])
++check("neo4j: a value carries its quote, flag reason, day added and review-queue mark",
++      len(xfig) == 1 and xfig[0]["source_quote"].startswith("Fig. 3.") and xfig[0]["flag_reason"].startswith("read from")
++      and xfig[0]["added"] == "2026-10-01" and xfig[0]["in_review_queue"] == "yes"
++      and sum(1 for r in nrows if r["in_review_queue"] == "no") == snap.counts["verified"] - 1, str(xfig[:1]))
+ 
+ # ----------------------------------------------------------------- explorer page
+ page_url = kg.explorer_html(data_url="/app/static/kg/kg-data.json?v=1", gz_url="/app/static/kg/kg-data.json.gz?v=1",
+-                            meta_url="/app/static/kg/kg-meta.json", theme="dark")
+-page_inl = kg.explorer_html(inline_gz=snap.gz, theme="auto", live=False, embedded=False)
++                            meta_url="/app/static/kg/kg-meta.json", detail_base="/app/static/kg/",
++                            fig_base="/app/static/kg/fig/", theme="dark")
++page_inl = kg.explorer_html(inline_gz=snap.gz, inline_details_gz=snap.details_gz(), theme="auto",
++                            live=False, embedded=False)
+ boot = lambda html: json.loads(html.split("window.KG_BOOT = ", 1)[1].split(";\n", 1)[0])  # noqa: E731
+ check("explorer: placeholder replaced by the boot config", "/*__KG_BOOT__*/" not in page_url
+       and boot(page_url)["dataUrl"].startswith("/app/static/kg/") and boot(page_url)["inline"] == ""
+       and boot(page_url)["metaUrl"] == "/app/static/kg/kg-meta.json")
+-import base64, gzip  # noqa: E401,E402
++import base64  # noqa: E402
+ check("explorer: inline mode carries the whole graph",
+       json.loads(gzip.decompress(base64.b64decode(boot(page_inl)["inline"])))["counts"]["rows"]
+       == snap.counts["rows"] and boot(page_inl)["live"] is False)
++check("explorer: where the detail files and the pictures are", boot(page_url)["detailBase"] == "/app/static/kg/"
++      and boot(page_url)["figBase"] == "/app/static/kg/fig/" and boot(page_url)["inlineDetails"] == "")
++inl_det = json.loads(gzip.decompress(base64.b64decode(boot(page_inl)["inlineDetails"])))
++check("explorer: inline mode carries the details, one list per detail file",
++      [r for shard in inl_det for r in shard] == snap.detail_records() and boot(page_inl)["figBase"] == "")
+ 
+ # ------------------------------------------------------------------ scheduler job
+ from apscheduler.schedulers.background import BackgroundScheduler  # noqa: E402
+@@ -298,6 +432,12 @@ try:
+ except Exception:
+     check("scheduler: a failing refresh never raises into the scheduler", False)
+ kg.refresh = real_refresh
++calls = []
++real_export, kg.export_figures = kg.export_figures, lambda *a, **k: calls.append(1) or {}
++scheduler._kg_job()
++scheduler._kg_job(figures=False)
++kg.export_figures = real_export
++check("scheduler: pictures are copied on the timer, not in the cycle thread", calls == [1])
+ 
+ # --------------------------------------------------------------- Streamlit page
+ from streamlit.testing.v1 import AppTest  # noqa: E402
+@@ -320,7 +460,7 @@ check("page: renders without exception", not list(at.exception),
+       str(at.exception[0].value)[:300] if at.exception else "")
+ txt = html_text(at)
+ check("page: tiles show the live counts", "Measured values" in txt and ">10<" in txt
+-      and "With processing route" in txt, txt[:400])
++      and "With processing route" in txt and "in review" in txt and "4 figures" in txt, txt[:400])
+ try:
+     frames = list(at.get("iframe"))
+ except Exception:
+@@ -331,6 +471,15 @@ check("page: Neo4j export is prepared on request",
+ at = AppTest.from_file("app.py", default_timeout=180)
+ at.run()
+ check("app: navigation renders with the new page", not list(at.exception))
++os.environ["AGENT_KG_STATIC_DIR"] = os.path.join(blocker, "sub")       # nowhere to write
++kg.reset()
++at = AppTest.from_file("page_files/Knowledge_Graph.py", default_timeout=180)
++at.run()
++check("page: without static files it still renders (data embedded)",
++      not list(at.exception) and len(list(at.get("iframe"))) == 1 and kg.current().static is None)
++os.environ["AGENT_KG_STATIC_DIR"] = STATIC
++check("build: packed detail files equal the plain records", [r for b in kg.build_all(conn, pack=True)[1]
++      for r in json.loads(gzip.decompress(b))] == kg.build_all(conn)[1])
+ 
+ with conn.cursor() as cur:
+     for t in ("Polymers", "Fibers", "Composites_materials"):
+diff --git a/test_pages_smoke.py b/test_pages_smoke.py
+index d809f7c..2abc56d 100644
+--- a/test_pages_smoke.py
++++ b/test_pages_smoke.py
+@@ -4,8 +4,11 @@ Exercises the new Runs & Logs columns (tokens, cost, linked, off-topic) and
+ the Run Control figure-link toggle."""
+ import os
+ import sys
++import tempfile
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
++# the Knowledge Graph page publishes its files: not into the checkout
++os.environ.setdefault("AGENT_KG_STATIC_DIR", tempfile.mkdtemp(prefix="kg_static_"))
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
+ os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ os.environ["AGENT_USE_S2"] = "0"

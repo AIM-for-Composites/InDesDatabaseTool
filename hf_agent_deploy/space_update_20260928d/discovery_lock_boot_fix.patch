@@ -1,0 +1,59 @@
+From 61e0cf5cfdfe0938252b057c848adeab8c28df00 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Mon, 28 Sep 2026 13:51:40 -0400
+Subject: [PATCH] boot: clear a discovery lock left by a killed container (a
+ secret replaced mid-pass blocked every pass for 90 min)
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QuXhoCNehw3LWBbgh86hG5
+---
+ agent/orchestrator.py       |  7 +++++++
+ test_candidate_queue_e2e.py | 14 ++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index b3b3fd1..2a06887 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -1093,6 +1093,13 @@ def bootstrap(seed_default_queries: bool = True) -> None:
+         if agdb.get_state(conn, "cycle_lock"):
+             agdb.release_cycle_lock(conn)
+             log.warning("boot sweep: cleared leftover cycle lock")
++        # The discovery pass has its own lock. A container restart in the
++        # middle of a pass (a secret replaced, a redeploy) left it held for
++        # up to CYCLE_STALE_MINUTES, and every requested pass in that window
++        # was skipped as "already running" (28 Sep 2026, 17:45 UTC).
++        if agdb.get_state(conn, "discovery_lock"):
++            agdb.release_cycle_lock(conn, key="discovery_lock")
++            log.warning("boot sweep: cleared leftover discovery lock")
+         try:
+             redacted = agdb.redact_stored_secrets(conn)
+             if redacted:
+diff --git a/test_candidate_queue_e2e.py b/test_candidate_queue_e2e.py
+index 6dbbc08..09ccadd 100644
+--- a/test_candidate_queue_e2e.py
++++ b/test_candidate_queue_e2e.py
+@@ -289,6 +289,20 @@ st = dict(q("SELECT pdf_url, status FROM agent_candidates WHERE pdf_url LIKE 'ht
+ check("boot repair: stuck row with attempts left → queued, exhausted one → failed",
+       st == {"https://x/stuck1.pdf": "queued", "https://x/stuck2.pdf": "failed"})
+ 
++# --- 5b. boot clears a discovery lock left by a killed container --------------------------
++conn = agdb.connect()
++tok = agdb.acquire_cycle_lock(conn, key=discovery.LOCK_KEY)
++check("precondition: discovery lock taken (a pass in flight)", bool(tok))
++check("precondition: a second pass is refused while the lock is fresh",
++      discovery.run_discovery(trigger="test") == {"skipped": "already_running"})
++conn.close()
++orchestrator.bootstrap()                    # a fresh container cannot have a live pass
++conn = agdb.connect()
++check("boot: leftover discovery lock cleared", agdb.get_state(conn, "discovery_lock") is None)
++conn.close()
++m_after_boot = discovery.run_discovery(trigger="test")
++check("boot: a pass can run again right away", "skipped" not in m_after_boot)
++
+ # --- 6. scheduler: the cycle job runs a requested pass afterwards --------------------------
+ conn = agdb.connect(); discovery.request(conn, "test"); conn.close()
+ n_disc_before = q("SELECT count(*) FROM agent_runs WHERE kind = 'discovery'")[0][0]
+-- 
+2.43.0
+

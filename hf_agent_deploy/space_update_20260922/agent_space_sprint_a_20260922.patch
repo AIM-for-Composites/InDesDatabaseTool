@@ -1,0 +1,4162 @@
+From 4d2a5a90dc45038df64ae331f7b2ffc3280d758b Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:12:45 -0400
+Subject: [PATCH 1/8] migration: re-key material_key without a self-join on id
+
+The team's material tables (Polymers, Fibers, Composites_materials) have no
+id column: 9 legacy InDeS columns + image/image_url + the hardening columns.
+ensure_schema re-keyed material_key with UPDATE ... FROM (SELECT id ...),
+which raised UndefinedColumn and rolled back the whole migration transaction
+(ADD COLUMN origin/figure_id, dedup2 index, sources re-key) at every boot and
+every cycle since 15 Sep, leaving check_schema to refuse every ingest
+(runs 135, 139). The UPDATE is now a row-local expression with the same
+result. test_figures_e2e ordered by id as well; it now orders on columns the
+live tables have. Reproduced and verified on a scratch DB built from the
+exact 34-column schema.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ pg_mirror.py        | 16 ++++++++++------
+ test_figures_e2e.py |  4 +++-
+ 2 files changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/pg_mirror.py b/pg_mirror.py
+index fba09d7..af28c8d 100644
+--- a/pg_mirror.py
++++ b/pg_mirror.py
+@@ -226,14 +226,18 @@ def ensure_schema(conn) -> dict[str, list[str]]:
+             # extraction.material_key / migrate.backfill_material_key_grade),
+             # so a re-ingest dedups against them. Idempotent (skips keys that
+             # already contain '|').
++            #
++            # Row-local expression on purpose: the team's material tables
++            # have no `id` column (9 legacy InDeS columns + image/image_url +
++            # the hardening columns), and the earlier self-join on id raised
++            # UndefinedColumn, which rolled back this whole transaction --
++            # ADD COLUMNs included -- at every boot from 15 to 22 Sep 2026.
++            grade = "regexp_replace(lower(trim(trade_grade)), '\\s+', ' ', 'g')"
+             cur.execute(
+-                f"UPDATE {_q(table)} SET material_key = material_key || '|' || s.g "
+-                f"FROM (SELECT id AS _id, regexp_replace(lower(trim(trade_grade)), '\\s+', ' ', 'g') AS g "
+-                f"      FROM {_q(table)}) s "
+-                f"WHERE {_q(table)}.id = s._id "
+-                f"  AND source_sha1 IS NOT NULL AND COALESCE(trade_grade,'') <> '' "
++                f"UPDATE {_q(table)} SET material_key = material_key || '|' || {grade} "
++                f"WHERE source_sha1 IS NOT NULL AND COALESCE(trade_grade,'') <> '' "
+                 f"  AND COALESCE(material_key,'') <> '' AND material_key NOT LIKE '%|%' "
+-                f"  AND s.g <> material_key AND position(s.g IN material_key) = 0"
++                f"  AND {grade} <> material_key AND position({grade} IN material_key) = 0"
+             )
+ 
+         # Doc-level bookkeeping table (mirrors the SQLite `sources` table).
+diff --git a/test_figures_e2e.py b/test_figures_e2e.py
+index 88a9caa..a412159 100644
+--- a/test_figures_e2e.py
++++ b/test_figures_e2e.py
+@@ -168,9 +168,11 @@ try:
+                     "octet_length(image_bytes), material_key, page "
+                     "FROM figures")
+         figrows = cur.fetchall()
++        # The team's material tables have no id column (34-column InDeS
++        # schema); order on columns that exist there, like the live DB.
+         cur.execute('SELECT property_name, status, origin, figure_id, value_si, '
+                     'unit_canonical, flag_reason FROM "Composites_materials" '
+-                    "ORDER BY id")
++                    "ORDER BY extracted_at, origin")
+         rows = cur.fetchall()
+         cur.execute("SELECT figures_found, figures_mined, figure_rows, vision_calls "
+                     "FROM agent_runs ORDER BY id DESC LIMIT 1")
+-- 
+2.43.0
+
+
+From 98b844c77267342fba04551389892796fae49819 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:16:23 -0400
+Subject: [PATCH 2/8] Review Queue: read the real columns; report an unreadable
+ queue; log failed boot migrations
+
+The page selected a hard-coded column list beginning with id from the three
+material tables. The team's tables have no id column, so Postgres raised
+UndefinedColumn for every table, the handler swallowed it, and the page
+rendered 'Review queue is empty' from the first deploy (13 Aug) while 423 rows
+carried a status other than ok. The SELECT is now built per table from
+information_schema (a missing column becomes a typed NULL, origin defaults
+to 'text'), a table that cannot be read is reported in an error banner and
+the header pill instead of the green check mark, and promote adds the origin
+predicate only where the column exists. _ensure_material_schema failures
+are written to agent_events (warn, node boot) as well as the container log.
+
+test_review_queue_page.py (AppTest, 16 checks) drives the page against the
+exact 34-column schema unmigrated, after ensure_schema, on legacy 11-column
+tables, and with a table missing.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ agent/orchestrator.py      |   9 ++
+ page_files/Review_Queue.py |  73 +++++++++++++----
+ test_review_queue_page.py  | 163 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 231 insertions(+), 14 deletions(-)
+ create mode 100644 test_review_queue_page.py
+
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index e33f708..0402932 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -522,6 +522,15 @@ def _ensure_material_schema(conn) -> None:
+         except Exception:
+             pass
+         log.warning("material-schema migration failed (will retry next boot/cycle): %s", exc)
++        # Also to the event stream: from 15 to 22 Sep 2026 this failure was
++        # visible only in container stdout while every ingest stopped at
++        # check_schema, and the counters just showed dry cycles.
++        try:
++            agdb.log_event(conn, f"material-schema migration failed (will retry next "
++                                 f"boot/cycle): {type(exc).__name__}: {exc}",
++                           level="warn", node="boot")
++        except Exception:
++            pass
+ 
+ 
+ def bootstrap(seed_default_queries: bool = True) -> None:
+diff --git a/page_files/Review_Queue.py b/page_files/Review_Queue.py
+index ba9b36a..dd9efcb 100644
+--- a/page_files/Review_Queue.py
++++ b/page_files/Review_Queue.py
+@@ -86,27 +86,67 @@ status_banner()
+ admin = admin_gate()
+ 
+ TABLES = ("Polymers", "Fibers", "Composites_materials")
+-COLS = ("id, source_pdf, page, status, flag_reason, material_name, material_key, "
+-        "section, property_name, value_raw, unit, unit_canonical, value_si, "
+-        "test_condition, source_quote, COALESCE(origin, 'text') AS origin, figure_id")
++# Columns the queue wants, in display order, with the SQL type a missing one
++# is NULL-cast to. The team's material tables follow the 34-column InDeS
++# schema (no id column; origin/figure_id only after the migration), so the
++# SELECT is built per table from information_schema: a column that is not
++# there becomes a typed NULL instead of an UndefinedColumn error. The old
++# hard-coded list began with `id`, failed on every table, and the swallowed
++# error rendered a false "queue empty" from the first deploy (13 Aug) on.
++_WANT = (("source_pdf", "text"), ("page", "integer"), ("status", "text"),
++         ("flag_reason", "text"), ("material_name", "text"),
++         ("material_key", "text"), ("section", "text"),
++         ("property_name", "text"), ("value_raw", "text"), ("unit", "text"),
++         ("unit_canonical", "text"), ("value_si", "double precision"),
++         ("test_condition", "text"), ("source_quote", "text"),
++         ("origin", "text"), ("figure_id", "text"))
++
++
++def _queue_select(table: str, have: dict) -> str:
++    parts = []
++    for col, typ in _WANT:
++        if col == "origin":
++            parts.append("COALESCE(origin, 'text') AS origin" if col in have
++                         else "'text'::text AS origin")
++        elif col in have:
++            parts.append(col)
++        else:
++            parts.append(f"NULL::{typ} AS {col}")
++    order = "extracted_at DESC NULLS LAST" if "extracted_at" in have else "source_pdf"
++    return (f"SELECT '{table}' AS table_name, {', '.join(parts)} FROM \"{table}\" "
++            f"WHERE COALESCE(status, 'ok') <> 'ok' ORDER BY {order} LIMIT 500")
++
+ 
+-frames = []
++frames, read_errors, _have = [], [], {}
+ conn = agdb.connect()
+ try:
++    import pg_mirror
+     for t in TABLES:
+         try:
+-            df = agdb.fetch_df(
+-                conn,
+-                f'SELECT \'{t}\' AS table_name, {COLS} FROM "{t}" '
+-                f"WHERE COALESCE(status, 'ok') <> 'ok' "
+-                f"ORDER BY extracted_at DESC NULLS LAST LIMIT 500")
+-            frames.append(df)
+-        except Exception:
++            have = pg_mirror.existing_columns(conn, t)
++            _have[t] = have
++            if not have:
++                read_errors.append(f"{t}: table not found")
++                continue
++            if "status" not in have:
++                # Pre-migration table: nothing can be flagged yet.
++                continue
++            frames.append(agdb.fetch_df(conn, _queue_select(t, have)))
++        except Exception as exc:
+             conn.rollback()
++            read_errors.append(f"{t}: {type(exc).__name__}: {exc}")
+ finally:
+     conn.close()
+ 
+ queue = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
++if read_errors:
++    # An unreadable queue is not an empty queue: say so instead of the
++    # green check mark.
++    _header(T.pill_html("error", "queue unreadable"))
++    st.error("The review queue could not be read from every table:\n\n- "
++             + "\n- ".join(read_errors))
++    if queue.empty:
++        st.stop()
+ if queue.empty:
+     _header(T.pill_html("ok", "queue empty"))
+     T.empty_state("✅", "Review queue is empty",
+@@ -115,7 +155,8 @@ if queue.empty:
+                   "human review before they enter search results.")
+     st.stop()
+ 
+-_header(T.pill_html("warn", f"{len(queue):,} flagged"))
++_header(T.pill_html("warn", f"{len(queue):,} flagged")
++        + (T.pill_html("error", f"{len(read_errors)} table(s) unreadable") if read_errors else ""))
+ 
+ # KPI tiles live above the filter card but describe the filtered view, so the
+ # slot is reserved here and filled once the filters are known.
+@@ -172,7 +213,7 @@ with st.container(border=True):
+         ])
+ 
+     # -- table ----------------------------------------------------------------
+-    show = view.drop(columns=["id"])
++    show = view.drop(columns=[c for c in ("id",) if c in view.columns])
+     _ORDER = ["status", "origin", "flag_reason", "material_name", "section",
+               "property_name", "value_raw", "unit", "value_si", "unit_canonical",
+               "test_condition", "source_pdf", "page", "table_name", "material_key",
+@@ -310,9 +351,13 @@ with st.container(border=True):
+             conn = agdb.connect()
+             try:
+                 n = 0
+-                _origin_sql = "" if inc_figs else " AND COALESCE(origin, 'text') = 'text'"
+                 with conn.cursor() as cur:
+                     for t in TABLES:
++                        # Only tables that have the origin column can tell a
++                        # figure row from a text row; before the migration
++                        # every flagged row is a text row.
++                        _origin_sql = ("" if inc_figs or "origin" not in _have.get(t, {})
++                                       else " AND COALESCE(origin, 'text') = 'text'")
+                         cur.execute(
+                             f'UPDATE "{t}" SET status = \'ok\', flag_reason = \'promoted\' '
+                             f"WHERE source_pdf = %s AND COALESCE(status, 'ok') <> 'ok'"
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+new file mode 100644
+index 0000000..9c2f30e
+--- /dev/null
++++ b/test_review_queue_page.py
+@@ -0,0 +1,163 @@
++"""Review Queue page against the TEAM schema (AppTest, local Postgres).
++
++The material tables the Space reads follow the InDeS 34-column schema: 9
++legacy columns + image/image_url + the hardening columns, and NO id column
++(origin/figure_id only after the migration). The page used to SELECT a
++hard-coded list starting with `id`, every table raised UndefinedColumn, the
++handler swallowed it and the page said "queue empty" while hundreds of rows
++were flagged -- from the first deploy (13 Aug 2026) until this fix.
++
++States exercised, each with flagged rows present where the state allows it:
++  A. 34-column table (pre-migration: hardening columns, no origin/figure_id)
++  B. after pg_mirror.ensure_schema (origin/figure_id/dedup2 present)
++  C. legacy 11-column table (no status column at all)  -> empty, no error
++  D. one material table missing                        -> "queue unreadable"
++"""
++import os
++import sys
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++# The page test controls the schema state itself; the boot migration must
++# not silently upgrade state A into state B.
++os.environ["AUTO_MIGRATE_MATERIAL_SCHEMA"] = "0"
++
++from streamlit.testing.v1 import AppTest  # noqa: E402
++
++import pg_mirror  # noqa: E402
++from migrate import EXTRA_COLUMNS  # noqa: E402
++from agent import agdb  # noqa: E402
++
++TABLES = ("Polymers", "Fibers", "Composites_materials")
++LEGACY = ("material_name text, material_abbreviation text, section text, "
++          "property_name text, value text, unit text, english text, "
++          "test_condition text, comments text, image bytea, image_url text")
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++def rebuild(conn, hardening: bool, with_origin: bool):
++    with conn.cursor() as cur:
++        for t in TABLES:
++            cur.execute(f'DROP TABLE IF EXISTS "{t}" CASCADE')
++            cur.execute(f'CREATE TABLE "{t}" ({LEGACY})')
++            if hardening:
++                for name, typ in EXTRA_COLUMNS:
++                    if not with_origin and name in ("origin", "figure_id"):
++                        continue
++                    cur.execute(f'ALTER TABLE "{t}" ADD COLUMN {name} {pg_mirror._pg_type(typ)}')
++    conn.commit()
++
++
++def seed_flagged(conn):
++    """Two flagged rows + one ok row per table, like the live DB."""
++    with conn.cursor() as cur:
++        for t in TABLES:
++            for i, status in enumerate(("unit_review", "out_of_range", "ok")):
++                # Distinct on the pipeline dedup grain (material_key,
++                # value_raw), as real rows are.
++                cur.execute(
++                    f'INSERT INTO "{t}" (material_name, material_key, section, property_name, '
++                    f"value, value_raw, unit, source_pdf, page, status, flag_reason, "
++                    f"source_sha1, extracted_at) "
++                    f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
++                    (f"{t} material {i}", f"{t.lower()}|{i}", "Mechanical",
++                     "Tensile Strength", str(1000 + i), str(1000 + i), "MPa",
++                     f"{t.lower()}_doc.pdf", 1 + i, status,
++                     "" if status == "ok" else f"{status} test", "a" * 40,
++                     f"2026-09-2{i}T00:00:00"))
++    conn.commit()
++
++
++def run_page():
++    at = AppTest.from_file("page_files/Review_Queue.py", default_timeout=120)
++    at.run()
++    return at
++
++
++def page_text(at) -> str:
++    """Everything the page rendered as text: html blocks, markdown, errors."""
++    parts = []
++    for kind in ("html", "markdown", "error", "warning", "caption"):
++        try:
++            for el in at.get(kind):
++                parts.append(str(getattr(el, "value", "") or getattr(el, "body", "")))
++        except Exception:
++            pass
++    return "\n".join(parts)
++
++
++def flagged_rows_shown(at) -> int:
++    try:
++        n = 0
++        for df in at.dataframe:
++            if "status" in list(df.value.columns):
++                n += len(df.value)
++        return n
++    except Exception:
++        return -1
++
++
++conn = agdb.connect()
++try:
++    agdb.ensure_agent_schema(conn)
++
++    # --- A: 34-column team schema, unmigrated ------------------------------
++    rebuild(conn, hardening=True, with_origin=False)
++    seed_flagged(conn)
++    with conn.cursor() as cur:
++        cur.execute("SELECT count(*) FROM information_schema.columns WHERE table_name='Polymers'")
++        ncols = cur.fetchone()[0]
++    check("state A tables have exactly 34 columns and no id", ncols == 34)
++    at = run_page()
++    txt = page_text(at)
++    check("A: page renders without exception", not at.exception)
++    check("A: page does NOT say 'queue empty'", "queue empty" not in txt and "Review queue is empty" not in txt)
++    check("A: header pill says 6 flagged", "6 flagged" in txt)
++    check("A: no 'queue unreadable' error", "queue unreadable" not in txt and not at.error)
++    check("A: dataframe shows the 6 flagged rows", flagged_rows_shown(at) == 6)
++
++    # --- B: after the migration --------------------------------------------
++    added = pg_mirror.ensure_schema(conn)
++    check("B: migration added origin/figure_id on every table",
++          all(set(added[t]) >= {"origin", "figure_id"} for t in TABLES))
++    at = run_page()
++    txt = page_text(at)
++    check("B: page renders without exception", not at.exception)
++    check("B: header pill says 6 flagged", "6 flagged" in txt)
++    check("B: dataframe shows the 6 flagged rows", flagged_rows_shown(at) == 6)
++    check("B: origin column present and 'text'",
++          any("origin" in list(df.value.columns) and set(df.value["origin"]) == {"text"}
++              for df in at.dataframe))
++
++    # --- C: legacy 11-column tables (no status column) ---------------------
++    rebuild(conn, hardening=False, with_origin=False)
++    at = run_page()
++    txt = page_text(at)
++    check("C: page renders without exception", not at.exception)
++    check("C: legacy tables -> 'queue empty', not an error",
++          "queue empty" in txt and not at.error)
++
++    # --- D: a material table is missing ------------------------------------
++    rebuild(conn, hardening=True, with_origin=True)
++    seed_flagged(conn)
++    with conn.cursor() as cur:
++        cur.execute('DROP TABLE "Fibers" CASCADE')
++    conn.commit()
++    at = run_page()
++    txt = page_text(at)
++    check("D: page renders without exception", not at.exception)
++    check("D: missing table is reported in an error banner and the header pill",
++          any("Fibers" in str(e.value) for e in at.error) and "unreadable" in txt)
++    check("D: rows from the readable tables are still listed", flagged_rows_shown(at) == 4)
++finally:
++    conn.close()
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+-- 
+2.43.0
+
+
+From e5bfacd4225fd63ad18c7b08224e3585d9df3a76 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:20:29 -0400
+Subject: [PATCH 3/8] pipeline sync: figure citation linking (figure_links.py,
+ --link-figures) from the pipeline repo
+
+Brings the 8 Sep pipeline work into the Space: figure_links.py (mapper5 port,
+citation tiers 0.95/0.90/0.80/0.70, page+token fallback off by default),
+batch_ingest.LinkOptions / _run_link_stage / _backfill_links / rows_linked,
+pg_mirror figures_ready_problems / store_linked_figure / update_row_link /
+rows_for_link_backfill, migrate.EXTRA_COLUMNS + figure_ref /
+figure_link_score / figure_link_signals (image / image_url already exist on
+the team's tables), pg_migrate reporting the figures table, and the
+PropertyRow link fields in extraction.
+
+Two-way merge, not a copy: the Space keeps its anti-hang hardening that the
+pipeline repo never received (pg_mirror._KEEPALIVE_KW with the 3-minute
+statement timeout, has_material_tables, and the 300 s Retry-After cap in
+extraction._retry_after), and the row-local material_key re-key from the
+previous commit replaces the self-join the pipeline copy still carries.
+
+check_schema now requires the three link columns; the boot migration adds
+them (ensure_schema uses the same EXTRA_COLUMNS list), or pg_migrate.py
+--apply by hand. Verified: the five Space suites (93 checks) and the pipeline
+repo's tests (346 pass; 4 need local-only fixtures, 5 skip without the PDF
+corpus) on a scratch Postgres built from the team's 34-column schema.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ batch_ingest.py | 289 ++++++++++++++++++++++--
+ extraction.py   |  10 +
+ figure_links.py | 567 ++++++++++++++++++++++++++++++++++++++++++++++++
+ migrate.py      |  30 ++-
+ pg_migrate.py   |  16 +-
+ pg_mirror.py    | 215 +++++++++++-------
+ 6 files changed, 1034 insertions(+), 93 deletions(-)
+ create mode 100644 figure_links.py
+
+diff --git a/batch_ingest.py b/batch_ingest.py
+index ac40484..37ceaa8 100644
+--- a/batch_ingest.py
++++ b/batch_ingest.py
+@@ -34,10 +34,15 @@ Usage:
+     # Requires a one-time `python pg_migrate.py --apply` first (see pg_mirror.py):
+     python batch_ingest.py --pg --input ./pdfs
+ 
+-    # figure & graph mining (opt-in; SQLite or --pg; see FIGURES.md):
++    # figure & graph mining (opt-in; SQLite only; see FIGURES.md):
+     python batch_ingest.py --figures --input ./pdfs --db ./materials_mirror.sqlite
+     python batch_ingest.py --figures --no-figure-mining --input ./pdfs   # harvest+classify only
+ 
++    # figure citation linking (opt-in; local, no API calls; works with --pg;
++    # ported from the InDeS mapper — see FIGURES.md "Figure citation linking"):
++    python batch_ingest.py --link-figures --input ./pdfs --links-csv figure_links.csv
++    python batch_ingest.py --link-figures --embed-figure-images --pg --input ./pdfs
++
+ Author: Mathias Heider, ME8930 course project, May 2026.
+ Extraction prompt and schema now centralized in extraction.py (was adapted from
+ the live Streamlit app's page_files/categorized/Backend/upload_backend.py,
+@@ -62,6 +67,7 @@ from typing import Any, Optional
+ import requests
+ 
+ import extraction
++import migrate as migrate_mod
+ from extraction import Extraction, PropertyRow, extract_from_pdf, to_rows, verify_against_text
+ from migrate import (
+     EXTRA_COLUMNS,
+@@ -144,6 +150,11 @@ class PdfResult:
+     vision_calls: int = 0         # classify + mining Gemini calls
+     figure_error: Optional[str] = None   # non-fatal: text rows still inserted
+     figure_filters: dict[str, int] = dataclasses.field(default_factory=dict)
++    # figure-linking phase (all zero when --link-figures is off)
++    rows_linked: int = 0          # text rows that got a figure link (new or backfilled)
++    link_figures_found: int = 0   # figures harvested for the link pass (local, no API call)
++    link_stats: dict[str, int] = dataclasses.field(default_factory=dict)
++    link_error: Optional[str] = None     # non-fatal: rows are inserted unlinked
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -168,6 +179,16 @@ def init_db(path: Path) -> sqlite3.Connection:
+     return conn
+ 
+ 
++def run_migrate(db_path: Path) -> None:
++    """`--migrate`: the same migration as `python migrate.py --db`, including
++    the .bak backup of an existing DB. init_db afterwards creates any base
++    tables the file does not have (an empty/stub file — a touch, an aborted
++    run — must still end up with the full schema, as the old path guaranteed)."""
++    if db_path.exists():
++        migrate_mod.migrate(db_path)
++    init_db(db_path).close()
++
++
+ # Column order used for inserts: legacy columns first (positional compat), then
+ # the hardening-phase columns. Mirrors migrate.EXTRA_COLUMNS.
+ _LEGACY_COLS = [
+@@ -227,6 +248,12 @@ def _row_values(row: PropertyRow) -> tuple:
+         "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+         "origin": row.origin or "text",
+         "figure_id": row.figure_id or None,
++        # figure-linking phase (None when the row links to nothing)
++        "figure_ref": row.figure_ref or None,
++        "figure_link_score": row.figure_link_score,
++        "figure_link_signals": row.figure_link_signals or None,
++        "image_url": row.image_url or None,
++        "image": row.image or None,
+     }
+     return tuple(mapping[c] for c in _INSERT_COLS)
+ 
+@@ -272,10 +299,14 @@ _FIGURE_COLS = [
+ ]
+ 
+ 
+-def upsert_figure(conn: sqlite3.Connection, fig: Any) -> None:
++def upsert_figure(conn: sqlite3.Connection, fig: Any, png_bytes: Optional[bytes] = None) -> None:
+     """Insert or refresh one harvested figure's provenance row (keyed on
+     figure_id = sha of the PNG, so a re-harvest is idempotent while a later
+-    classify/mine pass can update kind/status)."""
++    classify/mine pass can update kind/status).
++
++    ``png_bytes``: store the PNG itself (figure-linking phase: only for
++    figures a text row links to). An upsert without bytes never clears bytes
++    stored earlier."""
+     from datetime import datetime, timezone
+ 
+     vals = {
+@@ -288,17 +319,76 @@ def upsert_figure(conn: sqlite3.Connection, fig: Any) -> None:
+         "mining_status": fig.mining_status, "n_values": fig.n_values,
+         "model": fig.model, "figure_prompt_version": fig.figure_prompt_version,
+         "extracted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
++        "png_bytes": png_bytes or None,
+     }
+-    cols = ", ".join(_FIGURE_COLS)
+-    ph = ", ".join("?" for _ in _FIGURE_COLS)
++    all_cols = _FIGURE_COLS + ["png_bytes"]
++    cols = ", ".join(all_cols)
++    ph = ", ".join("?" for _ in all_cols)
+     upd = ", ".join(f"{c}=excluded.{c}" for c in _FIGURE_COLS if c != "figure_id")
++    upd += ", png_bytes=COALESCE(excluded.png_bytes, figures.png_bytes)"
+     conn.execute(
+         f"INSERT INTO figures ({cols}) VALUES ({ph}) "
+         f"ON CONFLICT(figure_id) DO UPDATE SET {upd}",
+-        tuple(vals[c] for c in _FIGURE_COLS),
++        tuple(vals[c] for c in all_cols),
+     )
+ 
+ 
++# --- figure-linking phase: read rows back for a link backfill ----------------
++
++_LINK_BACKFILL_COLS = [
++    "id", "material_name", "material_abbreviation", "material_key", "material_class",
++    "section", "property_name", "value_raw", "unit", "test_condition", "comments",
++    "page", "source_quote",
++]
++
++
++def rows_for_link_backfill(conn: sqlite3.Connection, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
++    """TEXT rows of an already-ingested PDF that carry no figure link yet, as
++    (row_id, PropertyRow stub) pairs the linker can work on."""
++    cols = ", ".join(_LINK_BACKFILL_COLS)
++    cur = conn.execute(
++        f"SELECT {cols} FROM {table} WHERE source_sha1 = ? "
++        f"AND IFNULL(origin,'text') = 'text' AND figure_id IS NULL",
++        (sha1,),
++    )
++    return [_stub_row(dict(zip(_LINK_BACKFILL_COLS, rec))) for rec in cur.fetchall()]
++
++
++def _stub_row(d: dict) -> tuple[int, PropertyRow]:
++    row = PropertyRow(
++        material_name=d.get("material_name") or "", material_abbreviation=d.get("material_abbreviation") or "",
++        material_key=d.get("material_key") or "", material_class=d.get("material_class") or "",
++        section=d.get("section") or "", property_name=d.get("property_name") or "",
++        value=d.get("value_raw") or "", unit=d.get("unit") or "", english="",
++        test_condition=d.get("test_condition") or "", comments=d.get("comments") or "",
++        value_raw=d.get("value_raw") or "", page=d.get("page"), source_quote=d.get("source_quote") or "",
++    )
++    return int(d["id"]), row
++
++
++def update_row_link(conn: sqlite3.Connection, table: str, row_id: int, row: PropertyRow) -> None:
++    """Write a backfilled link onto an existing row (never touches value/status)."""
++    conn.execute(
++        f"UPDATE {table} SET figure_id = ?, figure_ref = ?, figure_link_score = ?, "
++        f"figure_link_signals = ?, image_url = COALESCE(?, image_url), image = COALESCE(?, image) "
++        f"WHERE id = ?",
++        (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
++         row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
++    )
++
++
++def store_linked_figure(conn: sqlite3.Connection, fig: Any) -> None:
++    """Figure-linking phase: make sure a figure some text row links to has a
++    `figures` row and its PNG bytes, without disturbing the kind/status a
++    --figures run may already have written for it."""
++    exists = conn.execute("SELECT 1 FROM figures WHERE figure_id = ?", (fig.figure_id,)).fetchone()
++    if exists:
++        conn.execute("UPDATE figures SET png_bytes = COALESCE(png_bytes, ?) WHERE figure_id = ?",
++                     (fig.png_bytes or None, fig.figure_id))
++    else:
++        upsert_figure(conn, fig, png_bytes=fig.png_bytes or None)
++
++
+ def figures_recorded_for(conn: sqlite3.Connection, sha1: str) -> int:
+     """How many figures the `figures` table already holds for this PDF."""
+     cur = conn.execute("SELECT count(*) FROM figures WHERE source_sha1 = ?", (sha1,))
+@@ -464,12 +554,93 @@ def _run_figure_stage(
+             pass
+ 
+ 
++@dataclasses.dataclass
++class LinkOptions:
++    """--link-figures settings handed to process_pdf (None = linking off).
++
++    Links TEXT rows to the harvested figure their evidence cites (figure_links.py,
++    ported from the InDeS mapper). The harvest is local PyMuPDF work; the link
++    pass makes no Gemini call and never changes a row's value or status.
++    """
++    out_dir: Path = Path("crawl_out/figures")
++    max_figures: int = 40        # harvest is local and free: cap higher than --figures' 12 so a
++                                 # figure-heavy review keeps its later figures linkable
++    fallback: bool = False       # mapper5 page+token fallback links (default: citations only)
++    embed_images: bool = False   # copy the PNG into each linked row's `image` column
++    upload_s3: bool = True       # when S3_BUCKET is set: upload the PNG, fill image_url
++
++
++def _run_link_stage(
++    pdf_path: Path, pdf_bytes: bytes, sha1: str, rows: list[PropertyRow],
++    page_texts: Optional[list[str]], conn: Any, db: Any, opts: LinkOptions,
++) -> dict[str, Any]:
++    """harvest (local) -> link citations -> image refs -> figure provenance.
++    NEVER raises: a failure leaves the rows unlinked and lands in link_error.
++    Returns the PdfResult fields to set."""
++    info: dict[str, Any] = {"rows_linked": 0, "link_figures_found": 0, "link_stats": {}, "link_error": None}
++    try:
++        import figures as F
++        import figure_links as L
++        figs = F.harvest_figures(pdf_bytes, pdf_path.name, sha1, opts.out_dir, opts.max_figures,
++                                 stats=F.HarvestStats())
++        info["link_figures_found"] = len(figs)
++        st = L.link_rows_to_figures(rows, figs, page_texts, allow_fallback=opts.fallback)
++        L.attach_images(rows, figs, embed=opts.embed_images, upload_s3=opts.upload_s3)
++        if st.linked_figure_ids and hasattr(db, "store_linked_figure"):
++            by_id = {f.figure_id: f for f in figs}
++            for fid in st.linked_figure_ids:
++                db.store_linked_figure(conn, by_id[fid])
++        info["rows_linked"] = st.rows_linked
++        info["link_stats"] = st.as_dict()
++    except Exception as exc:
++        logging.getLogger("batch_ingest").exception("link stage failed for %s", pdf_path.name)
++        info["link_error"] = f"link_stage_error:{type(exc).__name__}:{exc}"
++        for row in rows:      # never insert a half-written link
++            row.figure_id = row.figure_id if (row.origin or "text") == "figure" else ""
++            row.figure_ref = ""; row.figure_link_score = None
++            row.figure_link_signals = ""; row.image_url = ""; row.image = b""
++        try:
++            # Pending store_linked_figure writes must not ride the caller's
++            # next commit as partial figure provenance.
++            conn.rollback()
++        except Exception:
++            pass
++    return info
++
++
++def _backfill_links(
++    pdf_path: Path, pdf_bytes: bytes, sha1: str, conn: Any, db: Any,
++    opts: LinkOptions, result: PdfResult,
++) -> None:
++    """Link pass for an already-ingested PDF: rows that carry no figure link
++    are read back, linked, and updated in place (value/status untouched)."""
++    if not hasattr(db, "rows_for_link_backfill"):
++        return
++    pending: list[tuple[str, int, PropertyRow]] = []
++    for table in ALL_TABLES:
++        for row_id, row in db.rows_for_link_backfill(conn, table, sha1):
++            pending.append((table, row_id, row))
++    if not pending:
++        return
++    rows = [r for _, _, r in pending]
++    page_texts = extraction.pdf_page_texts(pdf_bytes)
++    info = _run_link_stage(pdf_path, pdf_bytes, sha1, rows, page_texts, conn, db, opts)
++    if not info["link_error"]:
++        for table, row_id, row in pending:
++            if row.figure_id:
++                db.update_row_link(conn, table, row_id, row)
++        conn.commit()
++    for k, v in info.items():
++        setattr(result, k, v)
++
++
+ def process_pdf(
+     pdf_path: Path,
+     conn: Any,
+     api_key: str,
+     db: Any = None,
+     figure_opts: Optional[FigureOptions] = None,
++    link_opts: Optional[LinkOptions] = None,
+ ) -> PdfResult:
+     # `db` = backend module providing seen_sha1 / record_source /
+     # already_inserted / insert_row. Defaults to this module (SQLite);
+@@ -483,7 +654,8 @@ def process_pdf(
+     # this PDF has no figures recorded yet (backfill for PDFs whose text pass
+     # predates --figures) or has figures still pending (classify/mining
+     # failed or --no-figure-mining last time): then run ONLY the figure stage,
+-    # and only for the pending figures.
++    # and only for the pending figures. Likewise --link-figures backfills
++    # links onto rows written before linking existed.
+     if db.seen_sha1(conn, sha1):
+         result = _empty_result(pdf_path, started, "skipped_seen_sha1")
+         # Whole-page scans are not figures: a PDF the text pass refused as
+@@ -497,6 +669,9 @@ def process_pdf(
+             _run_figure_stage(pdf_path, pdf_bytes, sha1, mats, api_key, conn, db,
+                               figure_opts, result)
+             result.elapsed_s = time.time() - started
++        if link_opts is not None and not scanned:
++            _backfill_links(pdf_path, pdf_bytes, sha1, conn, db, link_opts, result)
++            result.elapsed_s = time.time() - started
+         return result
+ 
+     try:
+@@ -519,12 +694,19 @@ def process_pdf(
+ 
+     rows = to_rows(extracted, pdf_path.name, sha1)
+ 
++    # Figure-linking phase: attach the cited figure to each text row BEFORE the
++    # insert, so the row is written once with its link (figure_id, figure_ref,
++    # score, signals, image_url/image). Local harvest only, no API call.
++    link_info: dict[str, Any] = {}
++    if link_opts is not None:
++        link_info = _run_link_stage(pdf_path, pdf_bytes, sha1, rows, page_texts, conn, db, link_opts)
++
+     classes = [extraction.classify_material(m) for m in extracted.materials]
+     primary_class = classes[0] if classes else None
+     primary_abbr = rows[0].material_abbreviation if rows else None
+     db.record_source(conn, pdf_path, sha1, primary_class, primary_abbr)
+ 
+-    inserted = flagged = duplicates = 0
++    inserted = flagged = duplicates = linked = 0
+     for row in rows:
+         table = TABLE_FOR_CLASS.get(row.material_class, "Polymers")
+         if db.already_inserted(conn, table, row):
+@@ -534,7 +716,11 @@ def process_pdf(
+         inserted += 1
+         if row.status != "ok":
+             flagged += 1
++        if row.figure_id:
++            linked += 1
+     conn.commit()   # text rows are safe on disk before the figure stage runs
++    if link_info:
++        link_info["rows_linked"] = linked      # links that actually reached the DB
+ 
+     result = PdfResult(
+         pdf=pdf_path.name,
+@@ -546,6 +732,8 @@ def process_pdf(
+         duplicates=duplicates,
+         material_classes=sorted(set(classes)),
+     )
++    for k, v in link_info.items():
++        setattr(result, k, v)
+ 
+     if figure_opts is not None:
+         _run_figure_stage(pdf_path, pdf_bytes, sha1, extracted.materials, api_key,
+@@ -660,6 +848,16 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
+             key = r.figure_error.split(":", 1)[0]
+             fig_errors[key] = fig_errors.get(key, 0) + 1
+     figure_rows = sum(r.figure_rows for r in results)
++    # figure-linking phase
++    link_stats: dict[str, int] = {}
++    link_errors: dict[str, int] = {}
++    for r in results:
++        for k, v in (r.link_stats or {}).items():
++            link_stats[k] = link_stats.get(k, 0) + int(v)
++        if r.link_error:
++            key = r.link_error.split(":", 1)[0]
++            link_errors[key] = link_errors.get(key, 0) + 1
++    rows_linked = sum(r.rows_linked for r in results)
+     return {
+         "pdfs_seen": total_pdfs,
+         "pdfs_ok": len(successes),
+@@ -683,6 +881,15 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
+             "figure_errors_by_kind": fig_errors,
+             "harvest_filters": fig_filters,
+         },
++        "figure_links": {
++            "rows_linked": rows_linked,
++            # share of newly inserted text rows that carry a link (backfilled
++            # links on seen PDFs are counted in rows_linked but not here)
++            "link_rate": (sum(r.rows_linked for r in successes) / inserted) if inserted else 0.0,
++            "figures_harvested": sum(r.link_figures_found for r in results),
++            "link_errors_by_kind": link_errors,
++            **{k: v for k, v in link_stats.items() if k != "rows_linked"},
++        },
+     }
+ 
+ 
+@@ -717,6 +924,28 @@ def main() -> int:
+     parser.add_argument("--no-figure-mining", action="store_true",
+                         help="With --figures: harvest + classify only, skip the "
+                              "per-figure mining calls (cheap mode)")
++    # --- figure-linking phase (opt-in; local, no API calls) ---
++    parser.add_argument("--link-figures", action="store_true",
++                        help="Link each text row to the harvested figure its evidence "
++                             "cites ('see Fig. 3'): figure_id/figure_ref/score/signals on "
++                             "the row. Also backfills links onto rows of already-ingested "
++                             "PDFs. With --pg, requires the figure migration "
++                             "(pg_migrate.py --apply: figures table + v2 dedup index).")
++    parser.add_argument("--figure-link-fallback", action="store_true",
++                        help="With --link-figures: also accept the InDeS mapper's "
++                             "page+caption-token fallback links (score < 0.9, lower "
++                             "precision). Default: explicit citations only.")
++    parser.add_argument("--embed-figure-images", action="store_true",
++                        help="With --link-figures: copy the linked figure's PNG into the "
++                             "row's `image` column so the shared Space shows it without S3")
++    parser.add_argument("--no-s3", action="store_true",
++                        help="With --link-figures: never upload PNGs even if S3_BUCKET is set")
++    parser.add_argument("--max-link-figures", type=int, default=40,
++                        help="With --link-figures: harvest cap for the link pass (no API cost; "
++                             "captioned figures are kept first when it bites)")
++    parser.add_argument("--links-csv", type=Path, default=None,
++                        help="After the run, write every linked row + its figure caption/PNG "
++                             "path to this CSV (labelling sheet for figure-linkage precision)")
+     args = parser.parse_args()
+ 
+     logging.basicConfig(
+@@ -739,14 +968,21 @@ def main() -> int:
+                                     max_figures=args.max_figures_per_pdf,
+                                     mine=not args.no_figure_mining)
+ 
++    link_opts: Optional[LinkOptions] = None
++    if args.link_figures:
++        link_opts = LinkOptions(out_dir=args.figures_dir,
++                                max_figures=args.max_link_figures,
++                                fallback=args.figure_link_fallback,
++                                embed_images=args.embed_figure_images,
++                                upload_s3=not args.no_s3)
++
+     if args.migrate:
+         if args.pg:
+             log.error("Schema changes to the shared Postgres are deliberately "
+                       "kept in one place: run `python pg_migrate.py` (dry-run) "
+                       "then `python pg_migrate.py --apply`.")
+             return 2
+-        conn = init_db(args.db)
+-        conn.close()
++        run_migrate(args.db)
+         log.info("Migration complete: %s", args.db)
+         return 0
+ 
+@@ -780,16 +1016,26 @@ def main() -> int:
+         log.info("Ingesting %d PDFs into Postgres (%s)", len(pdfs), db.config_summary())
+         conn = db.connect_from_env()
+         db.check_schema(conn)  # refuse to run against an unmigrated schema
+-        if figure_opts is not None:
+-            # Same role as init_db's ensure_figures_table on the SQLite path.
+-            db.ensure_figures_table(conn)
++        if figure_opts is not None or link_opts is not None:
++            # Not half-supported silently: figure work needs the figures table
++            # and the origin-aware v2 dedup index (the v1 index would reject a
++            # figure row matching a text row on the origin-less grain).
++            problems = db.figures_ready_problems(conn)
++            if problems:
++                log.error("--figures/--link-figures with --pg needs the figure "
++                          "migration first — run `python pg_migrate.py` (dry-run) "
++                          "then `python pg_migrate.py --apply`. Problems: %s",
++                          "; ".join(problems))
++                conn.close()
++                return 2
+     else:
+         log.info("Ingesting %d PDFs into %s", len(pdfs), args.db)
+         conn = init_db(args.db)
+     results: list[PdfResult] = []
+     for i, pdf in enumerate(pdfs, start=1):
+         log.info("[%d/%d] %s", i, len(pdfs), pdf.name)
+-        result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts)
++        result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts,
++                             link_opts=link_opts)
+         results.append(result)
+         log.info(
+             "  -> materials=%d classes=%s extracted=%d inserted=%d "
+@@ -809,12 +1055,27 @@ def main() -> int:
+                 result.figures_found, result.figures_mined, result.figure_rows,
+                 result.figure_duplicates, result.vision_calls, result.figure_error,
+             )
++        if link_opts is not None:
++            log.info(
++                "  -> figure links: rows_linked=%d figures=%d %s error=%s",
++                result.rows_linked, result.link_figures_found,
++                " ".join(f"{k}={v}" for k, v in (result.link_stats or {}).items()
++                         if k in ("via_citation", "via_near_quote", "via_fallback", "cited_but_missing")),
++                result.link_error,
++            )
+ 
+     n_flagged = db.export_review_queue(conn, args.review)
+     summary = summarize(results)
+     args.report.write_text(json.dumps(summary, indent=2))
+     log.info("Run summary written to %s", args.report)
+     log.info("Review queue (%d flagged rows) written to %s", n_flagged, args.review)
++    if args.links_csv is not None:
++        import figure_links as L
++        # A migrated Postgres has the figures table too; only skip the caption
++        # join on a pg DB from before the figure migration.
++        n_links = L.export_figure_links(conn, args.links_csv,
++                                        with_figures_table=not args.pg or db.figures_table_exists(conn))
++        log.info("Figure-link labelling sheet (%d linked rows) written to %s", n_links, args.links_csv)
+ 
+     conn.close()
+     print(json.dumps(summary, indent=2))
+diff --git a/extraction.py b/extraction.py
+index 2a5575a..ec25980 100644
+--- a/extraction.py
++++ b/extraction.py
+@@ -293,6 +293,16 @@ class PropertyRow:
+     # figures.py). figure_id points at the harvested PNG.
+     origin: str = "text"
+     figure_id: str = ""
++    # figure-linking phase (figure_links.py, ported from the InDeS mapper):
++    # for a TEXT row, figure_id may instead point at the harvested figure the
++    # row's evidence CITES ("see Fig. 3"). The link is grounding evidence,
++    # never a value — status is untouched. image_url / image are the columns
++    # the shared Space reads to show a row's plot (S3 ref / PNG bytes).
++    figure_ref: str = ""                       # citation as parsed, e.g. "Fig. 3(b)"
++    figure_link_score: Optional[float] = None  # mapper5 score: 0.90-1.00 citation, <0.9 fallback
++    figure_link_signals: str = ""              # "figure_citation, page_confirm" / "page, tokens"
++    image_url: str = ""
++    image: bytes = dataclasses.field(default=b"", repr=False, compare=False)
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/figure_links.py b/figure_links.py
+new file mode 100644
+index 0000000..d2dc44a
+--- /dev/null
++++ b/figure_links.py
+@@ -0,0 +1,567 @@
++"""Figure citation linking for TEXT rows (figure-linking phase).
++
++Ported from the InDeS tool's plot-property mapper (``InDesDatabaseTool``
++``page_files/categorized/Backend/mapper5.py``, Tejaswi's "MAP" step) and
++adapted to this pipeline's objects:
++
++* mapper5 maps a *property row* to a *figure crop* by fusing four signals in
++  descending confidence: (1) an explicit "Fig. N" citation in the row's
++  evidence text, (2) page co-location, (3) SciBERT caption similarity,
++  (4) token overlap. Here the citation signal is kept as-is (its regexes and
++  score constants are reproduced below, one bug fixed), the page + token
++  fallback is kept but **off by default**, and the SciBERT signal is dropped
++  (no embedder in this pipeline, and the fallback is the low-precision part
++  anyway).
++* The fix: mapper5's ``_FIG_SEP_RE`` started with ``^``. ``pattern.match(s,
++  pos)`` still anchors ``^`` to the start of the whole string, so with a
++  non-zero cursor the separator never matched and "Figs. 3 and 4" only ever
++  linked figure 3 (CODE_CLEANUP.md, mapper5.py:337). The separator below has
++  no anchor; ``match(text, pos)`` already anchors at ``pos``.
++* mapper5 stores the crop on the row as ``plot_image_path`` (S3 URL or a
++  local path) and the InDeS Space reads ``image_url`` / ``image`` per row
++  (``Categorized_Search._load_plot_bytes``: S3 ref first, bytea blob as the
++  fallback). This module fills the same two columns, so rows the agent writes
++  show their plot in the shared Space exactly like rows the InDeS tool writes.
++  S3 configuration uses mapper5's env names (``S3_BUCKET``, ``S3_PREFIX``,
++  ``AWS_DEFAULT_REGION``/``AWS_REGION``, ``S3_PUBLIC``); no bucket configured
++  = no upload, never an error.
++
++What a link means
++-----------------
++A link is *grounding evidence*, not a value: the row's ``value`` still comes
++from the PDF text and its ``status`` is untouched. ``figure_id`` points at the
++harvested figure (``figures`` table), ``figure_ref`` is the citation as
++parsed ("Fig. 3(b)"), ``figure_link_score`` / ``figure_link_signals`` carry
++mapper5's score and which signals fired, so the paper's figure-linkage
++precision/recall can be computed per signal class (citation-only vs fused).
++
++Public API
++----------
++    parse_figure_refs(text, known_numbers=None) -> [(num, letter|None), ...]
++    caption_figure_number(caption) -> int | None
++    link_rows_to_figures(rows, figures, page_texts=None, *, allow_fallback=False) -> LinkStats
++    attach_images(rows, figures, *, embed=False, upload_s3=True) -> dict[figure_id, url]
++    export_figure_links(conn, path) -> int        (SQLite; labelling sheet for linkage P/R)
++"""
++from __future__ import annotations
++
++import dataclasses
++import logging
++import os
++import re
++from typing import Any, Iterable, Optional
++
++log = logging.getLogger("figure_links")
++
++FIGURE_LINK_VERSION = "1.0"
++
++# ---------------------------------------------------------------------------
++# Tunables (mapper5 constants, kept so the paper can cite exact values)
++# ---------------------------------------------------------------------------
++
++CITATION_BASE_SCORE = 0.90      # mapper5.CITATION_BASE_SCORE
++CITATION_PAGE_BONUS = 0.05      # mapper5.CITATION_PAGE_BONUS (same page as the row)
++# New here: the citation sits in the page text next to the grounded quote
++# rather than inside the quote itself (Gemini's source_quote is a fragment;
++# "(Fig. 3)" often closes the same sentence, or opens the next one).
++# Weaker than an in-quote citation, and the next sentence weaker still.
++NEAR_QUOTE_BASE_SCORE = 0.80      # citation in the quote's own sentence
++NEXT_SENTENCE_BASE_SCORE = 0.70   # citation in the sentence right after it
++QUOTE_WINDOW_AFTER = 260          # chars scanned when no sentence boundary is found
++
++# Fallback (mapper5 signals 2 + 4 with the no-embedder weights). Off unless
++# allow_fallback=True: a same-page + one-shared-token link is exactly the kind
++# of low-precision link the linkage metric is meant to catch.
++SAME_PAGE_SCORE = 1.00
++ADJ_PAGE_SCORE = 0.40           # |dpage| == 1
++NEAR_PAGE_SCORE = 0.15          # |dpage| == 2
++PAGE_WINDOW = 2
++W_PAGE_NOEMBED = 0.40
++W_TOKEN_NOEMBED = 0.60
++MAP_MIN_SCORE = 0.45            # fallback links below this are dropped
++
++MAX_FIGURE_NUMBER = 60          # sanity cap when the PDF's own figure numbers are unknown
++MAX_REFS_PER_ANCHOR = 8         # "Figs. 1, 2, 3 ... " — mapper5 walked 8 items too
++PANEL_ROW_BAND_PT = 40          # top-edge band (pt) treated as one row of panels
++
++# ---------------------------------------------------------------------------
++# Figure-reference parsing (mapper5 regexes; separator without the '^' bug)
++# ---------------------------------------------------------------------------
++
++_FIG_ANCHOR_RE = re.compile(r"\bfig(?:ure)?s?\b\.?", re.IGNORECASE)
++_FIG_ITEM_RE = re.compile(
++    r"\s*(\d{1,3})\s*(?:\(\s*([a-h])\s*\)|([a-h])(?![a-z0-9]))?", re.IGNORECASE
++)
++_FIG_SEP_RE = re.compile(r"\s*(?:,|and|&|-|–|—|to)\s*", re.IGNORECASE)
++_RANGE_SEP_RE = re.compile(r"\s*(?:-|–|—|to)\s*", re.IGNORECASE)
++# A continuation number followed by a decimal / percent / unit is a value,
++# not a figure ("Fig. 3, 25.4 MPa"): stop the walk there.
++_VALUE_TAIL_RE = re.compile(
++    r"\.\d|%|\s*(?:MPa|GPa|kPa|Pa|N/mm|kN|N\b|mm\b|cm\b|m\b|K\b|°|wt|vol|s\b|min\b|h\b|Hz|J\b|W\b|g\b|kg)",
++    re.IGNORECASE,
++)
++# Caption label at the START of the caption block ("Fig. 3.", "Figure 3:",
++# "FIG. 3"). Anchored on purpose: a caption that says "... compare Fig. 5"
++# must not be indexed as figure 5.
++_CAPTION_FIGNUM_RE = re.compile(r"^\s*fig(?:ure)?s?\b\.?\s*(\d{1,3})", re.IGNORECASE)
++
++
++def caption_figure_number(caption: str) -> Optional[int]:
++    """Figure number a harvested caption announces, or None."""
++    m = _CAPTION_FIGNUM_RE.match(caption or "")
++    return int(m.group(1)) if m else None
++
++
++def parse_figure_refs(text: str,
++                      known_numbers: Optional[Iterable[int]] = None) -> list[tuple[int, Optional[str]]]:
++    """Every (figure_number, subplot_letter|None) the text cites, in order,
++    deduplicated. Handles 'Fig. 3', 'Figure 3(b)', 'Fig. 3b', 'Figs. 3 and 4',
++    'Figs 3, 4', 'Fig. 3-5' (expanded to 3, 4, 5).
++
++    ``known_numbers``: the figure numbers this PDF actually has (from the
++    harvested captions). When given, numbers reached *through a separator*
++    are only accepted if known ("Fig. 3, 25" cannot become figure 25); the
++    number right after the anchor is always kept so the caller can count
++    citations of figures the harvest missed.
++    """
++    if not text:
++        return []
++    known = set(known_numbers) if known_numbers is not None else None
++    refs: list[tuple[int, Optional[str]]] = []
++    for anchor in _FIG_ANCHOR_RE.finditer(text):
++        cursor = anchor.end()
++        prev: Optional[int] = None
++        range_sep = False
++        for i in range(MAX_REFS_PER_ANCHOR):
++            m = _FIG_ITEM_RE.match(text, cursor)
++            if not m:
++                break
++            num = int(m.group(1))
++            letter = (m.group(2) or m.group(3) or "").lower() or None
++            if i > 0:
++                # continuation item: must look like a figure number
++                if _VALUE_TAIL_RE.match(text, m.end()):
++                    break
++                if known is not None and num not in known and not (
++                        prev is not None and range_sep and num > prev):
++                    break
++                if known is None and num > MAX_FIGURE_NUMBER:
++                    break
++                if range_sep and prev is not None and prev < num <= prev + MAX_REFS_PER_ANCHOR:
++                    for k in range(prev + 1, num):
++                        if known is None or k in known:
++                            refs.append((k, None))
++            else:
++                if num > MAX_FIGURE_NUMBER and (known is None or num not in known):
++                    break
++            refs.append((num, letter))
++            prev = num
++            cursor = m.end()
++            sep = _FIG_SEP_RE.match(text, cursor)
++            if not sep or not sep.group(0).strip():
++                break
++            range_sep = bool(_RANGE_SEP_RE.fullmatch(sep.group(0)))
++            cursor = sep.end()
++    seen: set[tuple[int, Optional[str]]] = set()
++    out: list[tuple[int, Optional[str]]] = []
++    for r in refs:
++        if r not in seen:
++            seen.add(r)
++            out.append(r)
++    return out
++
++
++def format_ref(num: int, letter: Optional[str]) -> str:
++    return f"Fig. {num}({letter})" if letter else f"Fig. {num}"
++
++
++# ---------------------------------------------------------------------------
++# Scoring helpers (mapper5)
++# ---------------------------------------------------------------------------
++
++def _tokenize(s: str) -> list[str]:
++    s = re.sub(r"[^a-z0-9]+", " ", str(s).lower().strip())
++    return [t for t in s.split() if len(t) >= 2]
++
++
++def _token_overlap(a: str, b: str) -> float:
++    sa, sb = set(_tokenize(a)), set(_tokenize(b))
++    # Two empty token sets are absence of evidence, not a perfect match.
++    if not sa or not sb:
++        return 0.0
++    return len(sa & sb) / len(sa | sb)
++
++
++def _sort_reading_order(panel_figs: list) -> None:
++    """Sort figures into row-major reading order in place: page, then rows of
++    panels (tops within PANEL_ROW_BAND_PT of the row's first panel), then left
++    edge — journals letter (a)/(b)/(c) panels in exactly this order. Rows are
++    clustered by relative gap, not an absolute grid: panels in one visual row
++    jitter by a few points and must never straddle a grid line apart."""
++    def key(f: Any) -> tuple:
++        bbox = getattr(f, "bbox", None) or (0.0, 0.0, 0.0, 0.0)
++        return (getattr(f, "page", None) or 0, float(bbox[1]), float(bbox[0]))
++
++    panel_figs.sort(key=key)
++    order: dict[int, tuple] = {}
++    row = -1
++    row_page: Any = object()
++    row_top = 0.0
++    for f in panel_figs:
++        page, top, left = key(f)
++        if page != row_page or top - row_top > PANEL_ROW_BAND_PT:
++            row += 1
++            row_page, row_top = page, top
++        order[id(f)] = (page, row, left)
++    panel_figs.sort(key=lambda f: order[id(f)])
++
++
++def _page_score(pp: Optional[int], pg: Optional[int]) -> float:
++    if pp is None or pg is None:
++        return 0.0
++    d = abs(pp - pg)
++    if d == 0:
++        return SAME_PAGE_SCORE
++    if d == 1:
++        return ADJ_PAGE_SCORE
++    if d <= PAGE_WINDOW:
++        return NEAR_PAGE_SCORE
++    return 0.0
++
++
++_WS_RE = re.compile(r"\s+")
++# Abbreviation dots that must not end a sentence. Replaced by a space of the
++# same length before sentence splitting (indices stay valid; the anchor regex
++# accepts "fig 2" without the dot).
++_ABBR_DOT_RE = re.compile(r"\b(?:figs?|figures?|refs?|eqs?|tab|no|vs|cf|approx|et al|e\.g|i\.e)\.", re.IGNORECASE)
++_SENT_END_RE = re.compile(r"[.!?;]\s+")
++
++
++def _squash(s: str) -> str:
++    return _WS_RE.sub(" ", (s or "")).strip().lower()
++
++
++def _sentence_spans(text: str) -> list[tuple[int, int]]:
++    t = _ABBR_DOT_RE.sub(lambda m: m.group(0)[:-1] + " ", text)
++    spans, start = [], 0
++    for m in _SENT_END_RE.finditer(t):
++        spans.append((start, m.end()))
++        start = m.end()
++    if start < len(t):
++        spans.append((start, len(t)))
++    return spans
++
++
++def quote_context(page_texts: list[str], page: Optional[int], quote: str) -> Optional[tuple[str, str]]:
++    """(sentence containing the grounded quote, the sentence after it) from
++    the page text — cited page first, any page as a fallback; None if the
++    quote cannot be located. Whitespace- and case-insensitive.
++
++    Only these two sentences are scanned for a citation: a "see Fig. 3" in
++    the sentence BEFORE the quote belongs to the previous statement (the
++    first version of this pass linked that way and mislinked)."""
++    q = _squash(quote)[:60]
++    if len(q) < 12 or not page_texts:
++        return None
++    order: list[int] = []
++    if page is not None and 1 <= page <= len(page_texts):
++        order.append(page - 1)
++    order += [i for i in range(len(page_texts)) if i not in order]
++    for idx in order:
++        hay = _squash(page_texts[idx])
++        pos = hay.find(q)
++        if pos < 0:
++            continue
++        spans = _sentence_spans(hay)
++        fixed = _ABBR_DOT_RE.sub(lambda m: m.group(0)[:-1] + " ", hay)
++        for i, (s, e) in enumerate(spans):
++            if s <= pos < e:
++                nxt = fixed[spans[i + 1][0]:spans[i + 1][1]] if i + 1 < len(spans) else ""
++                return fixed[s:e], nxt
++        return fixed[pos:pos + QUOTE_WINDOW_AFTER], ""
++    return None
++
++
++# ---------------------------------------------------------------------------
++# Linking
++# ---------------------------------------------------------------------------
++
++@dataclasses.dataclass
++class LinkStats:
++    rows_seen: int = 0            # text rows considered
++    rows_linked: int = 0
++    via_citation: int = 0         # citation inside the row's own evidence text
++    via_near_quote: int = 0       # citation in the page text next to the quote
++    via_fallback: int = 0         # page + token fallback (allow_fallback=True only)
++    cited_but_missing: int = 0    # rows citing a figure number the harvest has no figure for
++    figures_indexed: int = 0      # harvested figures with a parsable caption number
++    linked_figure_ids: list[str] = dataclasses.field(default_factory=list)
++
++    def as_dict(self) -> dict[str, Any]:
++        d = dataclasses.asdict(self)
++        d.pop("linked_figure_ids", None)
++        return d
++
++
++def _has_link(row: Any) -> bool:
++    return bool(getattr(row, "figure_id", "") or "")
++
++
++def link_rows_to_figures(rows: list[Any], figures: list[Any],
++                         page_texts: Optional[list[str]] = None, *,
++                         allow_fallback: bool = False) -> LinkStats:
++    """Attach the best figure link to each TEXT row in place.
++
++    Sets ``figure_id``, ``figure_ref``, ``figure_link_score`` and
++    ``figure_link_signals`` on linked rows; leaves everything else untouched
++    (status in particular). Rows with ``origin != 'text'`` or an existing
++    ``figure_id`` are skipped.
++    """
++    st = LinkStats()
++    num_index: dict[int, list[Any]] = {}
++    for fig in figures:
++        n = caption_figure_number(getattr(fig, "caption", "") or "")
++        if n is not None:
++            num_index.setdefault(n, []).append(fig)
++    st.figures_indexed = sum(len(v) for v in num_index.values())
++    for panel_figs in num_index.values():
++        # (a)/(b)/(c) rasters share one caption number; reading order lets a
++        # cited panel letter pick its own raster below
++        _sort_reading_order(panel_figs)
++    known = set(num_index)
++    linked_ids: list[str] = []
++
++    for row in rows:
++        if (getattr(row, "origin", "text") or "text") != "text" or _has_link(row):
++            continue
++        st.rows_seen += 1
++        page = getattr(row, "page", None)
++        own_text = " ".join(str(getattr(row, f, "") or "")
++                            for f in ("source_quote", "comments", "test_condition"))
++        refs = parse_figure_refs(own_text, known if known else None)
++        base, signal = CITATION_BASE_SCORE, "figure_citation"
++        if not refs and page_texts:
++            ctx = quote_context(page_texts, page, getattr(row, "source_quote", "") or "")
++            if ctx:
++                same_sentence, next_sentence = ctx
++                refs = parse_figure_refs(same_sentence, known if known else None)
++                base, signal = NEAR_QUOTE_BASE_SCORE, "citation_near_quote"
++                if not refs and next_sentence:
++                    refs = parse_figure_refs(next_sentence, known if known else None)
++                    base, signal = NEXT_SENTENCE_BASE_SCORE, "citation_next_sentence"
++
++        candidates: list[tuple[float, int, int, Any, str, list[str]]] = []
++        if refs:
++            hit_any = False
++            for order, (num, letter) in enumerate(refs):
++                figs = num_index.get(num, [])
++                if figs:
++                    hit_any = True
++                panel = False
++                if letter and len(figs) > 1:
++                    # Panels of one figure share a page; a multi-page bucket is
++                    # contaminated ("Figure N (continued)" captions, weak
++                    # page's-only-caption pairing). Index within the row's own
++                    # page when it has panels, else within the bucket's first
++                    # page — never across pages.
++                    same_page = [f for f in figs
++                                 if page is not None and getattr(f, "page", None) == page]
++                    group = same_page if len(same_page) > 1 else \
++                        [f for f in figs
++                         if getattr(f, "page", None) == getattr(figs[0], "page", None)]
++                    idx = ord(letter) - ord("a")
++                    if 0 <= idx < len(group):
++                        figs = [group[idx]]
++                        panel = True
++                for fig in figs:
++                    score = base
++                    signals = [signal] + (["panel_order"] if panel else [])
++                    if page is not None and getattr(fig, "page", None) == page:
++                        score += CITATION_PAGE_BONUS
++                        signals.append("page_confirm")
++                    dist = abs((getattr(fig, "page", None) or 0) - (page or 0)) if page else 99
++                    candidates.append((min(score, 1.0), -order, -dist, fig,
++                                       format_ref(num, letter), signals))
++            if not hit_any:
++                st.cited_but_missing += 1
++        if not candidates and allow_fallback and figures:
++            pname = getattr(row, "property_name", "")
++            mname = getattr(row, "material_name", "")
++            for fig in figures:
++                fp = getattr(fig, "page", None)
++                pscore = _page_score(page, fp)
++                tscore = _token_overlap(f"{pname} {mname}", getattr(fig, "caption", "") or "")
++                # Fallback links must stay below the citation band: the schema
++                # docs and --figure-link-fallback help promise score < 0.90.
++                score = min(W_PAGE_NOEMBED * pscore + W_TOKEN_NOEMBED * tscore,
++                            CITATION_BASE_SCORE - 0.01)
++                if score < MAP_MIN_SCORE:
++                    continue
++                signals = []
++                if pscore > 0:
++                    signals.append("page")
++                if tscore > 0:
++                    signals.append("tokens")
++                n = caption_figure_number(getattr(fig, "caption", "") or "")
++                candidates.append((round(score, 4), 0, -(abs((fp or 0) - (page or 0)) if page else 99),
++                                   fig, format_ref(n, None) if n is not None else "", signals))
++        if not candidates:
++            continue
++        candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
++        score, _o, _d, fig, ref, signals = candidates[0]
++        row.figure_id = fig.figure_id
++        row.figure_ref = ref
++        row.figure_link_score = round(float(score), 4)
++        row.figure_link_signals = ", ".join(signals)
++        st.rows_linked += 1
++        if signals and signals[0] == "figure_citation":
++            st.via_citation += 1
++        elif signals and signals[0] in ("citation_near_quote", "citation_next_sentence"):
++            st.via_near_quote += 1
++        else:
++            st.via_fallback += 1
++        if fig.figure_id not in linked_ids:
++            linked_ids.append(fig.figure_id)
++    st.linked_figure_ids = linked_ids
++    return st
++
++
++# ---------------------------------------------------------------------------
++# Image references: S3 (mapper5 env conventions) and/or embedded bytes
++# ---------------------------------------------------------------------------
++
++S3_BUCKET = os.getenv("S3_BUCKET", "")
++S3_PREFIX = os.getenv("S3_PREFIX", "plots").strip("/")
++S3_REGION = os.getenv("AWS_DEFAULT_REGION", os.getenv("AWS_REGION", "us-east-2"))
++S3_PUBLIC = os.getenv("S3_PUBLIC", "false").lower() in ("1", "true", "yes")
++
++_s3_client: Any = None
++
++
++def s3_configured() -> bool:
++    return bool(S3_BUCKET)
++
++
++def _s3():
++    global _s3_client
++    if _s3_client is None:
++        import boto3  # optional dependency; only needed when S3_BUCKET is set
++        _s3_client = boto3.client("s3", region_name=S3_REGION)
++    return _s3_client
++
++
++def s3_key_for(source_sha1: str, figure_id: str) -> str:
++    parts = [p for p in (S3_PREFIX, source_sha1, f"{figure_id}.png") if p]
++    return "/".join(parts)
++
++
++def s3_url_for(key: str) -> str:
++    """mapper5.s3_url_for: https URL for a public bucket, s3:// URI otherwise
++    (the Space resolves both, see Categorized_Search._s3_bytes)."""
++    if S3_PUBLIC:
++        return f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/{key}"
++    return f"s3://{S3_BUCKET}/{key}"
++
++
++def upload_figure_png(fig: Any, uploader: Any = None) -> str:
++    """Upload one harvested figure's PNG; returns its URL ('' if not configured
++    or the upload failed — never raises)."""
++    if not s3_configured():
++        return ""
++    data = getattr(fig, "png_bytes", b"") or b""
++    if not data:
++        try:
++            with open(fig.image_path, "rb") as fh:
++                data = fh.read()
++        except OSError:
++            return ""
++    key = s3_key_for(fig.source_sha1, fig.figure_id)
++    try:
++        (uploader or _s3().put_object)(Bucket=S3_BUCKET, Key=key, Body=data,
++                                       ContentType="image/png")
++    except Exception as exc:  # network / creds / missing boto3
++        log.warning("S3 upload failed for %s: %s", key, exc)
++        return ""
++    return s3_url_for(key)
++
++
++def attach_images(rows: list[Any], figures: list[Any], *, embed: bool = False,
++                  upload_s3: bool = True, uploader: Any = None) -> dict[str, str]:
++    """Fill ``image_url`` (S3) and/or ``image`` (PNG bytes) on every linked row.
++
++    Only figures some row links to are uploaded / embedded. Returns
++    {figure_id: url} for the uploads that happened.
++    """
++    by_id = {f.figure_id: f for f in figures}
++    urls: dict[str, str] = {}
++    for row in rows:
++        fid = getattr(row, "figure_id", "") or ""
++        fig = by_id.get(fid)
++        if fig is None:
++            continue
++        if upload_s3 and s3_configured() and fid not in urls:
++            urls[fid] = upload_figure_png(fig, uploader)
++        if urls.get(fid):
++            row.image_url = urls[fid]
++        if embed:
++            data = getattr(fig, "png_bytes", b"") or b""
++            if not data:
++                try:
++                    with open(fig.image_path, "rb") as fh:
++                        data = fh.read()
++                except OSError:
++                    data = b""
++            if data:
++                row.image = data
++    return {k: v for k, v in urls.items() if v}
++
++
++# ---------------------------------------------------------------------------
++# Labelling sheet for the linkage metric (SQLite)
++# ---------------------------------------------------------------------------
++
++LINKS_CSV_COLUMNS = [
++    "table_name", "row_id", "source_pdf", "material_name", "material_key",
++    "property_name", "value_raw", "unit", "page", "source_quote",
++    "figure_ref", "figure_link_score", "figure_link_signals", "figure_id",
++    "figure_page", "figure_caption", "figure_kind", "image_path",
++    "link_correct",   # blank: a reviewer fills yes / no / partial
++]
++
++
++def export_figure_links(conn: Any, path: Any,
++                        tables: Iterable[str] = ("Polymers", "Fibers", "Composites_materials"),
++                        with_figures_table: bool = True) -> int:
++    """Write every linked TEXT row with its figure's caption + PNG path to a CSV
++    a reviewer can label (figure-linkage precision). Returns the row count.
++
++    Works on the SQLite mirror and on a psycopg connection (pass
++    ``with_figures_table=False`` only for a pg DB from before the figure
++    migration): the query has no parameters, so the placeholder style does not
++    matter, and only COALESCE / double-quoted identifiers are used.
++    """
++    import csv
++    from pathlib import Path
++
++    n = 0
++    with open(Path(path), "w", newline="", encoding="utf-8") as fh:
++        w = csv.writer(fh)
++        w.writerow(LINKS_CSV_COLUMNS)
++        for t in tables:
++            fig_cols = ("f.page, f.caption, f.figure_kind, f.image_path" if with_figures_table
++                        else "NULL, NULL, NULL, NULL")
++            join = f' LEFT JOIN "figures" f ON f.figure_id = r.figure_id' if with_figures_table else ""
++            sql = (
++                f"SELECT '{t}', r.id, r.source_pdf, r.material_name, r.material_key, "
++                f"r.property_name, r.value_raw, r.unit, r.page, r.source_quote, "
++                f"r.figure_ref, r.figure_link_score, r.figure_link_signals, r.figure_id, "
++                f"{fig_cols} FROM \"{t}\" r{join} "
++                f"WHERE COALESCE(r.origin,'text') = 'text' AND r.figure_id IS NOT NULL "
++                f"ORDER BY r.source_pdf, r.page, r.id"
++            )
++            # sqlite3.Connection.execute and psycopg.Connection.execute both
++            # return a cursor
++            for rec in conn.execute(sql).fetchall():
++                w.writerow(list(rec) + [""])
++                n += 1
++    return n
+diff --git a/migrate.py b/migrate.py
+index 4062d4d..03bd6da 100644
+--- a/migrate.py
++++ b/migrate.py
+@@ -59,13 +59,23 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
+     # estimate, status 'figure_estimate', never exported unless promoted.
+     ("origin", "TEXT DEFAULT 'text'"),
+     ("figure_id", "TEXT"),
++    # Figure-linking phase (additive): a TEXT row's citation of a harvested
++    # figure (figure_links.py). image_url / image are the two columns the
++    # shared Space reads to show a row's plot; both already exist on the
++    # Postgres category tables (InDeS schema), so only the three link columns
++    # are new there.
++    ("figure_ref", "TEXT"),
++    ("figure_link_score", "REAL"),
++    ("figure_link_signals", "TEXT"),
++    ("image_url", "TEXT"),
++    ("image", "BLOB"),
+ ]
+ 
+ TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")
+ 
+ # Provenance of harvested figures (figure-mining phase). One row per PNG on
+ # disk; property rows point at it through figure_id. Additive. The Postgres
+-# twin (plus stored crop bytes) lives in pg_mirror.FIGURES_TABLE_DDL.
++# twin lives in pg_mirror.FIGURES_TABLE_DDL (its bytes column is image_bytes).
+ FIGURES_DDL = """
+ CREATE TABLE IF NOT EXISTS figures (
+     figure_id TEXT PRIMARY KEY,
+@@ -85,18 +95,32 @@ CREATE TABLE IF NOT EXISTS figures (
+     n_values INTEGER,
+     model TEXT,
+     figure_prompt_version TEXT,
+-    extracted_at TEXT
++    extracted_at TEXT,
++    png_bytes BLOB
+ );
+ CREATE INDEX IF NOT EXISTS ix_figures_source_sha1 ON figures (source_sha1);
+ """
+ 
++# Columns added to `figures` after its first version (additive, like
++# EXTRA_COLUMNS for the material tables). png_bytes: the PNG itself, stored
++# for figures a text row links to, so the link survives the ephemeral work
++# dir on the Space (figure-linking phase).
++FIGURE_EXTRA_COLUMNS: list[tuple[str, str]] = [
++    ("png_bytes", "BLOB"),
++]
++
+ 
+ def ensure_figures_table(conn: sqlite3.Connection) -> bool:
+-    """Create the `figures` table + index if missing. Idempotent; True if created."""
++    """Create the `figures` table + index if missing, and add any missing
++    FIGURE_EXTRA_COLUMNS to an existing one. Idempotent; True if created."""
+     existed = conn.execute(
+         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='figures'"
+     ).fetchone() is not None
+     conn.executescript(FIGURES_DDL)
++    have = _existing_columns(conn, "figures")
++    for name, coltype in FIGURE_EXTRA_COLUMNS:
++        if name not in have:
++            conn.execute(f"ALTER TABLE figures ADD COLUMN {name} {coltype}")
+     return not existed
+ 
+ 
+diff --git a/pg_migrate.py b/pg_migrate.py
+index 4931849..c1f0399 100644
+--- a/pg_migrate.py
++++ b/pg_migrate.py
+@@ -6,10 +6,13 @@ What --apply does (all additive, nothing dropped or rewritten):
+   1. CSV backup of Polymers / Fibers / Composites_materials (default on)
+   2. ALTER TABLE ADD COLUMN IF NOT EXISTS for each hardening column
+      (migrate.EXTRA_COLUMNS: provenance, structured values, status, ...)
+-  3. Partial unique dedup index per table (ignores legacy rows)
++  3. Partial unique dedup index per table (ignores legacy rows) — v2, with
++     origin in the grain; an origin-less v1 index is dropped in the same step
+   4. CREATE TABLE IF NOT EXISTS sources (doc-level bookkeeping), keyed on
+      pdf_sha1; a legacy sources table keyed on pdf_filename is re-keyed in
+      place (drop the filename UNIQUE, add a unique index on pdf_sha1)
++  5. CREATE TABLE IF NOT EXISTS figures (crop provenance + image_bytes) —
++     what allows --figures / --link-figures to run with --pg
+ 
+ Legacy note: `status text DEFAULT 'ok'` backfills existing rows with 'ok'
+ (instant in Postgres ≥ 11) — so the ~30k pre-existing InDeS rows read
+@@ -69,6 +72,8 @@ def main() -> int:
+                   f"{'pdf_sha1' if keyed else 'pdf_filename — legacy'})")
+         else:
+             print("  sources table: missing")
++        print(f"  figures table: "
++              f"{'present' if pg_mirror.figures_table_exists(conn) else 'missing'}")
+ 
+         # ---------- plan ----------
+         print("\n=== Plan ===")
+@@ -86,7 +91,8 @@ def main() -> int:
+             if not pg_mirror.dedup_index_exists(conn, table):
+                 any_change = True
+                 print(f"  {table}: CREATE UNIQUE INDEX {pg_mirror.dedup_index_name(table)} "
+-                      f"(partial, legacy rows unaffected)")
++                      f"(origin-aware v2, partial, legacy rows unaffected; "
++                      f"drops the origin-less v1 index if present)")
+         if not pg_mirror.sources_table_exists(conn):
+             any_change = True
+             print("  CREATE TABLE sources (keyed on pdf_sha1)")
+@@ -96,6 +102,10 @@ def main() -> int:
+                   f"{pg_mirror.SOURCES_SHA1_INDEX} ON (pdf_sha1) — content hash is "
+                   "the doc identity; same-basename PDFs no longer collide "
+                   "(batch_ingest --pg refuses to run until this is applied)")
++        if not pg_mirror.figures_table_exists(conn):
++            any_change = True
++            print("  CREATE TABLE figures (crop provenance + image_bytes; "
++                  "--figures/--link-figures with --pg refuse to run until this exists)")
+         if not any_change:
+             print("  Nothing to do — schema already migrated.")
+ 
+@@ -120,6 +130,8 @@ def main() -> int:
+         for table, cols in added.items():
+             print(f"  {table}: added {len(cols)} columns"
+                   + (f" ({', '.join(cols)})" if cols else " (already up to date)"))
++        pg_mirror.ensure_figures_table(conn)
++        print("  figures table: ensured (crop provenance + image_bytes)")
+         pg_mirror.check_schema(conn)
+         print("Migration complete and verified. batch_ingest.py --pg is now allowed.")
+         return 0
+diff --git a/pg_mirror.py b/pg_mirror.py
+index af28c8d..cd4ef60 100644
+--- a/pg_mirror.py
++++ b/pg_mirror.py
+@@ -13,8 +13,10 @@ Behavior mirrors the SQLite path in batch_ingest.py exactly:
+     ``python pg_migrate.py --apply`` (with CSV backup); this module never
+     alters the schema — ``check_schema()`` refuses to ingest until migrated
+   * dedup grain = (source_sha1, material_key, section, property_name,
+-    test_condition, value_raw): SELECT-then-INSERT like SQLite, plus a partial
+-    unique index as a safety net against double-writers
++    test_condition, value_raw, origin): SELECT-then-INSERT like SQLite, plus a
++    partial unique index as a safety net against double-writers (origin joined
++    the grain in the figure-mining port: a text row and a figure row reporting
++    the same number must BOTH survive — that agreement is signal)
+   * review_queue.csv export and --promote work identically
+ 
+ Config — same env names the Space already uses, read from the environment only:
+@@ -46,6 +48,7 @@ except ImportError as exc:  # pragma: no cover
+     ) from exc
+ 
+ import batch_ingest as _bi  # single source of truth: columns, row mapping, tables
++import extraction
+ from extraction import PropertyRow
+ from migrate import EXTRA_COLUMNS
+ 
+@@ -55,9 +58,6 @@ _LEGACY_COLS = list(_bi._LEGACY_COLS)
+ _INSERT_COLS = list(_bi._INSERT_COLS)
+ _DEDUP_COLS = ("source_sha1", "material_key", "section", "property_name",
+                "test_condition", "value_raw")
+-# The unique-index grain additionally includes origin (figure-mining port): a
+-# text row and a figure row reporting the same number must BOTH survive —
+-# that agreement is signal, not duplication. See batch_ingest.already_inserted.
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -138,6 +138,8 @@ def _pg_type(sqlite_type: str) -> str:
+         return "double precision" + t[4:]
+     if upper.startswith("INTEGER"):
+         return "integer" + t[7:]
++    if upper.startswith("BLOB"):
++        return "bytea" + t[4:]
+     raise ValueError(f"unmapped SQLite type: {sqlite_type!r}")
+ 
+ 
+@@ -364,63 +366,16 @@ def insert_row(conn, table: str, row: PropertyRow) -> None:
+         )
+ 
+ 
+-def export_review_queue(conn, path: Path) -> int:
+-    """review_queue.csv = SELECT ... WHERE status != 'ok' across the 3 tables."""
+-    select_cols = [c for c in _bi._REVIEW_COLUMNS if c != "table_name"]
+-    rows: list[list[Any]] = []
+-    with conn.cursor() as cur:
+-        for table in TARGET_TABLES:
+-            cur.execute(
+-                f"SELECT {', '.join(select_cols)} FROM {_q(table)} "
+-                f"WHERE COALESCE(status, 'ok') <> 'ok'"
+-            )
+-            for r in cur.fetchall():
+-                rows.append([table, *r])
+-
+-    with path.open("w", newline="", encoding="utf-8") as fh:
+-        writer = csv.writer(fh)
+-        writer.writerow(_bi._REVIEW_COLUMNS)
+-        writer.writerows(rows)
+-    return len(rows)
+-
+-
+-def promote_review_queue(conn, path: Path) -> int:
+-    """Re-admit corrected rows from a review CSV as status='ok'.
+-
+-    Same grain + guards as the SQLite version: full dedup grain incl. section,
+-    and only rows whose status is not already 'ok'.
+-    """
+-    promoted = 0
+-    with path.open("r", newline="", encoding="utf-8") as fh, conn.cursor() as cur:
+-        for r in csv.DictReader(fh):
+-            table = r.get("table_name")
+-            if table not in TARGET_TABLES:
+-                continue
+-            cur.execute(
+-                f"UPDATE {_q(table)} SET status='ok', flag_reason='promoted' "
+-                f"WHERE COALESCE(source_pdf,'')=%s AND COALESCE(material_key,'')=%s "
+-                f"  AND COALESCE(section,'')=%s "
+-                f"  AND COALESCE(property_name,'')=%s AND COALESCE(test_condition,'')=%s "
+-                f"  AND COALESCE(value_raw,'')=%s "
+-                f"  AND COALESCE(status,'ok') <> 'ok'",
+-                (r.get("source_pdf") or "", r.get("material_key") or "",
+-                 r.get("section") or "",
+-                 r.get("property_name") or "", r.get("test_condition") or "",
+-                 r.get("value_raw") or ""),
+-            )
+-            promoted += cur.rowcount
+-    conn.commit()
+-    return promoted
+-
+-
+ # ---------------------------------------------------------------------------
+ # Figure-mining backend (Postgres port of the SQLite figures path)
+ #
+ # Mirrors batch_ingest's figure helpers 1:1 so batch_ingest._run_figure_stage
+-# can use this module as its `db` seam unchanged. One deliberate difference:
+-# the crop image itself is stored in the row (image_bytes) — the Space's disk
+-# is wiped on every restart, so the PNG on disk cannot serve the Review Queue
+-# the way it does locally. image_path is still recorded for parity/debugging.
++# can use this module as its `db` seam unchanged. One deliberate difference,
++# kept in lockstep with the agent Space's vendored copy (which shares this
++# database): the crop PNG is stored in the row as `image_bytes` — the Space's
++# disk is wiped on every restart, so an on-disk PNG cannot serve its Review
++# Queue the way it does locally. (SQLite's `figures` table calls the same
++# column `png_bytes`.) image_path is still recorded for parity/debugging.
+ # ---------------------------------------------------------------------------
+ 
+ # A crop bigger than this is stored without bytes (row + provenance kept;
+@@ -453,15 +408,13 @@ CREATE TABLE IF NOT EXISTS figures (
+ CREATE INDEX IF NOT EXISTS ix_figures_source_sha1 ON figures (source_sha1);
+ """
+ 
+-_FIGURE_COLS = [
+-    "figure_id", "source_pdf", "source_sha1", "page", "bbox", "caption",
+-    "figure_kind", "material_key", "image_path", "image_sha256", "width_px",
+-    "height_px", "route", "mining_status", "n_values", "model",
+-    "figure_prompt_version", "extracted_at", "image_bytes",
+-]
++_FIGURE_COLS = list(_bi._FIGURE_COLS) + ["image_bytes"]
++_FIGURE_DONE_STATES = _bi._FIGURE_DONE_STATES
+ 
+-# Terminal figure states — keep in lockstep with batch_ingest._FIGURE_DONE_STATES.
+-_FIGURE_DONE_STATES = ("mined", "skipped_kind")
++
++def has_material_tables(conn) -> bool:
++    """True when all three material tables exist (bootstrap has run)."""
++    return all(existing_columns(conn, t) for t in TARGET_TABLES)
+ 
+ 
+ def figures_table_exists(conn) -> bool:
+@@ -478,9 +431,32 @@ def ensure_figures_table(conn) -> None:
+     conn.commit()
+ 
+ 
+-def has_material_tables(conn) -> bool:
+-    """True when all three material tables exist (bootstrap has run)."""
+-    return all(existing_columns(conn, t) for t in TARGET_TABLES)
++def _legacy_dedup_index_exists(conn, table: str) -> bool:
++    with conn.cursor() as cur:
++        cur.execute("SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=%s",
++                    (_legacy_dedup_index_name(table),))
++        return cur.fetchone() is not None
++
++
++def figures_ready_problems(conn) -> list[str]:
++    """Why figure work (--figures / --link-figures) cannot run on this DB yet.
++    Empty list = ready. Every piece comes from `python pg_migrate.py --apply`
++    (idempotent — re-running it heals all of these): the figures table with
++    its image_bytes column, the origin-aware v2 dedup index, and the ABSENCE
++    of the origin-less v1 index (v1 would reject a figure row matching a text
++    row on the old grain, so a resurrected v1 breaks inserts even with v2)."""
++    problems: list[str] = []
++    if not figures_table_exists(conn):
++        problems.append("figures table is missing")
++    elif "image_bytes" not in existing_columns(conn, "figures"):
++        problems.append("figures table lacks the image_bytes column")
++    unindexed = [t for t in TARGET_TABLES if not dedup_index_exists(conn, t)]
++    if unindexed:
++        problems.append("origin-aware dedup index (v2) missing on: " + ", ".join(unindexed))
++    resurrected = [t for t in TARGET_TABLES if _legacy_dedup_index_exists(conn, t)]
++    if resurrected:
++        problems.append("origin-less v1 dedup index still present on: " + ", ".join(resurrected))
++    return problems
+ 
+ 
+ def _figure_image_bytes(fig: Any) -> Optional[bytes]:
+@@ -501,9 +477,9 @@ def _figure_image_bytes(fig: Any) -> Optional[bytes]:
+ 
+ def upsert_figure(conn, fig: Any) -> None:
+     """Insert or refresh one harvested figure's provenance row (keyed on
+-    figure_id = sha of the PNG, so a re-harvest is idempotent while a later
+-    classify/mine pass can update kind/status). Same semantics as the SQLite
+-    version, plus the crop bytes."""
++    figure_id, so a re-harvest is idempotent while a later classify/mine pass
++    can update kind/status). Same semantics as the SQLite version, plus the
++    crop bytes (see the block comment above)."""
+     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+     vals = {
+         "figure_id": fig.figure_id, "source_pdf": fig.source_pdf,
+@@ -570,8 +546,7 @@ def source_status(conn, sha1: str) -> Optional[str]:
+ def materials_for_source(conn, sha1: str) -> list:
+     """Rebuild the text-pass material list of an already-ingested PDF from its
+     rows, so the figure stage can run on a PDF whose text pass happened in an
+-    earlier cycle (backfill mode). Mirrors the SQLite version."""
+-    import extraction
++    earlier run (backfill mode). Mirrors the SQLite version."""
+     seen: dict = {}
+     with conn.cursor() as cur:
+         for table in TARGET_TABLES:
+@@ -591,3 +566,95 @@ def materials_for_source(conn, sha1: str) -> list:
+                 )
+                 seen.setdefault(extraction.material_key(m), m)
+     return list(seen.values())
++
++
++def store_linked_figure(conn, fig: Any) -> None:
++    """Figure-linking phase: make sure a figure some text row links to has a
++    `figures` row and its crop bytes, without disturbing the kind/status a
++    --figures run may already have written for it."""
++    with conn.cursor() as cur:
++        cur.execute("SELECT 1 FROM figures WHERE figure_id = %s", (fig.figure_id,))
++        if cur.fetchone():
++            cur.execute(
++                "UPDATE figures SET image_bytes = COALESCE(image_bytes, %s) "
++                "WHERE figure_id = %s",
++                (_figure_image_bytes(fig), fig.figure_id),
++            )
++        else:
++            upsert_figure(conn, fig)
++
++
++# --- figure-linking phase: row-level link columns -----------------------------
++
++def rows_for_link_backfill(conn, table: str, sha1: str) -> list[tuple[int, PropertyRow]]:
++    cols = ", ".join(_bi._LINK_BACKFILL_COLS)
++    with conn.cursor() as cur:
++        cur.execute(
++            f"SELECT {cols} FROM {_q(table)} WHERE source_sha1 = %s "
++            f"AND COALESCE(origin, 'text') = 'text' AND figure_id IS NULL",
++            (sha1,),
++        )
++        recs = cur.fetchall()
++    return [_bi._stub_row(dict(zip(_bi._LINK_BACKFILL_COLS, rec))) for rec in recs]
++
++
++def update_row_link(conn, table: str, row_id: int, row: PropertyRow) -> None:
++    with conn.cursor() as cur:
++        cur.execute(
++            f"UPDATE {_q(table)} SET figure_id = %s, figure_ref = %s, figure_link_score = %s, "
++            f"figure_link_signals = %s, image_url = COALESCE(%s, image_url), "
++            f"image = COALESCE(%s, image) WHERE id = %s",
++            (row.figure_id or None, row.figure_ref or None, row.figure_link_score,
++             row.figure_link_signals or None, row.image_url or None, row.image or None, row_id),
++        )
++
++
++def export_review_queue(conn, path: Path) -> int:
++    """review_queue.csv = SELECT ... WHERE status != 'ok' across the 3 tables."""
++    select_cols = [c for c in _bi._REVIEW_COLUMNS if c != "table_name"]
++    rows: list[list[Any]] = []
++    with conn.cursor() as cur:
++        for table in TARGET_TABLES:
++            cur.execute(
++                f"SELECT {', '.join(select_cols)} FROM {_q(table)} "
++                f"WHERE COALESCE(status, 'ok') <> 'ok'"
++            )
++            for r in cur.fetchall():
++                rows.append([table, *r])
++
++    with path.open("w", newline="", encoding="utf-8") as fh:
++        writer = csv.writer(fh)
++        writer.writerow(_bi._REVIEW_COLUMNS)
++        writer.writerows(rows)
++    return len(rows)
++
++
++def promote_review_queue(conn, path: Path) -> int:
++    """Re-admit corrected rows from a review CSV as status='ok'.
++
++    Same grain + guards as the SQLite version: full dedup grain incl. section,
++    and only rows whose status is not already 'ok'.
++    """
++    promoted = 0
++    with path.open("r", newline="", encoding="utf-8") as fh, conn.cursor() as cur:
++        for r in csv.DictReader(fh):
++            table = r.get("table_name")
++            if table not in TARGET_TABLES:
++                continue
++            cur.execute(
++                f"UPDATE {_q(table)} SET status='ok', flag_reason='promoted' "
++                f"WHERE COALESCE(source_pdf,'')=%s AND COALESCE(material_key,'')=%s "
++                f"  AND COALESCE(section,'')=%s "
++                f"  AND COALESCE(property_name,'')=%s AND COALESCE(test_condition,'')=%s "
++                f"  AND COALESCE(value_raw,'')=%s "
++                f"  AND COALESCE(origin,'text')=%s "
++                f"  AND COALESCE(status,'ok') <> 'ok'",
++                (r.get("source_pdf") or "", r.get("material_key") or "",
++                 r.get("section") or "",
++                 r.get("property_name") or "", r.get("test_condition") or "",
++                 r.get("value_raw") or "",
++                 (r.get("origin") or "text").strip() or "text"),
++            )
++            promoted += cur.rowcount
++    conn.commit()
++    return promoted
+-- 
+2.43.0
+
+
+From 5ea82ce0e594bbb4ad3e06cb1019e4431cecf4ab Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:22:57 -0400
+Subject: [PATCH 4/8] Gemini token accounting: usageMetadata -> Extraction,
+ VisionStats, PdfResult
+
+Tokens were read nowhere, so the paper's cost-per-cycle measure was 'not
+logged'. extraction.usage_from_response parses a generateContent response's
+usageMetadata (prompt tokens in; candidate + thinking tokens out, as billed)
+and never raises. extract_from_pdf stamps the Extraction, including the
+empty_extraction exit after a billed but unusable answer; VisionStats records
+every classify/mining response; process_pdf sums text + vision usage into
+PdfResult.tokens_in / tokens_out and summarize() totals them. No behaviour
+change. test_tokens.py: 13 checks, no network.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ batch_ingest.py |  19 +++++++-
+ extraction.py   |  29 +++++++++++-
+ figures.py      |  14 ++++++
+ test_tokens.py  | 119 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 178 insertions(+), 3 deletions(-)
+ create mode 100644 test_tokens.py
+
+diff --git a/batch_ingest.py b/batch_ingest.py
+index 37ceaa8..8c102e9 100644
+--- a/batch_ingest.py
++++ b/batch_ingest.py
+@@ -150,6 +150,10 @@ class PdfResult:
+     vision_calls: int = 0         # classify + mining Gemini calls
+     figure_error: Optional[str] = None   # non-fatal: text rows still inserted
+     figure_filters: dict[str, int] = dataclasses.field(default_factory=dict)
++    # Gemini usage for this PDF: text call + every vision call (0 when no
++    # call was made; tokens_out includes thinking tokens, billed as output)
++    tokens_in: int = 0
++    tokens_out: int = 0
+     # figure-linking phase (all zero when --link-figures is off)
+     rows_linked: int = 0          # text rows that got a figure link (new or backfilled)
+     link_figures_found: int = 0   # figures harvested for the link pass (local, no API call)
+@@ -517,6 +521,8 @@ def _run_figure_stage(
+         result.figures_found = len(stage.figures)
+         result.figures_mined = stage.mined_figures
+         result.vision_calls = stage.vision.total
++        result.tokens_in += getattr(stage.vision, "tokens_in", 0)
++        result.tokens_out += getattr(stage.vision, "tokens_out", 0)
+         result.figure_filters = {
+             k: v for k, v in dataclasses.asdict(stage.harvest).items() if v
+         }
+@@ -678,6 +684,8 @@ def process_pdf(
+         extracted = extract_from_pdf(pdf_bytes, pdf_path.name, api_key)
+     except requests.RequestException as exc:
+         return _empty_result(pdf_path, started, f"gemini_error:{exc}")
++    tokens_in = int(getattr(extracted, "tokens_in", 0) or 0)
++    tokens_out = int(getattr(extracted, "tokens_out", 0) or 0)
+ 
+     if extracted.doc_status == "scanned_no_text":
+         # Don't fabricate rows from an image-only PDF (Task 10). Whole-page
+@@ -686,7 +694,10 @@ def process_pdf(
+         conn.commit()
+         return _empty_result(pdf_path, started, "scanned_no_text")
+     if extracted.doc_status != "ok" or not extracted.materials:
+-        return _empty_result(pdf_path, started, "empty_extraction")
++        # Billed even though nothing came back: keep the usage on the result.
++        empty = _empty_result(pdf_path, started, "empty_extraction")
++        empty.tokens_in, empty.tokens_out = tokens_in, tokens_out
++        return empty
+ 
+     # Ground every value against the PDF text (Task 1).
+     page_texts = extraction.pdf_page_texts(pdf_bytes)
+@@ -731,6 +742,8 @@ def process_pdf(
+         flagged=flagged,
+         duplicates=duplicates,
+         material_classes=sorted(set(classes)),
++        tokens_in=tokens_in,
++        tokens_out=tokens_out,
+     )
+     for k, v in link_info.items():
+         setattr(result, k, v)
+@@ -872,6 +885,10 @@ def summarize(results: list[PdfResult]) -> dict[str, Any]:
+         "duplicate_rate": duplicates / extracted if extracted else 0.0,
+         "avg_seconds_per_pdf": round(avg_elapsed, 2),
+         "total_seconds": round(total_elapsed, 2),
++        "tokens": {
++            "tokens_in": sum(r.tokens_in for r in results),
++            "tokens_out": sum(r.tokens_out for r in results),
++        },
+         "figures": {
+             "figures_found": sum(r.figures_found for r in results),
+             "figures_mined": sum(r.figures_mined for r in results),
+diff --git a/extraction.py b/extraction.py
+index ec25980..fc2ae6f 100644
+--- a/extraction.py
++++ b/extraction.py
+@@ -239,6 +239,26 @@ class Extraction:
+     model: str = GEMINI_MODEL
+     prompt_version: str = PROMPT_VERSION
+     doc_status: str = "ok"  # "ok" | "scanned_no_text" | "empty_extraction"
++    # Gemini usage for the text call (0 when no call was made). tokens_out
++    # includes the model's thinking tokens, which are billed as output.
++    tokens_in: int = 0
++    tokens_out: int = 0
++
++
++def usage_from_response(resp: Any) -> tuple[int, int]:
++    """(tokens_in, tokens_out) from a generateContent response's
++    ``usageMetadata``; (0, 0) when absent or unparseable. Output counts
++    thinking tokens (``thoughtsTokenCount``) with the candidate tokens, which
++    is how they are billed. Never raises: cost accounting must not be able
++    to fail an extraction."""
++    try:
++        data = resp.json() if hasattr(resp, "json") else (resp or {})
++        u = (data or {}).get("usageMetadata") or {}
++        tin = int(u.get("promptTokenCount") or 0)
++        tout = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
++        return max(0, tin), max(0, tout)
++    except Exception:
++        return 0, 0
+ 
+ 
+ @dataclasses.dataclass
+@@ -560,10 +580,15 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
+     resp = gemini_request(url, payload)
+     if resp is None:
+         return Extraction(doc_status="empty_extraction")
++    tokens_in, tokens_out = usage_from_response(resp)
+     raw = _parse_extraction_json(resp)
+     if not raw:
+-        return Extraction(doc_status="empty_extraction")
+-    return _extraction_from_json(raw)
++        # The call was made and billed even though nothing usable came back.
++        return Extraction(doc_status="empty_extraction",
++                          tokens_in=tokens_in, tokens_out=tokens_out)
++    out = _extraction_from_json(raw)
++    out.tokens_in, out.tokens_out = tokens_in, tokens_out
++    return out
+ 
+ 
+ def _extraction_from_json(raw: dict[str, Any]) -> Extraction:
+diff --git a/figures.py b/figures.py
+index 19a8a08..f6f1673 100644
+--- a/figures.py
++++ b/figures.py
+@@ -198,6 +198,8 @@ class VisionStats:
+     mining_calls: int = 0
+     failed_calls: int = 0
+     incomplete_calls: int = 0     # classify responses that skipped some indices
++    tokens_in: int = 0            # Gemini usageMetadata over all vision calls
++    tokens_out: int = 0           # (candidates + thinking tokens)
+ 
+     @property
+     def total(self) -> int:
+@@ -208,6 +210,16 @@ class VisionStats:
+         self.mining_calls += other.mining_calls
+         self.failed_calls += other.failed_calls
+         self.incomplete_calls += other.incomplete_calls
++        self.tokens_in += other.tokens_in
++        self.tokens_out += other.tokens_out
++
++    def record_usage(self, resp: Any) -> None:
++        """Add a response's usageMetadata (no-op for None / unparseable)."""
++        if resp is None:
++            return
++        tin, tout = extraction.usage_from_response(resp)
++        self.tokens_in += tin
++        self.tokens_out += tout
+ 
+ 
+ @dataclasses.dataclass
+@@ -751,6 +763,7 @@ def _classify_batch(figures: list[Figure], text_materials: list[str], api_key: s
+     vs.classify_calls += 1
+     try:
+         resp = gemini_request(url, payload)
++        vs.record_usage(resp)
+         raw = _parse_json_response(resp) if resp is not None else None
+     except Exception as exc:
+         log.warning("figure classification failed: %s", exc)
+@@ -896,6 +909,7 @@ def mine_figure(
+     vs.mining_calls += 1
+     try:
+         resp = gemini_request(url, payload)
++        vs.record_usage(resp)
+         raw = _parse_json_response(resp) if resp is not None else None
+     except Exception as exc:
+         log.warning("figure mining failed for %s p%d: %s", fig.source_pdf, fig.page, exc)
+diff --git a/test_tokens.py b/test_tokens.py
+new file mode 100644
+index 0000000..a23669e
+--- /dev/null
++++ b/test_tokens.py
+@@ -0,0 +1,119 @@
++"""Gemini token accounting (no network, no database).
++
++The paper's cost column was 'not logged' because usageMetadata was read
++nowhere. Every generateContent response now feeds tokens_in / tokens_out:
++extraction.usage_from_response -> Extraction, figures.VisionStats, and
++batch_ingest.PdfResult (text call + vision calls), which node_ingest sums
++into agent_runs.
++"""
++import json
++import os
++import sys
++
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++
++import fitz  # noqa: E402
++
++import extraction  # noqa: E402
++import figures  # noqa: E402
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++class FakeResp:
++    def __init__(self, payload):
++        self._p = payload
++        self.status_code = 200
++        self.headers = {}
++
++    def json(self):
++        return self._p
++
++
++def gemini_json(text: str, usage: dict | None):
++    p = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
++    if usage is not None:
++        p["usageMetadata"] = usage
++    return p
++
++
++# --- usage_from_response ------------------------------------------------------
++tin, tout = extraction.usage_from_response(FakeResp(gemini_json("{}", {
++    "promptTokenCount": 31337, "candidatesTokenCount": 1200,
++    "thoughtsTokenCount": 800, "totalTokenCount": 33337})))
++check("usage: prompt tokens read", tin == 31337)
++check("usage: output = candidates + thinking tokens", tout == 2000)
++check("usage: absent usageMetadata -> (0, 0)",
++      extraction.usage_from_response(FakeResp(gemini_json("{}", None))) == (0, 0))
++check("usage: no thoughts field is fine",
++      extraction.usage_from_response(FakeResp(gemini_json("{}", {
++          "promptTokenCount": 10, "candidatesTokenCount": 5}))) == (10, 5))
++check("usage: garbage never raises",
++      extraction.usage_from_response(None) == (0, 0)
++      and extraction.usage_from_response(FakeResp({"usageMetadata": "nope"})) == (0, 0)
++      and extraction.usage_from_response(FakeResp(gemini_json("{}", {"promptTokenCount": "x"}))) == (0, 0))
++
++
++# --- extract_from_pdf carries usage (gemini_request stubbed) -----------------
++doc = fitz.open()
++page = doc.new_page()
++page.insert_text((72, 100), "PEEK CF30 datasheet. " * 20)
++for _ in range(3):
++    page.insert_text((72, 130), "The tensile modulus of PEEK-CF30 was measured as 24.5 GPa. " * 3)
++PDF = doc.tobytes()
++doc.close()
++
++GOOD = json.dumps({"materials": [{
++    "material_name": "PEEK CF30", "material_abbreviation": "PEEK-CF30",
++    "material_class": "Composite", "matrix": "PEEK", "fiber": "Carbon",
++    "properties": [{"section": "Mechanical", "property_name": "Tensile Modulus",
++                    "value_raw": "24.5", "value_num": 24.5, "unit": "GPa",
++                    "source_quote": "measured as 24.5 GPa", "page": 1}]}]})
++USAGE = {"promptTokenCount": 5000, "candidatesTokenCount": 300, "thoughtsTokenCount": 100}
++
++_orig = extraction.gemini_request
++try:
++    extraction.gemini_request = lambda url, payload, **kw: FakeResp(gemini_json(GOOD, USAGE))
++    ex = extraction.extract_from_pdf(PDF, "t.pdf", "k")
++    check("extract_from_pdf: materials parsed", ex.doc_status == "ok" and len(ex.materials) == 1)
++    check("extract_from_pdf: tokens on the Extraction", (ex.tokens_in, ex.tokens_out) == (5000, 400))
++
++    extraction.gemini_request = lambda url, payload, **kw: FakeResp(gemini_json("not json at all", USAGE))
++    ex2 = extraction.extract_from_pdf(PDF, "t.pdf", "k")
++    check("extract_from_pdf: unusable answer still records the billed tokens",
++          ex2.doc_status == "empty_extraction" and (ex2.tokens_in, ex2.tokens_out) == (5000, 400))
++
++    extraction.gemini_request = lambda url, payload, **kw: None
++    ex3 = extraction.extract_from_pdf(PDF, "t.pdf", "k")
++    check("extract_from_pdf: no response -> zero tokens",
++          ex3.doc_status == "empty_extraction" and (ex3.tokens_in, ex3.tokens_out) == (0, 0))
++finally:
++    extraction.gemini_request = _orig
++
++# --- VisionStats -------------------------------------------------------------
++vs = figures.VisionStats()
++vs.record_usage(FakeResp(gemini_json("{}", {"promptTokenCount": 700, "candidatesTokenCount": 50})))
++vs.record_usage(None)
++vs.record_usage(FakeResp(gemini_json("{}", {"promptTokenCount": 300, "candidatesTokenCount": 20,
++                                            "thoughtsTokenCount": 30})))
++check("VisionStats.record_usage sums calls, ignores None", (vs.tokens_in, vs.tokens_out) == (1000, 100))
++vs2 = figures.VisionStats(tokens_in=1, tokens_out=2)
++vs2.add(vs)
++check("VisionStats.add carries tokens", (vs2.tokens_in, vs2.tokens_out) == (1001, 102))
++
++# --- PdfResult fields exist with zero defaults --------------------------------
++import batch_ingest  # noqa: E402
++r = batch_ingest.PdfResult(pdf="x", elapsed_s=0, materials=0, extracted=0, inserted=0,
++                           flagged=0, duplicates=0, material_classes=[])
++check("PdfResult has tokens_in/tokens_out defaulting to 0", (r.tokens_in, r.tokens_out) == (0, 0))
++check("summarize reports token totals",
++      batch_ingest.summarize([r])["tokens"] == {"tokens_in": 0, "tokens_out": 0})
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+-- 
+2.43.0
+
+
+From 830111fba6f516bcb879bf622b91e0c0b385e7d4 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:31:24 -0400
+Subject: [PATCH 5/8] agent_runs instrumentation, stall detector, figure
+ linking in the cycle
+
+Counters (agdb._RUNS_EXTRA_COLS, idempotent ALTERs at boot): the funnel now
+starts before the download gate -- relevance_rejected (candidates below the
+relevance gate; 'candidates' keeps its campaign meaning of relevant ones),
+url_seen_skipped (the skipped_url metric node_harvest already computed but
+finish_run dropped), download_failed -- plus tokens_in / tokens_out summed
+from PdfResult, rows_linked, a per-source jsonb (candidates / relevant /
+errors per lane, keyed by lane name), and heartbeat_at, touched by every
+agent event.
+
+Stall detector (scheduler.run_cycle_guarded): a cycle whose last event is
+older than CYCLE_STALL_MINUTES (default 15) is abandoned with the stall
+written into its timeout verdict, instead of waiting for the 60-minute
+budget; a slow but reporting cycle is bound only by the hard budget, which
+is what lets the per-cycle PDF cap grow. sweep_stale_runs measures age from
+the last heartbeat.
+
+Figure linking wired into node_ingest: config knob link_figures (default on,
+Run Control toggle), LinkOptions(embed_images=True, upload_s3=False) so the
+shared Space shows the plot behind an agent row without S3, rows_linked in
+metrics and events. The figure stages are gated on
+pg_mirror.figures_ready_problems (table + image_bytes + v2 index, v1 gone)
+instead of table existence, and degrade with a warn event that names the
+remedy.
+
+Runs & Logs shows the new counters and a cost column derived at read time
+from tokens x list price (AGENT_PRICE_IN_PER_M / AGENT_PRICE_OUT_PER_M).
+
+Tests: test_counters_e2e.py (27 checks: counters, per-source json, heartbeat,
+link with embedded PNG on a synthetic PDF, readiness gate, stall abandon vs
+slow-but-alive cycle, heartbeat-aware sweep) and test_pages_smoke.py
+(AppTest over app.py + 6 pages). All earlier suites unchanged and green.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ agent/agdb.py             |  70 +++++++-
+ agent/config.py           |  21 +++
+ agent/orchestrator.py     |  89 ++++++++--
+ agent/scheduler.py        |  77 +++++++--
+ page_files/Logs.py        |  40 ++++-
+ page_files/Run_Control.py |   8 +
+ test_counters_e2e.py      | 339 ++++++++++++++++++++++++++++++++++++++
+ test_pages_smoke.py       |  64 +++++++
+ test_review_queue_page.py |  13 +-
+ 9 files changed, 678 insertions(+), 43 deletions(-)
+ create mode 100644 test_counters_e2e.py
+ create mode 100644 test_pages_smoke.py
+
+diff --git a/agent/agdb.py b/agent/agdb.py
+index 6ca9de6..20f67f3 100644
+--- a/agent/agdb.py
++++ b/agent/agdb.py
+@@ -96,8 +96,29 @@ _RUNS_EXTRA_COLS = (
+     ("figures_mined", "integer DEFAULT 0"),
+     ("figure_rows", "integer DEFAULT 0"),
+     ("vision_calls", "integer DEFAULT 0"),
++    # 22 Sep 2026: the funnel before the download gate, cost, links, per-source
++    # detail and liveness (see the paper's S5.4 "pending measures").
++    ("relevance_rejected", "integer DEFAULT 0"),   # candidates below the relevance gate
++    ("url_seen_skipped", "integer DEFAULT 0"),     # fresh-by-DOI but every URL already final
++    ("download_failed", "integer DEFAULT 0"),      # download attempted, nothing saved
++    ("tokens_in", "bigint DEFAULT 0"),             # Gemini usage, text + vision calls
++    ("tokens_out", "bigint DEFAULT 0"),            # (output incl. thinking tokens)
++    ("rows_linked", "integer DEFAULT 0"),          # text rows that got a figure link
++    ("sources", "jsonb"),                          # {source: {candidates, errors, ...}}
++    ("heartbeat_at", "timestamptz"),               # last sign of progress (events)
+ )
+ 
++# Integer counters persisted by finish_run, in column order. Metric keys equal
++# the column names except where a key predates the column (skipped_url).
++_RUN_COUNTER_COLS = (
++    "queries_used", "candidates", "skipped_doi", "downloaded",
++    "pdfs_ingested", "rows_inserted", "rows_flagged", "duplicates", "errors",
++    "figures_found", "figures_mined", "figure_rows", "vision_calls",
++    "relevance_rejected", "url_seen_skipped", "download_failed",
++    "tokens_in", "tokens_out", "rows_linked",
++)
++_METRIC_ALIASES = {"url_seen_skipped": ("url_seen_skipped", "skipped_url")}
++
+ 
+ def ensure_agent_schema(conn) -> None:
+     with conn.cursor() as cur:
+@@ -161,9 +182,33 @@ def log_event(conn, message: str, level: str = "info",
+             "INSERT INTO agent_events (run_id, level, node, message) VALUES (%s, %s, %s, %s)",
+             (run_id, level, node, message[:4000]),
+         )
++        if run_id is not None:
++            # Every node reports progress through events, so an event IS a
++            # heartbeat: the watchdog reads heartbeat_at to tell a cycle that
++            # is slowly productive from one that is stuck in a network call.
++            cur.execute(
++                "UPDATE agent_runs SET heartbeat_at = now() "
++                "WHERE id = %s AND status = 'running'", (run_id,))
++    conn.commit()
++
++
++def heartbeat(conn, run_id: int) -> None:
++    """Explicit liveness tick for long stretches without an event."""
++    with conn.cursor() as cur:
++        cur.execute("UPDATE agent_runs SET heartbeat_at = now() "
++                    "WHERE id = %s AND status = 'running'", (run_id,))
+     conn.commit()
+ 
+ 
++def last_heartbeat(conn, run_id: int):
++    """(started_at, heartbeat_at) of a run, or (None, None) if unknown."""
++    with conn.cursor() as cur:
++        cur.execute("SELECT started_at, heartbeat_at FROM agent_runs WHERE id = %s",
++                    (run_id,))
++        row = cur.fetchone()
++    return (row[0], row[1]) if row else (None, None)
++
++
+ def start_run(conn, trigger: str) -> int:
+     with conn.cursor() as cur:
+         cur.execute(
+@@ -179,15 +224,26 @@ def finish_run(conn, run_id: int, status: str, metrics: dict, report: dict) -> N
+     """Close a run. Only a still-'running' row is updated: a run the watchdog
+     already marked 'timeout' keeps that verdict even if the abandoned thread
+     eventually finishes and calls this."""
+-    cols = ("queries_used", "candidates", "skipped_doi", "downloaded",
+-            "pdfs_ingested", "rows_inserted", "rows_flagged", "duplicates", "errors",
+-            "figures_found", "figures_mined", "figure_rows", "vision_calls")
++    cols = _RUN_COUNTER_COLS
+     sets = ", ".join(f"{c} = %s" for c in cols)
++
++    def _val(c: str) -> int:
++        for key in _METRIC_ALIASES.get(c, (c,)):
++            if key in metrics:
++                try:
++                    return int(metrics.get(key) or 0)
++                except (TypeError, ValueError):
++                    return 0
++        return 0
++
++    sources = metrics.get("sources")
+     with conn.cursor() as cur:
+         cur.execute(
+-            f"UPDATE agent_runs SET finished_at = now(), status = %s, {sets}, report = %s "
++            f"UPDATE agent_runs SET finished_at = now(), status = %s, {sets}, "
++            f"sources = %s::jsonb, report = %s "
+             f"WHERE id = %s AND status = 'running'",
+-            (status, *[int(metrics.get(c, 0)) for c in cols],
++            (status, *[_val(c) for c in cols],
++             json.dumps(sources) if sources else None,
+              json.dumps(report)[:100_000], run_id),
+         )
+     conn.commit()
+@@ -357,11 +413,13 @@ def sweep_stale_runs(conn, force: bool = False) -> int:
+     """
+     from agent import config as C
+     threshold = 0 if force else C.CYCLE_STALE_MINUTES
++    # Age is measured from the last heartbeat, not the start: a long but
++    # productive cycle keeps ticking and is never swept while it runs.
+     with conn.cursor() as cur:
+         cur.execute(
+             "UPDATE agent_runs SET status = 'stale', finished_at = now() "
+             "WHERE status = 'running' "
+-            "  AND started_at < now() - make_interval(mins => %s) "
++            "  AND COALESCE(heartbeat_at, started_at) < now() - make_interval(mins => %s) "
+             "RETURNING id",
+             (threshold,),
+         )
+diff --git a/agent/config.py b/agent/config.py
+index 1bed6ba..4578de6 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -66,6 +66,10 @@ DEFAULTS = {
+     "figures_enabled": _b("AGENT_FIGURES", True),
+     "figure_mining": _b("AGENT_FIGURE_MINING", True),   # False = harvest+classify only
+     "max_figures_per_pdf": _i("AGENT_MAX_FIGURES", 12),
++    # Figure citation linking (figure_links.py): a text row that cites
++    # "Fig. 3" gets figure_id/figure_ref/score/signals + the PNG embedded in
++    # its image column. Local PyMuPDF work, no model call, status untouched.
++    "link_figures": _b("AGENT_LINK_FIGURES", True),
+ }
+ 
+ STATE_KEYS = list(DEFAULTS)
+@@ -85,6 +89,23 @@ CYCLE_STALE_MINUTES = 90             # a 'running' flag older than this is consi
+ # Productive cycles take 1-40 min in practice; keep this below
+ # CYCLE_STALE_MINUTES so the lock is released by us, not by staleness.
+ CYCLE_TIMEOUT_MINUTES = _f("AGENT_CYCLE_TIMEOUT_MINUTES", 60.0)
++# Stall detection: a cycle whose last heartbeat (any agent event) is older
++# than this is abandoned before the hard budget above. Agent nodes emit an
++# event per round and per PDF, so silence this long means a hung network
++# call (the OpenAlex 429 stalls of Sep 2026 were 3 x 300 s of sleep per
++# query). 0 disables; the hard budget still applies.
++CYCLE_STALL_MINUTES = _f("AGENT_CYCLE_STALL_MINUTES", 15.0)
++
++# Display-only price table for the cost column (USD per million tokens).
++# Gemini 2.5 Flash list price at the time of writing; override via env when
++# it changes. Tokens are what is stored; dollars are derived at read time.
++PRICE_IN_PER_M = _f("AGENT_PRICE_IN_PER_M", 0.30)
++PRICE_OUT_PER_M = _f("AGENT_PRICE_OUT_PER_M", 2.50)
++
++
++def cost_usd(tokens_in: int, tokens_out: int) -> float:
++    return (float(tokens_in or 0) * PRICE_IN_PER_M
++            + float(tokens_out or 0) * PRICE_OUT_PER_M) / 1e6
+ 
+ # Keep-alive: the container requests its own public URL every N minutes so
+ # the hosting platform never sees the Space idle (free Spaces sleep after 48 h
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index 0402932..aabf933 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -80,32 +80,49 @@ def node_plan(state: AgentState) -> AgentState:
+     return state
+ 
+ 
++def _source_stats(state: AgentState, name: str) -> dict:
++    """Per-source counters for this cycle (persisted as agent_runs.sources)."""
++    sources = state["metrics"].setdefault("sources", {})
++    return sources.setdefault(name, {"candidates": 0, "relevant": 0, "errors": 0})
++
++
+ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+     cfg = state["cfg"]
++    m = state["metrics"]
+     per_query = int(cfg["max_per_query"])
+     min_score = int(cfg.get("min_relevance_score", pdf_crawler.MIN_SCORE))
+     candidates: list = []
++    rejected = 0
+     for _qid, query in queries:
+-        searchers: list[Callable] = []
++        # (lane name, searcher): the name keys agent_runs.sources, so it must
++        # not depend on the function object (tests swap the searchers in).
++        searchers: list[tuple[str, Callable]] = []
+         if cfg.get("use_openalex", True):
+-            searchers.append(pdf_crawler.search_openalex)
++            searchers.append(("openalex", pdf_crawler.search_openalex))
+         if cfg.get("use_arxiv", True):
+-            searchers.append(pdf_crawler.search_arxiv)
++            searchers.append(("arxiv", pdf_crawler.search_arxiv))
+         if cfg.get("use_semantic_scholar", False):
+-            searchers.append(pdf_crawler.search_semantic_scholar)
+-        for search in searchers:
++            searchers.append(("semantic_scholar", pdf_crawler.search_semantic_scholar))
++        for src, search in searchers:
++            stats = _source_stats(state, src)
+             try:
+                 for cand in search(query, per_query):
++                    stats["candidates"] += 1
+                     score = pdf_crawler.relevance_score(
+                         f"{cand.title} {cand.abstract}")
+                     if score < min_score:
++                        rejected += 1
+                         continue
++                    stats["relevant"] += 1
+                     candidates.append(cand)
+             except Exception as exc:  # network / API failure → log, move on
++                stats["errors"] += 1
+                 agdb.log_event(conn, f"{search.__name__}({query!r}) failed: {exc}",
+                                level="warn", node="discover", run_id=state["run_id"])
++    m["relevance_rejected"] = m.get("relevance_rejected", 0) + rejected
+     agdb.log_event(conn, f"round {rnd}: {len(candidates)} relevant candidates "
+-                         f"discovered from {len(queries)} queries",
++                         f"discovered from {len(queries)} queries "
++                         f"({rejected} below the relevance gate)",
+                    node="discover", run_id=state["run_id"])
+     return candidates
+ 
+@@ -166,6 +183,8 @@ def _download_round(conn, state: AgentState, fresh: list, crawler_state,
+         agdb.log_event(conn, f"downloaded [{rec['source']}] {rec['filename']} "
+                              f"(doi={rec.get('doi') or '—'})",
+                        node="download", run_id=state["run_id"])
++    m = state["metrics"]
++    m["download_failed"] = m.get("download_failed", 0) + url_failed
+     agdb.log_event(conn,
+                    f"round {rnd} download: {len(downloads) - saved_before} saved, "
+                    f"{url_final} skipped (URL already final), {url_failed} "
+@@ -208,6 +227,7 @@ def node_harvest(state: AgentState) -> AgentState:
+     C.ensure_dirs()
+     m = state["metrics"]
+     m["candidates"] = m["skipped_doi"] = m["skipped_url"] = 0
++    m["relevance_rejected"] = m["download_failed"] = 0
+     downloads: list[dict] = []
+     seen_keys: set[str] = set()
+     queries = list(state["queries"])
+@@ -264,6 +284,9 @@ def node_ingest(state: AgentState) -> AgentState:
+     m.setdefault("figures_mined", 0)
+     m.setdefault("figure_rows", 0)
+     m.setdefault("vision_calls", 0)
++    m.setdefault("tokens_in", 0)
++    m.setdefault("tokens_out", 0)
++    m.setdefault("rows_linked", 0)
+     results = []
+     if not state["downloads"]:
+         state["report"] = {"pdf_results": []}
+@@ -287,20 +310,38 @@ def node_ingest(state: AgentState) -> AgentState:
+             mine=bool(cfg.get("figure_mining", True)),
+         )
+ 
++    # Figure citation linking (figure_links.py): text rows get the figure
++    # they cite, with the PNG embedded so the shared Space can show it
++    # without an S3 bucket. Local work, no model call, status untouched.
++    link_opts = None
++    if bool(cfg.get("link_figures", True)):
++        link_opts = batch_ingest.LinkOptions(out_dir=C.FIGURES_DIR,
++                                             embed_images=True, upload_s3=False)
++
+     pg = pg_mirror.connect_from_env()
+     meta_conn = agdb.connect()
+     try:
+         pg_mirror.check_schema(pg)   # refuse to write to an unmigrated schema
+-        if figure_opts is not None and not pg_mirror.figures_table_exists(pg):
+-            # ensure_figures_table normally ran at boot; a DB re-point or a
+-            # failed boot migration must degrade the stage, not crash cycles.
+-            try:
+-                pg_mirror.ensure_figures_table(pg)
+-            except Exception as exc:
+-                figure_opts = None
++        if figure_opts is not None or link_opts is not None:
++            # The full readiness check (figures table with image_bytes, v2
++            # dedup index present, v1 absent), not just table existence: on
++            # a DB with only the table, a figure row can hit a v1
++            # UniqueViolation. ensure_figures_table normally ran at boot; a
++            # DB re-point or a failed boot migration must degrade the
++            # figure stages, not crash cycles.
++            problems = pg_mirror.figures_ready_problems(pg)
++            if problems and "figures table is missing" in problems:
++                try:
++                    pg_mirror.ensure_figures_table(pg)
++                    problems = pg_mirror.figures_ready_problems(pg)
++                except Exception as exc:
++                    problems = problems + [f"could not create figures table ({exc})"]
++            if problems:
++                figure_opts = link_opts = None
+                 agdb.log_event(meta_conn,
+-                               f"figure stage disabled this cycle: figures table "
+-                               f"missing and could not be created ({exc})",
++                               "figure stages (mining, linking) disabled this cycle: "
++                               + "; ".join(problems)
++                               + " -- run `python pg_migrate.py --apply`",
+                                level="warn", node="ingest", run_id=state["run_id"])
+         query_rows: dict[str, int] = {}
+         for rec in state["downloads"]:
+@@ -308,7 +349,8 @@ def node_ingest(state: AgentState) -> AgentState:
+             try:
+                 result = batch_ingest.process_pdf(pdf_path, pg, C.GEMINI_API_KEY,
+                                                   db=pg_mirror,
+-                                                  figure_opts=figure_opts)
++                                                  figure_opts=figure_opts,
++                                                  link_opts=link_opts)
+             except Exception as exc:
+                 m["errors"] += 1
+                 agdb.update_ingest_status(meta_conn, rec["filename"], f"error")
+@@ -317,6 +359,9 @@ def node_ingest(state: AgentState) -> AgentState:
+                                level="error", node="ingest", run_id=state["run_id"])
+                 continue
+             results.append(result)
++            m["tokens_in"] += int(getattr(result, "tokens_in", 0) or 0)
++            m["tokens_out"] += int(getattr(result, "tokens_out", 0) or 0)
++            m["rows_linked"] += int(getattr(result, "rows_linked", 0) or 0)
+             if result.error:
+                 agdb.update_ingest_status(meta_conn, rec["filename"], result.error)
+                 agdb.log_event(meta_conn, f"{rec['filename']}: {result.error}",
+@@ -338,6 +383,13 @@ def node_ingest(state: AgentState) -> AgentState:
+                            f"{rec['filename']}: {result.materials} materials, "
+                            f"{result.inserted} rows inserted ({result.flagged} flagged)",
+                            node="ingest", run_id=state["run_id"])
++            if link_opts is not None and (result.rows_linked or result.link_error):
++                agdb.log_event(meta_conn,
++                               f"{rec['filename']}: figure links — {result.rows_linked} "
++                               f"rows linked to a cited figure"
++                               + (f"; {result.link_error}" if result.link_error else ""),
++                               level="warn" if result.link_error else "info",
++                               node="ingest", run_id=state["run_id"])
+             if figure_opts is not None and (result.figures_found or result.figure_error):
+                 agdb.log_event(meta_conn,
+                                f"{rec['filename']}: figures — {result.figures_found} "
+@@ -398,7 +450,10 @@ def node_report(state: AgentState) -> AgentState:
+                        f"({m.get('rows_flagged', 0)} flagged) from "
+                        f"{m.get('pdfs_ingested', 0)} PDFs; figures: "
+                        f"{m.get('figures_found', 0)} harvested, "
+-                       f"{m.get('figure_rows', 0)} estimate rows",
++                       f"{m.get('figure_rows', 0)} estimate rows, "
++                       f"{m.get('rows_linked', 0)} rows linked; "
++                       f"tokens {m.get('tokens_in', 0)} in / {m.get('tokens_out', 0)} out "
++                       f"(~${C.cost_usd(m.get('tokens_in', 0), m.get('tokens_out', 0)):.4f})",
+                        node="report", run_id=state["run_id"])
+     finally:
+         conn.close()
+diff --git a/agent/scheduler.py b/agent/scheduler.py
+index b72f069..0a3cda5 100644
+--- a/agent/scheduler.py
++++ b/agent/scheduler.py
+@@ -15,6 +15,7 @@ from __future__ import annotations
+ import logging
+ import threading
+ import time
++from datetime import datetime, timezone
+ 
+ from apscheduler.schedulers.background import BackgroundScheduler
+ 
+@@ -28,12 +29,14 @@ JOB_ID = "agent-cycle"
+ _cycle_seq = 0
+ 
+ 
+-def _abandon(thread: threading.Thread, trigger: str, minutes: float) -> None:
++def _abandon(thread: threading.Thread, trigger: str, minutes: float,
++             reason: str = "") -> None:
+     """Mark the cycle owned by `thread` as timed out and free its lock."""
+     info = orchestrator.CURRENT.get(thread.ident) or {}
+     run_id = info.get("run_id")
+     note = (f"cycle thread {thread.name} still running after {minutes:.0f} min; "
+-            f"abandoned by the watchdog (trigger={trigger})")
++            f"abandoned by the watchdog (trigger={trigger})"
++            + (f": {reason}" if reason else ""))
+     log.error(note)
+     try:
+         conn = agdb.connect()
+@@ -50,17 +53,52 @@ def _abandon(thread: threading.Thread, trigger: str, minutes: float) -> None:
+         log.exception("watchdog could not record the timeout")
+ 
+ 
+-def run_cycle_guarded(trigger: str = "schedule",
+-                      timeout_minutes: float | None = None) -> dict:
+-    """Run one cycle in a worker thread with a hard wall-clock budget.
++def _stalled_for(thread: threading.Thread) -> float | None:
++    """Minutes since the cycle on `thread` last showed progress (its latest
++    agent event, recorded as agent_runs.heartbeat_at; the start time before
++    the first event). None when the run is not known yet or the DB cannot be
++    read -- the watchdog then falls back to the hard budget alone."""
++    info = orchestrator.CURRENT.get(thread.ident) or {}
++    run_id = info.get("run_id")
++    if run_id is None:
++        return None
++    try:
++        conn = agdb.connect()
++        try:
++            started, beat = agdb.last_heartbeat(conn, run_id)
++        finally:
++            conn.close()
++    except Exception:
++        return None
++    last = beat or started
++    if last is None:
++        return None
++    now = datetime.now(timezone.utc)
++    if last.tzinfo is None:
++        last = last.replace(tzinfo=timezone.utc)
++    return (now - last).total_seconds() / 60.0
+ 
+-    Returns the cycle's metrics, or {"timeout": minutes} if it was abandoned.
+-    The abandoned thread is a daemon: it is not killed (Python cannot), but it
+-    can no longer hold the lock, overwrite its run's verdict, or block the
+-    scheduler; it dies with its socket timeout or with the process.
++
++def run_cycle_guarded(trigger: str = "schedule",
++                      timeout_minutes: float | None = None,
++                      stall_minutes: float | None = None,
++                      poll_seconds: float = 30.0) -> dict:
++    """Run one cycle in a worker thread with a hard wall-clock budget and a
++    stall detector.
++
++    The cycle is abandoned when it exceeds ``timeout_minutes`` (the hard
++    budget, whatever it is doing) or when its last heartbeat -- any agent
++    event -- is older than ``stall_minutes`` (a cycle stuck in a network
++    call). A slowly productive cycle keeps emitting events and is only bound
++    by the hard budget. Returns the cycle's metrics, or {"timeout": minutes}
++    if it was abandoned. The abandoned thread is a daemon: it is not killed
++    (Python cannot), but it can no longer hold the lock, overwrite its run's
++    verdict, or block the scheduler; it dies with its socket timeout or with
++    the process.
+     """
+     global _cycle_seq
+     minutes = C.CYCLE_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes
++    stall = C.CYCLE_STALL_MINUTES if stall_minutes is None else stall_minutes
+     result: dict = {}
+     _cycle_seq += 1
+ 
+@@ -72,10 +110,27 @@ def run_cycle_guarded(trigger: str = "schedule",
+             result["error"] = True
+ 
+     t = threading.Thread(target=target, name=f"agent-cycle-{_cycle_seq}", daemon=True)
++    started = time.time()
+     t.start()
+-    t.join(timeout=max(1.0, minutes * 60.0) if minutes and minutes > 0 else None)
++    budget = max(1.0, minutes * 60.0) if minutes and minutes > 0 else None
++    step = max(0.05, float(poll_seconds))
++    while True:
++        remaining = None if budget is None else budget - (time.time() - started)
++        if remaining is not None and remaining <= 0:
++            break
++        t.join(timeout=step if remaining is None else min(step, remaining))
++        if not t.is_alive():
++            return result.get("metrics") or {}
++        if stall and stall > 0:
++            idle = _stalled_for(t)
++            if idle is not None and idle >= stall:
++                elapsed_min = (time.time() - started) / 60.0
++                _abandon(t, trigger, elapsed_min,
++                         reason=f"no progress event for {idle:.1f} min "
++                                f"(stall limit {stall:g} min)")
++                return {"timeout": elapsed_min, "stalled": idle}
+     if t.is_alive():
+-        _abandon(t, trigger, minutes)
++        _abandon(t, trigger, minutes, reason="hard budget exhausted")
+         return {"timeout": minutes}
+     return result.get("metrics") or {}
+ 
+diff --git a/page_files/Logs.py b/page_files/Logs.py
+index 2a49231..f519db1 100644
+--- a/page_files/Logs.py
++++ b/page_files/Logs.py
+@@ -5,7 +5,7 @@ import re
+ import pandas as pd
+ import streamlit as st
+ 
+-from agent import agdb
++from agent import agdb, config as C
+ from agent import ui_theme as T
+ from agent.ui_common import status_banner, df_or_empty
+ 
+@@ -131,9 +131,11 @@ def _history_block() -> pd.DataFrame:
+ 
+     runs = df_or_empty(
+         "SELECT id, started_at, finished_at, trigger, status, queries_used, "
+-        "candidates, skipped_doi, downloaded, pdfs_ingested, rows_inserted, "
++        "candidates, relevance_rejected, skipped_doi, url_seen_skipped, "
++        "download_failed, downloaded, pdfs_ingested, rows_inserted, "
+         "rows_flagged, duplicates, errors, figures_found, figures_mined, "
+-        "figure_rows, vision_calls, report "
++        "figure_rows, vision_calls, rows_linked, tokens_in, tokens_out, "
++        "heartbeat_at, report "
+         "FROM agent_runs ORDER BY id DESC LIMIT 50")
+ 
+     pills = [T.pill_html("running", "cycle running") if lock
+@@ -175,19 +177,24 @@ def _history_block() -> pd.DataFrame:
+             T.card_title("Cycle history", "last 50 cycles · newest first",
+                          right_html=_inline_chips(chips))
+ 
+-            disp = runs.drop(columns=["report"]).copy()
++            disp = runs.drop(columns=["report", "heartbeat_at"]).copy()
+             disp.insert(3, "duration", [
+                 _duration_text(s, f, stt) for s, f, stt in
+                 zip(disp["started_at"], disp["finished_at"], disp["status"])])
+             for c in ("started_at", "finished_at"):
+                 # proper datetime dtype so a NULL renders empty (not "None")
+                 disp[c] = pd.to_datetime(disp[c], utc=True, errors="coerce")
+-            for c in ("id", "queries_used", "candidates", "skipped_doi", "downloaded",
++            for c in ("id", "queries_used", "candidates", "relevance_rejected",
++                      "skipped_doi", "url_seen_skipped", "download_failed", "downloaded",
+                       "pdfs_ingested", "rows_inserted", "rows_flagged", "duplicates",
+                       "errors", "figures_found", "figures_mined", "figure_rows",
+-                      "vision_calls"):
++                      "vision_calls", "rows_linked", "tokens_in", "tokens_out"):
+                 if c in disp.columns:
+                     disp[c] = _to_int64(disp[c])
++            # Dollars are derived from the stored tokens at the configured price.
++            disp["cost_usd"] = [
++                C.cost_usd(i, o) if (pd.notna(i) and pd.notna(o)) else None
++                for i, o in zip(disp["tokens_in"], disp["tokens_out"])]
+             disp["trigger"] = disp["trigger"].map(_s)
+             disp["status"] = disp["status"].map(_s)
+ 
+@@ -232,6 +239,27 @@ def _history_block() -> pd.DataFrame:
+                     "vision_calls": st.column_config.NumberColumn(
+                         "Vision calls", format="localized",
+                         help="Gemini vision calls spent on figures (classify + mining)"),
++                    "relevance_rejected": st.column_config.NumberColumn(
++                        "Off-topic", format="localized",
++                        help="Discovered candidates below the relevance gate (not counted in Candidates)"),
++                    "url_seen_skipped": st.column_config.NumberColumn(
++                        "URL seen", format="localized",
++                        help="Fresh by DOI, but every URL was already final in the crawler state"),
++                    "download_failed": st.column_config.NumberColumn(
++                        "DL failed", format="localized",
++                        help="Download attempted and nothing saved (403, junk, timeout)"),
++                    "rows_linked": st.column_config.NumberColumn(
++                        "Linked", format="localized",
++                        help="Text rows linked to the figure their evidence cites"),
++                    "tokens_in": st.column_config.NumberColumn(
++                        "Tokens in", format="localized", help="Gemini input tokens (text + vision)"),
++                    "tokens_out": st.column_config.NumberColumn(
++                        "Tokens out", format="localized",
++                        help="Gemini output tokens incl. thinking (text + vision)"),
++                    "cost_usd": st.column_config.NumberColumn(
++                        "Cost", format="$%.4f",
++                        help=f"Derived: tokens x list price (${C.PRICE_IN_PER_M:g} / "
++                             f"${C.PRICE_OUT_PER_M:g} per M in/out; AGENT_PRICE_*_PER_M)"),
+                 },
+                 hide_index=True, width='stretch',
+                 height=min(35 * 11 + 3, 35 * (len(disp) + 1) + 3))
+diff --git a/page_files/Run_Control.py b/page_files/Run_Control.py
+index 1a3d905..cf59cca 100644
+--- a/page_files/Run_Control.py
++++ b/page_files/Run_Control.py
+@@ -169,6 +169,13 @@ with st.container(border=True):
+                "graph is an estimate — figure rows land as status "
+                "'figure_estimate' and only a human promote in the Review Queue "
+                "can publish them.")
++    link_on = st.toggle("Link text rows to the figures they cite",
++                        value=bool(cfg.get("link_figures", True)),
++                        disabled=not admin, key="rc_link_figures",
++                        help="figure_links.py: a row whose evidence says 'see Fig. 3' "
++                             "gets that figure's id, the citation, a tier score, and "
++                             "the PNG embedded in its image column. Local work, no "
++                             "model call; the row's value and status are untouched.")
+ 
+ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+     if admin and st.button("💾 Save settings", type="primary", key="rc_save"):
+@@ -182,6 +189,7 @@ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                 "use_semantic_scholar": use_s2, "expand_queries": expand,
+                 "figures_enabled": figures_on, "figure_mining": figure_mine,
+                 "max_figures_per_pdf": int(max_figs),
++                "link_figures": link_on,
+             })
+         finally:
+             conn.close()
+diff --git a/test_counters_e2e.py b/test_counters_e2e.py
+new file mode 100644
+index 0000000..9d953ea
+--- /dev/null
++++ b/test_counters_e2e.py
+@@ -0,0 +1,339 @@
++"""E2E for the 22 Sep instrumentation, against a local Postgres.
++
++Covers, with network discovery + Gemini stubbed and everything else real:
++  * agent_runs counters that start the funnel before the download gate
++    (relevance_rejected, download_failed, url_seen_skipped), Gemini tokens,
++    rows_linked, the per-source jsonb, heartbeat_at
++  * figure citation linking wired into node_ingest (a text row whose quote
++    cites "Figure 1" gets figure_id/figure_ref + the embedded PNG) and the
++    figures_ready_problems gate degrading both figure stages with a warn
++  * the stall detector: a cycle that stops emitting events is abandoned
++    long before the hard budget; one that keeps reporting progress is not
++  * sweep_stale_runs measuring age from the last heartbeat
++"""
++import os
++import sys
++import threading
++import time
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++
++import fitz  # noqa: E402
++
++import batch_ingest  # noqa: E402
++import extraction  # noqa: E402
++import pdf_crawler  # noqa: E402
++import pg_mirror  # noqa: E402
++from agent import agdb, config as C, orchestrator, scheduler  # noqa: E402
++
++C.GEMINI_API_KEY = "test-key-not-used"
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++# --- a PDF whose page-1 quote cites a raster Figure 1 on page 2 --------------
++QUOTE = "Average tensile strength (608 MPa) of the PPS composite, see Figure 1."
++
++
++def make_pdf() -> bytes:
++    doc = fitz.open()
++    pm = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 600, 400), False)
++    pm.clear_with(255)
++    for i in range(400):
++        pm.set_pixel(min(599, int(i * 1.4)), 399 - i, (200, 40, 40))
++    plot_png = pm.tobytes("png")
++    p1 = doc.new_page()
++    p1.insert_text((72, 72), "PPS carbon fibre composite datasheet", fontsize=11)
++    p1.insert_text((72, 100), QUOTE, fontsize=9)
++    p2 = doc.new_page()
++    p2.insert_image(fitz.Rect(72, 80, 472, 346), stream=plot_png)
++    p2.insert_text((72, 370), "Figure 1. Tensile strength of the PPS composite", fontsize=10)
++    data = doc.tobytes()
++    doc.close()
++    return data
++
++
++PDF = make_pdf()
++SEEN_URL = "https://example.org/already_final.pdf"
++
++
++def fake_search_openalex(query, limit):
++    # 1 relevant, 2 below the relevance gate
++    yield pdf_crawler.Candidate(
++        title="Tensile behavior of carbon fiber PPS thermoplastic composite laminates",
++        pdf_url="https://example.org/pps_cf.pdf", source="openalex", query=query,
++        doi="10.9999/aim.counters.0001", year="2026",
++        abstract="thermoplastic composite tensile strength carbon fiber PPS")
++    yield pdf_crawler.Candidate(title="Annual report of the bird society",
++                                pdf_url="https://example.org/birds.pdf", source="openalex",
++                                query=query, doi="10.9999/birds", abstract="birds nests eggs")
++    yield pdf_crawler.Candidate(title="Municipal water pricing 2025",
++                                pdf_url="https://example.org/water.pdf", source="openalex",
++                                query=query, doi="10.9999/water", abstract="tariffs households")
++
++
++def fake_search_arxiv(query, limit):
++    # relevant, but its download will fail (403 from the fake)
++    yield pdf_crawler.Candidate(
++        title="Fatigue of glass fiber PA66 thermoplastic composite",
++        pdf_url="https://example.org/forbidden.pdf", source="arxiv", query=query,
++        doi="10.9999/aim.counters.0002", year="2026",
++        abstract="thermoplastic composite fatigue glass fiber polyamide")
++    # DOI-less candidate whose only URL is already final in the crawler state
++    yield pdf_crawler.Candidate(
++        title="Thermoplastic composite tensile modulus datasheet PEEK carbon",
++        pdf_url=SEEN_URL, source="arxiv", query=query, doi="", year="2026",
++        abstract="thermoplastic composite tensile modulus carbon fiber PEEK")
++
++
++def fake_download(cand, pdf_dir, state):
++    import hashlib
++    if cand.pdf_url in state.seen_urls:
++        return None
++    if "forbidden" in cand.pdf_url:
++        raise RuntimeError("HTTP 403 (scripted client refused)")
++    state.seen_urls.add(cand.pdf_url)
++    sha = hashlib.sha256(PDF).hexdigest()
++    if sha in state.seen_hashes:
++        return None
++    state.seen_hashes.add(sha)
++    fname = f"{cand.source}_{pdf_crawler.slugify(cand.title)}_{sha[:8]}.pdf"
++    (pdf_dir / fname).write_bytes(PDF)
++    return {"filename": fname, "title": cand.title, "doi": cand.doi,
++            "url": cand.pdf_url, "year": cand.year, "source": cand.source,
++            "sha256": sha, "query": cand.query, "bytes": len(PDF)}
++
++
++def fake_extract(pdf_bytes, filename, api_key):
++    mat = extraction.Material(
++        material_name="Polyphenylene sulfide carbon fibre composite",
++        material_abbreviation="PPS-CF", material_class="Composite",
++        matrix="PPS", fiber="Carbon", fiber_volume_fraction="",
++        properties=[extraction.Property(
++            section="Mechanical", property_name="Tensile Strength",
++            value_raw="608", value_num=608.0, unit="MPa", test_condition="",
++            source_quote=QUOTE, page=1)])
++    return extraction.Extraction(materials=[mat], doc_status="ok",
++                                 tokens_in=12345, tokens_out=678)
++
++
++pdf_crawler.search_openalex = fake_search_openalex
++pdf_crawler.search_arxiv = fake_search_arxiv
++pdf_crawler.download_pdf = fake_download
++batch_ingest.extract_from_pdf = fake_extract
++
++orchestrator.bootstrap()
++conn = agdb.connect()
++try:
++    # figure mining would need vision calls; keep the linking stage only
++    # one query, one round: 3 openalex + 2 arxiv candidates, deterministic counts
++    agdb.set_config(conn, {"figures_enabled": False, "link_figures": True,
++                           "use_openalex": True, "use_arxiv": True,
++                           "queries_per_cycle": 1, "max_rounds_per_cycle": 1,
++                           "min_new_pdfs_per_cycle": 1})
++    st = pdf_crawler.CrawlerState(C.WORK_DIR / "state.json")
++    agdb.load_crawler_state(conn, st)
++    st.seen_urls.add(SEEN_URL)
++    agdb.save_crawler_state(conn, st)
++finally:
++    conn.close()
++
++m1 = orchestrator.run_cycle(trigger="test")
++print("cycle 1 metrics:", {k: v for k, v in m1.items() if k != "sources"}, m1.get("sources"))
++
++conn = agdb.connect()
++try:
++    run = agdb.fetch_df(conn, "SELECT * FROM agent_runs ORDER BY id DESC LIMIT 1").iloc[0]
++    check("cycle downloaded 1, ingested 1", run["downloaded"] == 1 and run["pdfs_ingested"] == 1)
++    check("relevance_rejected = 2 (the two off-topic OpenAlex hits)", run["relevance_rejected"] == 2)
++    check("download_failed = 1 (the 403)", run["download_failed"] == 1)
++    check("url_seen_skipped = 1 (DOI-less candidate whose URL was already final)",
++          run["url_seen_skipped"] == 1)
++    check("tokens_in / tokens_out persisted from the extraction",
++          run["tokens_in"] == 12345 and run["tokens_out"] == 678)
++    check("rows_linked = 1", run["rows_linked"] == 1)
++    src = run["sources"] if isinstance(run["sources"], dict) else {}
++    check("sources jsonb has per-source candidate counts",
++          src.get("openalex", {}).get("candidates") == 3
++          and src.get("openalex", {}).get("relevant") == 1
++          and src.get("arxiv", {}).get("candidates") == 2)
++    check("heartbeat_at set and not before started_at",
++          run["heartbeat_at"] is not None and run["heartbeat_at"] >= run["started_at"])
++    # `candidates` keeps its campaign meaning (relevant candidates); the raw
++    # count is candidates + relevance_rejected = 5 here.
++    check("finish_run still records the legacy counters (candidates = relevant = 3)",
++          run["candidates"] == 3 and run["candidates"] + run["relevance_rejected"] == 5
++          and run["rows_inserted"] == 1)
++
++    with conn.cursor() as cur:
++        cur.execute('SELECT figure_id, figure_ref, figure_link_score, figure_link_signals, '
++                    'octet_length(image), status FROM "Composites_materials"')
++        rows = cur.fetchall()
++        cur.execute("SELECT count(*) FROM figures WHERE image_bytes IS NOT NULL")
++        n_figs = cur.fetchone()[0]
++    check("one text row inserted", len(rows) == 1)
++    r = rows[0] if rows else (None,) * 6
++    check("row links to the cited figure (figure_id + 'Figure 1' ref)",
++          bool(r[0]) and str(r[1]).lower().startswith("fig"))
++    check("citation-tier score (>= 0.9) and citation signal",
++          (r[2] or 0) >= 0.9 and "citation" in str(r[3]))
++    check("PNG embedded in the row's image column", (r[4] or 0) > 500)
++    check("linked figure stored in figures with its bytes", n_figs >= 1)
++    check("status untouched by linking (ok)", r[5] == "ok")
++    ev = agdb.fetch_df(conn, "SELECT message FROM agent_events WHERE run_id = %s", (int(run["id"]),))
++    msgs = "\n".join(ev["message"])
++    check("events mention links, tokens and the relevance gate",
++          "rows linked" in msgs and "tokens 12345 in" in msgs and "below the relevance gate" in msgs)
++    check("cost derived from tokens is positive", C.cost_usd(run["tokens_in"], run["tokens_out"]) > 0)
++finally:
++    conn.close()
++
++# --- gate: figures not ready -> both figure stages disabled, warn event -----
++real_problems = pg_mirror.figures_ready_problems
++pg_mirror.figures_ready_problems = lambda conn: ["figures table lacks the image_bytes column"]
++seen_link_opts = {}
++real_process = batch_ingest.process_pdf
++
++
++def spy_process(pdf_path, conn, api_key, db=None, figure_opts=None, link_opts=None):
++    seen_link_opts["link_opts"] = link_opts
++    seen_link_opts["figure_opts"] = figure_opts
++    return real_process(pdf_path, conn, api_key, db=db, figure_opts=figure_opts, link_opts=link_opts)
++
++
++batch_ingest.process_pdf = spy_process
++conn = agdb.connect()
++try:
++    # a fresh DOI so the cycle downloads again
++    with conn.cursor() as cur:
++        cur.execute("DELETE FROM agent_doi_seen")
++        cur.execute("DELETE FROM sources")
++    conn.commit()
++    st = pdf_crawler.CrawlerState(C.WORK_DIR / "state.json")
++    agdb.load_crawler_state(conn, st)
++    st.seen_urls.discard("https://example.org/pps_cf.pdf")
++    st.seen_hashes.clear()
++    agdb.save_crawler_state(conn, st)
++finally:
++    conn.close()
++m2 = orchestrator.run_cycle(trigger="test")
++pg_mirror.figures_ready_problems = real_problems
++batch_ingest.process_pdf = real_process
++conn = agdb.connect()
++try:
++    run2 = agdb.fetch_df(conn, "SELECT id, downloaded, pdfs_ingested, rows_linked FROM agent_runs "
++                               "ORDER BY id DESC LIMIT 1").iloc[0]
++    ev = agdb.fetch_df(conn, "SELECT level, message FROM agent_events WHERE run_id = %s",
++                       (int(run2["id"]),))
++    gate = ev[ev["message"].str.contains("figure stages")]
++    check("gate: cycle still ingested the PDF", run2["downloaded"] == 1 and run2["pdfs_ingested"] == 1)
++    check("gate: link_opts and figure_opts were withheld from process_pdf",
++          seen_link_opts.get("link_opts") is None and seen_link_opts.get("figure_opts") is None)
++    check("gate: warn event names the problem and the remedy",
++          len(gate) == 1 and gate.iloc[0]["level"] == "warn"
++          and "pg_migrate.py --apply" in gate.iloc[0]["message"])
++    check("gate: rows_linked = 0 for that cycle", run2["rows_linked"] == 0)
++finally:
++    conn.close()
++
++# --- stall detector -----------------------------------------------------------
++real_run_cycle = orchestrator.run_cycle
++release = threading.Event()
++late = {}
++
++
++def silent_cycle(trigger="schedule"):
++    """Starts a run, reports once, then goes quiet (a hung network call)."""
++    conn = agdb.connect()
++    try:
++        token = agdb.acquire_cycle_lock(conn)
++        run_id = agdb.start_run(conn, trigger)
++        agdb.log_event(conn, "cycle start", node="plan", run_id=run_id)
++    finally:
++        conn.close()
++    orchestrator.CURRENT[threading.get_ident()] = {"run_id": run_id, "token": token,
++                                                   "trigger": trigger, "started": time.time()}
++    late["run_id"] = run_id
++    release.wait(timeout=120)
++    orchestrator.CURRENT.pop(threading.get_ident(), None)
++    return {}
++
++
++def chatty_cycle(trigger="schedule"):
++    """Slow but alive: an event every 0.5 s for 4 s, then finishes normally."""
++    conn = agdb.connect()
++    try:
++        token = agdb.acquire_cycle_lock(conn)
++        run_id = agdb.start_run(conn, trigger)
++        orchestrator.CURRENT[threading.get_ident()] = {"run_id": run_id, "token": token,
++                                                       "trigger": trigger, "started": time.time()}
++        for i in range(8):
++            agdb.log_event(conn, f"ingesting pdf {i}", node="ingest", run_id=run_id)
++            time.sleep(0.5)
++        agdb.finish_run(conn, run_id, "ok", {"rows_inserted": 8}, {})
++        agdb.release_cycle_lock(conn, token)
++    finally:
++        conn.close()
++        orchestrator.CURRENT.pop(threading.get_ident(), None)
++    return {"rows_inserted": 8}
++
++
++try:
++    orchestrator.run_cycle = silent_cycle
++    t0 = time.time()
++    out = scheduler.run_cycle_guarded(trigger="schedule", timeout_minutes=5,
++                                      stall_minutes=2 / 60, poll_seconds=0.5)
++    elapsed = time.time() - t0
++    release.set()
++    check("stall: abandoned on silence, far inside the 5-min hard budget",
++          out.get("timeout") is not None and out.get("stalled") is not None and elapsed < 30)
++    conn = agdb.connect()
++    try:
++        row = agdb.fetch_df(conn, "SELECT status, report FROM agent_runs WHERE id = %s",
++                            (late["run_id"],)).iloc[0]
++        check("stall: run marked 'timeout' with the stall reason",
++              row["status"] == "timeout" and "no progress event" in str(row["report"]))
++        check("stall: lock released", agdb.get_state(conn, "cycle_lock") is None)
++    finally:
++        conn.close()
++
++    orchestrator.run_cycle = chatty_cycle
++    out = scheduler.run_cycle_guarded(trigger="schedule", timeout_minutes=5,
++                                      stall_minutes=2 / 60, poll_seconds=0.25)
++    check("heartbeat: a slow but reporting cycle (4 s > 2 s stall limit) is NOT abandoned",
++          out.get("rows_inserted") == 8 and "timeout" not in out)
++finally:
++    orchestrator.run_cycle = real_run_cycle
++
++# --- stale sweep measures from the heartbeat ----------------------------------
++conn = agdb.connect()
++try:
++    with conn.cursor() as cur:
++        cur.execute("INSERT INTO agent_runs (trigger, status, started_at, heartbeat_at) "
++                    "VALUES ('test', 'running', now() - interval '3 hours', now()) RETURNING id")
++        alive_id = cur.fetchone()[0]
++        cur.execute("INSERT INTO agent_runs (trigger, status, started_at, heartbeat_at) "
++                    "VALUES ('test', 'running', now() - interval '3 hours', "
++                    "now() - interval '3 hours') RETURNING id")
++        dead_id = cur.fetchone()[0]
++    conn.commit()
++    n = agdb.sweep_stale_runs(conn)
++    st = agdb.fetch_df(conn, "SELECT id, status FROM agent_runs WHERE id = ANY(%s)",
++                       ([alive_id, dead_id],)).set_index("id")["status"]
++    check("sweep: old start but fresh heartbeat stays 'running'", st[alive_id] == "running")
++    check("sweep: old heartbeat -> 'stale'", st[dead_id] == "stale" and n == 1)
++    with conn.cursor() as cur:
++        cur.execute("UPDATE agent_runs SET status = 'ok', finished_at = now() WHERE id = %s", (alive_id,))
++    conn.commit()
++finally:
++    conn.close()
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+diff --git a/test_pages_smoke.py b/test_pages_smoke.py
+new file mode 100644
+index 0000000..7208e85
+--- /dev/null
++++ b/test_pages_smoke.py
+@@ -0,0 +1,64 @@
++"""AppTest smoke: app.py and every page render without an exception against
++the current database (run after an e2e so agent_runs / events have rows).
++Exercises the new Runs & Logs columns (tokens, cost, linked, off-topic) and
++the Run Control figure-link toggle."""
++import os
++import sys
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_KEEPALIVE_URL"] = ""
++
++from streamlit.testing.v1 import AppTest  # noqa: E402
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++def run(path):
++    at = AppTest.from_file(path, default_timeout=180)
++    at.run()
++    return at
++
++
++def text(at) -> str:
++    parts = []
++    for kind in ("html", "markdown", "error", "warning", "caption", "toggle"):
++        try:
++            for el in at.get(kind):
++                parts.append(str(getattr(el, "value", "") or getattr(el, "label", "") or getattr(el, "body", "")))
++        except Exception:
++            pass
++    return "\n".join(parts)
++
++
++for page in ("app.py", "page_files/Dashboard.py", "page_files/Run_Control.py",
++             "page_files/Recently_Added.py", "page_files/Database.py",
++             "page_files/Review_Queue.py", "page_files/Logs.py"):
++    try:
++        at = run(page)
++        exc = list(at.exception)
++        check(f"{page}: renders without exception", not exc)
++        if exc:
++            print("   ", str(exc[0].value)[:300])
++        if page.endswith("Logs.py"):
++            cols = set()
++            for df in at.dataframe:
++                cols |= set(map(str, df.value.columns))
++            check("Logs: cycle table has tokens_in/tokens_out/cost_usd/rows_linked/relevance_rejected",
++                  {"tokens_in", "tokens_out", "cost_usd", "rows_linked", "relevance_rejected"} <= cols)
++        if page.endswith("Run_Control.py"):
++            labels = [t.label for t in at.toggle]
++            check("Run Control: figure-link toggle present",
++                  any("figures they cite" in l for l in labels))
++    except Exception as exc:  # AppTest itself failing
++        check(f"{page}: AppTest ran", False)
++        print("   ", repr(exc)[:300])
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+index 9c2f30e..1ea274e 100644
+--- a/test_review_queue_page.py
++++ b/test_review_queue_page.py
+@@ -42,6 +42,11 @@ def check(name, cond):
+         fails.append(name)
+ 
+ 
++# Columns the live tables gained only through migrations after 1 Sep 2026
++# (figure stage: origin/figure_id; figure linking: the three link columns).
++POST_SEP1 = ("origin", "figure_id", "figure_ref", "figure_link_score", "figure_link_signals")
++
++
+ def rebuild(conn, hardening: bool, with_origin: bool):
+     with conn.cursor() as cur:
+         for t in TABLES:
+@@ -49,7 +54,9 @@ def rebuild(conn, hardening: bool, with_origin: bool):
+             cur.execute(f'CREATE TABLE "{t}" ({LEGACY})')
+             if hardening:
+                 for name, typ in EXTRA_COLUMNS:
+-                    if not with_origin and name in ("origin", "figure_id"):
++                    if name in ("image", "image_url"):
++                        continue            # InDeS legacy columns, already there
++                    if not with_origin and name in POST_SEP1:
+                         continue
+                     cur.execute(f'ALTER TABLE "{t}" ADD COLUMN {name} {pg_mirror._pg_type(typ)}')
+     conn.commit()
+@@ -125,8 +132,8 @@ try:
+ 
+     # --- B: after the migration --------------------------------------------
+     added = pg_mirror.ensure_schema(conn)
+-    check("B: migration added origin/figure_id on every table",
+-          all(set(added[t]) >= {"origin", "figure_id"} for t in TABLES))
++    check("B: migration added origin/figure_id + the link columns on every table",
++          all(set(added[t]) >= set(POST_SEP1) for t in TABLES))
+     at = run_page()
+     txt = page_text(at)
+     check("B: page renders without exception", not at.exception)
+-- 
+2.43.0
+
+
+From 634726e5ca0c79165caf0c0bd7dcd751cc796864 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:35:10 -0400
+Subject: [PATCH 6/8] discovery: NASA NTRS lane (search_ntrs), on by default
+
+Free JSON API, no key, no rate limit, direct PDF links; Langley's
+thermoplastic-composite reports are in scope and their PDFs download
+without the 403s publishers return to scripted clients (two verified live
+through download_pdf on 22 Sep). Records rarely carry a DOI, so the
+registry key is the namespaced 'ntrs:<id>' (stable across filename
+changes) and the Unpaywall fallback is skipped for non-DOI keys. Slide
+decks (stiType PRESENTATION) are skipped: bullet fragments fail grounding.
+Config use_ntrs (AGENT_USE_NTRS, Run Control checkbox); the lane is keyed
+'ntrs' in agent_runs.sources.
+
+test_ntrs.py: 16 checks on the captured response shape (gate, skips,
+absolute links, keys, years, limit, unreachable and garbage bodies) plus
+one live call that is skipped offline. Every cycle-running test now sets
+AGENT_USE_NTRS=0 so the suites never touch the network.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ agent/config.py           |   1 +
+ agent/orchestrator.py     |   4 +-
+ page_files/Run_Control.py |   9 ++-
+ pdf_crawler.py            |  87 ++++++++++++++++++++++++++-
+ test_counters_e2e.py      |   1 +
+ test_e2e.py               |   1 +
+ test_figures_e2e.py       |   1 +
+ test_harvest_loop.py      |   1 +
+ test_keep_running.py      |   1 +
+ test_ntrs.py              | 121 ++++++++++++++++++++++++++++++++++++++
+ test_pages_smoke.py       |   1 +
+ test_review_queue_page.py |   1 +
+ 12 files changed, 226 insertions(+), 3 deletions(-)
+ create mode 100644 test_ntrs.py
+
+diff --git a/agent/config.py b/agent/config.py
+index 4578de6..841693f 100644
+--- a/agent/config.py
++++ b/agent/config.py
+@@ -53,6 +53,7 @@ DEFAULTS = {
+     "use_arxiv": True,
+     "use_openalex": True,
+     "use_semantic_scholar": False,   # free tier 429s constantly; enable with S2_API_KEY
++    "use_ntrs": _b("AGENT_USE_NTRS", True),   # NASA NTRS: free JSON API, direct PDFs, no key
+     "expand_queries": False,         # let Gemini propose new queries when yields drop
+     "min_relevance_score": 4,        # pdf_crawler.MIN_SCORE
+     # A cycle keeps harvesting (next frontier slice, expanding via Gemini
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index aabf933..e843bce 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -6,7 +6,7 @@ One *cycle* is a run of the agent graph:
+ 
+   plan      pick the next N queries from the frontier (LRU rotation), load config
+   harvest   rounds of discover → dedupe → download until a paper is found:
+-              discover  OpenAlex / arXiv (/ Semantic Scholar) per query
++              discover  OpenAlex / arXiv / NTRS (/ Semantic Scholar) per query
+               dedupe    drop candidates whose DOI/URL was already seen
+               download  validated PDF download with fallback URL chain
+             a dry round advances to the next frontier slice (expanding the
+@@ -103,6 +103,8 @@ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+             searchers.append(("arxiv", pdf_crawler.search_arxiv))
+         if cfg.get("use_semantic_scholar", False):
+             searchers.append(("semantic_scholar", pdf_crawler.search_semantic_scholar))
++        if cfg.get("use_ntrs", True) and hasattr(pdf_crawler, "search_ntrs"):
++            searchers.append(("ntrs", pdf_crawler.search_ntrs))
+         for src, search in searchers:
+             stats = _source_stats(state, src)
+             try:
+diff --git a/page_files/Run_Control.py b/page_files/Run_Control.py
+index cf59cca..c17271a 100644
+--- a/page_files/Run_Control.py
++++ b/page_files/Run_Control.py
+@@ -134,6 +134,12 @@ with row1_right:
+                              disabled=not admin,
+                              help="Free tier rate-limits hard; set an S2_API_KEY secret first.",
+                              key="rc_use_s2")
++        use_ntrs = st.checkbox("NASA NTRS", value=bool(cfg.get("use_ntrs", True)),
++                               disabled=not admin,
++                               help="NASA Technical Reports Server: free JSON API, no key, "
++                                    "no rate limit, direct PDF links (Langley thermoplastic "
++                                    "composite reports). Slide decks are skipped.",
++                               key="rc_use_ntrs")
+         expand = st.checkbox("Gemini query expansion", value=bool(cfg.get("expand_queries", False)),
+                              disabled=not admin,
+                              help="When a cycle finds nothing new, ask Gemini for fresh search intents.",
+@@ -186,7 +192,8 @@ with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
+                 "max_new_pdfs_per_cycle": int(max_pdfs),
+                 "max_per_query": int(per_query), "queries_per_cycle": int(n_queries),
+                 "use_openalex": use_oa, "use_arxiv": use_ax,
+-                "use_semantic_scholar": use_s2, "expand_queries": expand,
++                "use_semantic_scholar": use_s2, "use_ntrs": use_ntrs,
++                "expand_queries": expand,
+                 "figures_enabled": figures_on, "figure_mining": figure_mine,
+                 "max_figures_per_pdf": int(max_figs),
+                 "link_figures": link_on,
+diff --git a/pdf_crawler.py b/pdf_crawler.py
+index da2e60b..79b2c07 100644
+--- a/pdf_crawler.py
++++ b/pdf_crawler.py
+@@ -443,6 +443,89 @@ def search_semantic_scholar(query: str, limit: int, min_score: int = MIN_SCORE)
+         n += 1
+ 
+ 
++# ---------------------------------------------------------------------------
++# Source 2b: NASA Technical Reports Server (NTRS)
++#
++# Free, unauthenticated JSON API, no rate limiting or paywall, direct PDF
++# links; Langley's PEEK/PEKK/AFP/welding/thermoforming reports are squarely
++# in scope (480 hits for "thermoplastic composite" on 17 Sep 2026). Records
++# usually have no DOI, so the registry key is "ntrs:<id>" (stable across
++# filename changes); the Unpaywall fallback is skipped for such keys.
++# ---------------------------------------------------------------------------
++
++NTRS_API = "https://ntrs.nasa.gov/api/citations/search"
++NTRS_BASE = "https://ntrs.nasa.gov"
++# Slide decks are bullet fragments: rows fail grounding and add nothing a
++# paper or report does not; skip them unless a caller opts in.
++NTRS_SKIP_STI_TYPES = {"PRESENTATION"}
++
++
++def _ntrs_pdf_url(rec: dict) -> str:
++    """First download entry with a PDF link, absolute; '' if none."""
++    for d in rec.get("downloads") or []:
++        links = d.get("links") or {}
++        path = links.get("pdf") or links.get("original") or ""
++        if path and path.lower().endswith(".pdf"):
++            return path if path.startswith("http") else NTRS_BASE + path
++    return ""
++
++
++def _ntrs_year(rec: dict) -> str:
++    for pub in rec.get("publications") or []:
++        d = pub.get("publicationDate") or ""
++        if d[:4].isdigit():
++            return d[:4]
++    for key in ("distributionDate", "created"):
++        d = rec.get(key) or ""
++        if d[:4].isdigit():
++            return d[:4]
++    return ""
++
++
++def search_ntrs(query: str, limit: int, min_score: int = MIN_SCORE,
++                skip_sti_types: Optional[set] = None) -> Iterable[Candidate]:
++    """NTRS citations search -> Candidates with direct PDF links.
++
++    Over-fetches like the other lanes and applies the junk-URL + relevance
++    gate inside the loop, so `limit` counts relevant candidates."""
++    skip = NTRS_SKIP_STI_TYPES if skip_sti_types is None else skip_sti_types
++    r = http_get(NTRS_API, params={"q": query, "page[size]": min(limit * 5, 100),
++                                   "downloadsAvailable": "true"})
++    if r is None:
++        log.warning("NTRS unreachable for query %r", query)
++        return
++    results = _json(r).get("results")
++    if not isinstance(results, list):
++        return                                  # HTML challenge page or schema change
++    n = 0
++    for rec in results:
++        if n >= limit:
++            break
++        if not isinstance(rec, dict):
++            continue
++        if (rec.get("stiType") or "").upper() in skip:
++            continue
++        pdf_url = _ntrs_pdf_url(rec)
++        if not pdf_url:
++            continue
++        title = rec.get("title") or ""
++        abstract = (rec.get("abstract") or "")[:2000]
++        if not _passes_gate(title, abstract, pdf_url, min_score):
++            continue
++        doi = ""
++        for pub in rec.get("publications") or []:
++            if pub.get("doi"):
++                doi = str(pub["doi"]).replace("https://doi.org/", "").strip()
++                break
++        rec_id = str(rec.get("id") or "").strip()
++        yield Candidate(
++            title=title, pdf_url=pdf_url, source="ntrs", query=query,
++            doi=doi or (f"ntrs:{rec_id}" if rec_id else ""),
++            year=_ntrs_year(rec), abstract=abstract,
++        )
++        n += 1
++
++
+ # ---------------------------------------------------------------------------
+ # Source 3: arXiv
+ # ---------------------------------------------------------------------------
+@@ -643,7 +726,9 @@ def download_pdf(cand: Candidate, pdf_dir: Path, state: CrawlerState) -> Optiona
+         row = _download_url(cand, url, pdf_dir, state)
+         if row:
+             return row
+-    if cand.doi:
++    if cand.doi and cand.doi.startswith("10."):
++        # Only a real DOI can be looked up; NTRS records without one carry a
++        # namespaced registry key ("ntrs:<id>") that Unpaywall cannot know.
+         alt = unpaywall_pdf_url(cand.doi)
+         if alt and alt not in tried:
+             return _download_url(cand, alt, pdf_dir, state)
+diff --git a/test_counters_e2e.py b/test_counters_e2e.py
+index 9d953ea..e2eb6e3 100644
+--- a/test_counters_e2e.py
++++ b/test_counters_e2e.py
+@@ -18,6 +18,7 @@ import time
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+ import fitz  # noqa: E402
+diff --git a/test_e2e.py b/test_e2e.py
+index cbfc748..bda7dd7 100644
+--- a/test_e2e.py
++++ b/test_e2e.py
+@@ -10,6 +10,7 @@ import sys
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ 
+ import fitz
+ import pdf_crawler
+diff --git a/test_figures_e2e.py b/test_figures_e2e.py
+index a412159..cb7b4ed 100644
+--- a/test_figures_e2e.py
++++ b/test_figures_e2e.py
+@@ -14,6 +14,7 @@ import sys
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_fig_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ 
+ import fitz
+ import pdf_crawler
+diff --git a/test_harvest_loop.py b/test_harvest_loop.py
+index 7b09f51..52b721a 100644
+--- a/test_harvest_loop.py
++++ b/test_harvest_loop.py
+@@ -88,6 +88,7 @@ def run_harvest(first_queries, **cfg_over):
+     EXPANDED.clear()
+     cfg = {"max_new_pdfs_per_cycle": 5, "max_per_query": 2,
+            "queries_per_cycle": 2, "use_openalex": True, "use_arxiv": False,
++           "use_ntrs": False, "use_semantic_scholar": False,
+            "min_relevance_score": 4, "max_rounds_per_cycle": 4,
+            "min_new_pdfs_per_cycle": 1, "expand_queries": False}
+     cfg.update(cfg_over)
+diff --git a/test_keep_running.py b/test_keep_running.py
+index b213aa2..109b36f 100644
+--- a/test_keep_running.py
++++ b/test_keep_running.py
+@@ -11,6 +11,7 @@ import time
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_keep_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ os.environ.pop("SPACE_HOST", None)          # keepalive must stay off in tests
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+diff --git a/test_ntrs.py b/test_ntrs.py
+new file mode 100644
+index 0000000..016650b
+--- /dev/null
++++ b/test_ntrs.py
+@@ -0,0 +1,121 @@
++"""NTRS discovery lane (pdf_crawler.search_ntrs).
++
++Mocked HTTP with the real response shape (captured from the live API on
++22 Sep 2026), then one live call that is allowed to fail when offline.
++"""
++import json
++import os
++import sys
++
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++
++import pdf_crawler  # noqa: E402
++from agent import config as C  # noqa: E402
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++def rec(id_, title, abstract, sti="CONFERENCE_PAPER", pdf=True, doi=None, year=None):
++    r = {"id": id_, "title": title, "abstract": abstract, "stiType": sti,
++         "created": "2025-12-19T16:07:35.9134150+00:00",
++         "distributionDate": "2026-05-06T04:00:00.0000000+00:00",
++         "downloadsAvailable": pdf, "downloads": [], "publications": []}
++    if pdf:
++        path = f"/api/citations/{id_}/downloads/Paper%20{id_}.pdf"
++        r["downloads"] = [{"links": {"original": path, "pdf": path, "fulltext": path + ".txt"}}]
++    if doi or year:
++        r["publications"] = [{"doi": doi, "publicationDate": f"{year}-01-01T00:00:00" if year else None}]
++    return r
++
++
++FAKE = {"stats": {"total": 6}, "results": [
++    rec("20250011618", "Polymer Composite Material Screening for a Cryotank Application",
++        "Carbon fiber reinforced thermoplastic composite laminates were tested for tensile strength and modulus."),
++    rec("20260002477", "Polymer Composite Material Screening for a Cryotank Application",
++        "Carbon fiber reinforced thermoplastic composite laminates tensile modulus.", sti="PRESENTATION"),
++    rec("19860063954", "Loading rate effect on interlaminar fracture toughness of a thermoplastic composite",
++        "Delamination fracture toughness of a graphite PEEK thermoplastic composite.", pdf=False),
++    rec("20200001234", "Thermoforming of carbon fiber PEKK thermoplastic composite skins",
++        "Thermoplastic composite laminates were thermoformed; tensile strength and flexural modulus reported.",
++        doi="10.2514/6.2020-1234", year="2020"),
++    rec("20190009999", "Lunar regolith excavation strategies", "Excavator bucket geometry on the Moon."),
++    rec("20210005555", "Glass fiber polyamide thermoplastic composite fatigue at cryogenic temperature",
++        "Fatigue strength and tensile modulus of glass fiber polyamide thermoplastic composite laminates."),
++]}
++
++
++class FakeResp:
++    def __init__(self, payload, status=200):
++        self._p, self.status_code, self.url, self.headers = payload, status, "ntrs", {}
++
++    def json(self):
++        return self._p
++
++
++calls = []
++real_get = pdf_crawler.http_get
++
++
++def fake_get(url, **kw):
++    calls.append((url, kw))
++    return FakeResp(FAKE)
++
++
++try:
++    pdf_crawler.http_get = fake_get
++    cands = list(pdf_crawler.search_ntrs("thermoplastic composite tensile", 10))
++    titles = [c.title for c in cands]
++    check("calls the citations search with q and page[size]",
++          calls and calls[0][0] == pdf_crawler.NTRS_API
++          and calls[0][1]["params"]["q"] == "thermoplastic composite tensile"
++          and calls[0][1]["params"]["page[size]"] == 50)
++    check("yields the relevant records with a PDF (3)", len(cands) == 3)
++    check("skips the slide deck (PRESENTATION)", not any("20260002477" in c.pdf_url for c in cands))
++    check("skips the record without a download", not any("19860063954" in c.pdf_url for c in cands))
++    check("skips the off-topic record (relevance gate)", not any("regolith" in t.lower() for t in titles))
++    c0 = cands[0]
++    check("PDF link made absolute on ntrs.nasa.gov",
++          c0.pdf_url.startswith("https://ntrs.nasa.gov/api/citations/20250011618/downloads/"))
++    check("source = ntrs, query carried", c0.source == "ntrs" and c0.query == "thermoplastic composite tensile")
++    check("no DOI -> namespaced registry key ntrs:<id>", c0.doi == "ntrs:20250011618")
++    check("year from distributionDate when no publication date", c0.year == "2026")
++    c_doi = [c for c in cands if "20200001234" in c.pdf_url][0]
++    check("real DOI kept as-is, year from publicationDate",
++          c_doi.doi == "10.2514/6.2020-1234" and c_doi.year == "2020")
++    check("abstract carried for the relevance gate downstream",
++          all(c.abstract for c in cands))
++    check("limit respected", len(list(pdf_crawler.search_ntrs("thermoplastic composite", 2))) == 2)
++
++    pdf_crawler.http_get = lambda url, **kw: None
++    check("unreachable API yields nothing (no exception)",
++          list(pdf_crawler.search_ntrs("thermoplastic composite", 5)) == [])
++    pdf_crawler.http_get = lambda url, **kw: FakeResp({"results": "<html>challenge</html>"})
++    check("garbage body yields nothing (no exception)",
++          list(pdf_crawler.search_ntrs("thermoplastic composite", 5)) == [])
++finally:
++    pdf_crawler.http_get = real_get
++
++check("config default use_ntrs is True (env AGENT_USE_NTRS overrides)",
++      "use_ntrs" in C.DEFAULTS)
++
++# --- one live call (skipped when offline) --------------------------------------
++try:
++    live = list(pdf_crawler.search_ntrs("thermoplastic composite tensile", 3))
++    if live:
++        check("live: candidates carry ntrs.nasa.gov PDF links",
++              all(c.pdf_url.startswith("https://ntrs.nasa.gov/") and c.pdf_url.lower().endswith(".pdf")
++                  for c in live))
++        print("   live sample:", [(c.year, c.doi, c.title[:60]) for c in live])
++    else:
++        print("SKIP live NTRS call (no results or offline)")
++except Exception as exc:
++    print("SKIP live NTRS call:", exc)
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+diff --git a/test_pages_smoke.py b/test_pages_smoke.py
+index 7208e85..b82cce9 100644
+--- a/test_pages_smoke.py
++++ b/test_pages_smoke.py
+@@ -7,6 +7,7 @@ import sys
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ 
+ from streamlit.testing.v1 import AppTest  # noqa: E402
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+index 1ea274e..3754c2a 100644
+--- a/test_review_queue_page.py
++++ b/test_review_queue_page.py
+@@ -18,6 +18,7 @@ import sys
+ 
+ os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_test")
+ os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_USE_NTRS"] = "0"      # tests stub the lanes; never touch the network
+ os.environ["AGENT_KEEPALIVE_URL"] = ""
+ # The page test controls the schema state itself; the boot migration must
+ # not silently upgrade state A into state B.
+-- 
+2.43.0
+
+
+From f893f4cf1560a04c72371e25e48416d2c4bd0fa9 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:39:12 -0400
+Subject: [PATCH 7/8] crawler: per-host circuit breaker on budget refusals;
+ OpenAlex account key
+
+OpenAlex bills per request since Sep 2026 and answers an exhausted daily
+allowance with 429, Retry-After of many hours and X-RateLimit-Remaining 0.
+http_get retried that three times at the 300 s cap: 15 minutes per query,
+four queries per round, the 60-minute cycle budget gone (40 of the 50 cycles
+read on 22 Sep timed out this way). A 429 whose Retry-After exceeds the
+retry cap, or that reports a zero remaining budget, now closes the host
+until its window resets (bounded 24 h) with no retry and no sleep; every
+later call to that host returns None without a request until then; ordinary
+throttling 429s retry as before. The discover round skips a closed lane with
+one warn event per cycle and records the reason in agent_runs.sources.
+OpenAlex calls carry OPENALEX_API_KEY (Space secret; a free account key is
+ten times the shared anonymous allowance).
+
+test_breaker.py: 15 checks replaying the live refusal shape, timing the
+no-sleep path, the bounded/expiring close, the short-Retry-After retry, the
+key on the URL, and the lane skip.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ agent/orchestrator.py |  19 +++++
+ pdf_crawler.py        |  93 ++++++++++++++++++++++++
+ test_breaker.py       | 165 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 277 insertions(+)
+ create mode 100644 test_breaker.py
+
+diff --git a/agent/orchestrator.py b/agent/orchestrator.py
+index e843bce..e408f4b 100644
+--- a/agent/orchestrator.py
++++ b/agent/orchestrator.py
+@@ -86,6 +86,17 @@ def _source_stats(state: AgentState, name: str) -> dict:
+     return sources.setdefault(name, {"candidates": 0, "relevant": 0, "errors": 0})
+ 
+ 
++# Host behind each discovery lane, for the per-host circuit breaker in
++# pdf_crawler (a budget refusal closes the host; the lane is then skipped
++# for the rest of the window with one warn event per cycle, no request).
++LANE_HOSTS = {
++    "openalex": "api.openalex.org",
++    "arxiv": "export.arxiv.org",
++    "semantic_scholar": "api.semanticscholar.org",
++    "ntrs": "ntrs.nasa.gov",
++}
++
++
+ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+     cfg = state["cfg"]
+     m = state["metrics"]
+@@ -107,6 +118,14 @@ def _discover_round(conn, state: AgentState, queries: list, rnd: int) -> list:
+             searchers.append(("ntrs", pdf_crawler.search_ntrs))
+         for src, search in searchers:
+             stats = _source_stats(state, src)
++            closed = (pdf_crawler.source_closed(LANE_HOSTS.get(src, ""))
++                      if hasattr(pdf_crawler, "source_closed") else None)
++            if closed:
++                if not stats.get("closed"):
++                    stats["closed"] = closed
++                    agdb.log_event(conn, f"{src} skipped this cycle: source closed, {closed}",
++                                   level="warn", node="discover", run_id=state["run_id"])
++                continue
+             try:
+                 for cand in search(query, per_query):
+                     stats["candidates"] += 1
+diff --git a/pdf_crawler.py b/pdf_crawler.py
+index 79b2c07..eadddbc 100644
+--- a/pdf_crawler.py
++++ b/pdf_crawler.py
+@@ -259,6 +259,84 @@ def _retry_after(r: requests.Response) -> Optional[float]:
+         return None
+ 
+ 
++def _raw_retry_after(r: requests.Response) -> Optional[float]:
++    """Uncapped Retry-After seconds (None if absent / not delta-seconds)."""
++    val = r.headers.get("Retry-After")
++    if not val:
++        return None
++    try:
++        return max(0.0, float(val))
++    except ValueError:
++        return None
++
++
++# --- per-host circuit breaker ------------------------------------------------
++# A budget refusal is a decision, not a delay. OpenAlex (per-request billing
++# since Sep 2026) answers an exhausted daily allowance with 429, a Retry-After
++# of many hours and X-RateLimit-Remaining: 0; retrying that three times at
++# the 300 s cap cost the agent 15 minutes per query and the whole 60-minute
++# cycle budget (runs 211-260, Sep 2026). Such a host is closed until its
++# window resets (bounded by MAX_SOURCE_CLOSE_S) and every call to it returns
++# None at once, with no request and no sleep, until then. Process-local: a
++# container restart reopens everything, which is fine (one cheap probe).
++MAX_SOURCE_CLOSE_S = 24 * 3600.0
++_CLOSED_HOSTS: dict[str, tuple[float, str]] = {}   # host -> (reopen_epoch, why)
++
++
++def _host_of(url: str) -> str:
++    try:
++        return urllib.parse.urlsplit(url).netloc.lower()
++    except Exception:
++        return ""
++
++
++def close_source(url_or_host: str, seconds: float, why: str = "") -> None:
++    host = _host_of(url_or_host) if "://" in url_or_host else url_or_host.lower()
++    if not host:
++        return
++    seconds = max(1.0, min(float(seconds), MAX_SOURCE_CLOSE_S))
++    _CLOSED_HOSTS[host] = (time.time() + seconds, why)
++    log.warning("source closed for %.0f min: %s (%s)", seconds / 60.0, host, why)
++
++
++def source_closed(url_or_host: str) -> Optional[str]:
++    """Reason string if the host is closed right now, else None."""
++    host = _host_of(url_or_host) if "://" in url_or_host else url_or_host.lower()
++    entry = _CLOSED_HOSTS.get(host)
++    if not entry:
++        return None
++    reopen, why = entry
++    if time.time() >= reopen:
++        _CLOSED_HOSTS.pop(host, None)
++        return None
++    return f"{why} (reopens in {max(0.0, reopen - time.time()) / 60.0:.0f} min)"
++
++
++def source_status() -> dict[str, str]:
++    """{host: reason} for every host currently closed (expired ones dropped)."""
++    return {h: r for h in list(_CLOSED_HOSTS) if (r := source_closed(h))}
++
++
++def reopen_sources() -> None:
++    _CLOSED_HOSTS.clear()
++
++
++def _budget_refusal(r: requests.Response) -> Optional[tuple[float, str]]:
++    """(close_seconds, why) when a 429 means 'budget gone for this window'
++    rather than 'slow down': a Retry-After beyond the retry cap, or a
++    zero remaining budget (OpenAlex sends both)."""
++    if r.status_code != 429:
++        return None
++    remaining = (r.headers.get("X-RateLimit-Remaining") or "").strip()
++    raw = _raw_retry_after(r)
++    if remaining == "0" or (raw is not None and raw > MAX_RETRY_AFTER_S):
++        secs = raw if raw is not None else 3600.0
++        why = (f"429 budget refusal: retry-after {secs / 3600.0:.1f} h"
++               + (", remaining 0" if remaining == "0" else ""))
++        return max(60.0, secs), why
++    return None
++
++
+ def http_get(url: str, **kw) -> Optional[requests.Response]:
+     """Polite GET with throttling and bounded retry/backoff.
+ 
+@@ -266,12 +344,20 @@ def http_get(url: str, **kw) -> Optional[requests.Response]:
+     honoring a Retry-After header when present. Returns None on a
+     non-retryable status or once retries are exhausted.
+     """
++    closed = source_closed(url)
++    if closed:
++        log.debug("GET %s skipped: source closed, %s", url, closed)
++        return None
+     for attempt in range(MAX_RETRIES + 1):
+         try:
+             THROTTLE.wait(url)
+             r = SESSION.get(url, timeout=REQUEST_TIMEOUT, **kw)
+             if r.status_code == 200:
+                 return r
++            refusal = _budget_refusal(r)
++            if refusal:
++                close_source(url, *refusal)
++                return None
+             if r.status_code in RETRY_STATUS and attempt < MAX_RETRIES:
+                 delay = _retry_after(r) or BACKOFF_BASE * (2 ** attempt)
+                 log.debug("GET %s -> %s; retry %d/%d in %.1fs",
+@@ -334,6 +420,12 @@ def slugify(title: str, maxlen: int = 70) -> str:
+ # Source 1: OpenAlex
+ # ---------------------------------------------------------------------------
+ 
++# A free OpenAlex account key raises the daily allowance tenfold over the
++# anonymous one, which is keyed to the egress address a hosted Space shares
++# with its neighbours (Space secret OPENALEX_API_KEY).
++OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
++
++
+ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Iterable[Candidate]:
+     url = (
+         "https://api.openalex.org/works"
+@@ -341,6 +433,7 @@ def search_openalex(query: str, limit: int, min_score: int = MIN_SCORE) -> Itera
+         "&filter=open_access.is_oa:true"
+         f"&per-page={min(limit * 5, 100)}"
+         f"&mailto={CONTACT_EMAIL}"
++        + (f"&api_key={urllib.parse.quote(OPENALEX_API_KEY)}" if OPENALEX_API_KEY else "")
+     )
+     r = http_get(url)
+     if r is None:
+diff --git a/test_breaker.py b/test_breaker.py
+new file mode 100644
+index 0000000..6e86ab1
+--- /dev/null
++++ b/test_breaker.py
+@@ -0,0 +1,165 @@
++"""Per-host circuit breaker in pdf_crawler.http_get (no network, no DB).
++
++Replays the OpenAlex budget refusal observed live on 17 Sep 2026 (429,
++Retry-After 65169 s, X-RateLimit-Remaining 0). Before: three retries at the
++300 s cap, 15 minutes per query, cycle timed out. After: the host is closed
++for the window, the call returns at once, and later calls to that host make
++no request at all. Ordinary 429s (short Retry-After) still retry as before.
++"""
++import os
++import sys
++import time
++
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["OPENALEX_API_KEY"] = "test-openalex-key"
++
++import pdf_crawler  # noqa: E402
++
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++class Resp:
++    def __init__(self, status, headers=None, payload=None):
++        self.status_code, self.headers, self._p = status, headers or {}, payload or {}
++        self.url = "fake"
++
++    def json(self):
++        return self._p
++
++
++class FakeSession:
++    def __init__(self, script):
++        self.script = list(script)      # responses in order
++        self.calls = []
++
++    def get(self, url, timeout=None, **kw):
++        self.calls.append(url)
++        return self.script.pop(0) if self.script else Resp(200, payload={"results": []})
++
++
++real_session, real_sleep, real_throttle = pdf_crawler.SESSION, pdf_crawler.time.sleep, pdf_crawler.THROTTLE
++slept = []
++pdf_crawler.time.sleep = lambda s: slept.append(s)
++
++
++class NoThrottle:
++    def wait(self, url):
++        pass
++
++
++pdf_crawler.THROTTLE = NoThrottle()
++pdf_crawler.reopen_sources()
++try:
++    # --- budget refusal closes the host, no retries, no sleep ---------------
++    refusal = Resp(429, {"Retry-After": "65169", "X-RateLimit-Remaining": "0",
++                         "X-RateLimit-Credits-Required": "10"})
++    sess = FakeSession([refusal, Resp(200), Resp(200)])
++    pdf_crawler.SESSION = sess
++    t0 = time.time()
++    r = pdf_crawler.http_get("https://api.openalex.org/works?search=peek")
++    check("budget 429 returns None immediately", r is None and time.time() - t0 < 1)
++    check("no retry and no sleep on a budget refusal", len(sess.calls) == 1 and slept == [])
++    why = pdf_crawler.source_closed("https://api.openalex.org/works?search=other")
++    check("api.openalex.org is closed with the reason", why and "budget refusal" in why and "18.1 h" in why)
++    r2 = pdf_crawler.http_get("https://api.openalex.org/works?search=other")
++    check("later calls to the closed host make NO request", r2 is None and len(sess.calls) == 1)
++    r3 = pdf_crawler.http_get("https://export.arxiv.org/api/query?search_query=peek")
++    check("other hosts unaffected", r3 is not None and len(sess.calls) == 2)
++    check("source_status lists the closed host", "api.openalex.org" in pdf_crawler.source_status())
++
++    # --- close is bounded and reopens ------------------------------------------
++    pdf_crawler.reopen_sources()
++    pdf_crawler.close_source("api.openalex.org", 10 * 24 * 3600, "test")
++    reopen, _ = pdf_crawler._CLOSED_HOSTS["api.openalex.org"]
++    check("close bounded by MAX_SOURCE_CLOSE_S (24 h)", reopen - time.time() <= pdf_crawler.MAX_SOURCE_CLOSE_S + 1)
++    pdf_crawler._CLOSED_HOSTS["api.openalex.org"] = (time.time() - 1, "expired")
++    check("an expired close reopens on the next check",
++          pdf_crawler.source_closed("api.openalex.org") is None and not pdf_crawler.source_status())
++
++    # --- an ordinary 429 (short Retry-After) still retries -------------------
++    pdf_crawler.reopen_sources()
++    slept.clear()
++    sess = FakeSession([Resp(429, {"Retry-After": "2"}), Resp(200, payload={"ok": 1})])
++    pdf_crawler.SESSION = sess
++    r = pdf_crawler.http_get("https://api.openalex.org/works?search=peek")
++    check("throttling 429 retries after the short Retry-After and succeeds",
++          r is not None and len(sess.calls) == 2 and slept == [2.0]
++          and pdf_crawler.source_closed("api.openalex.org") is None)
++
++    # --- remaining 0 alone (no Retry-After) also closes, for an hour ----------
++    pdf_crawler.reopen_sources()
++    sess = FakeSession([Resp(429, {"X-RateLimit-Remaining": "0"})])
++    pdf_crawler.SESSION = sess
++    pdf_crawler.http_get("https://api.openalex.org/works?search=peek")
++    reopen, why = pdf_crawler._CLOSED_HOSTS.get("api.openalex.org", (0, ""))
++    check("remaining 0 without Retry-After closes for ~1 h",
++          3500 < reopen - time.time() <= 3601 and "remaining 0" in why)
++
++    # --- OpenAlex calls carry the account key ---------------------------------
++    pdf_crawler.reopen_sources()
++    sess = FakeSession([Resp(200, payload={"results": []})])
++    pdf_crawler.SESSION = sess
++    list(pdf_crawler.search_openalex("thermoplastic composite", 5))
++    check("OpenAlex URL carries api_key from OPENALEX_API_KEY",
++          sess.calls and "api_key=test-openalex-key" in sess.calls[0] and "mailto=" in sess.calls[0])
++finally:
++    pdf_crawler.SESSION = real_session
++    pdf_crawler.time.sleep = real_sleep
++    pdf_crawler.THROTTLE = real_throttle
++    pdf_crawler.reopen_sources()
++
++# --- orchestrator skips a closed lane with one warn event ---------------------
++from agent import orchestrator  # noqa: E402
++
++events = []
++calls = {"openalex": 0, "arxiv": 0}
++
++
++class FakeConn:
++    pass
++
++
++real_log = orchestrator.agdb.log_event
++orchestrator.agdb.log_event = lambda conn, msg, level="info", node="", run_id=None: events.append((level, msg))
++
++
++def oa(query, limit):
++    calls["openalex"] += 1
++    return iter(())
++
++
++def ax(query, limit):
++    calls["arxiv"] += 1
++    yield pdf_crawler.Candidate(title="Thermoplastic composite tensile modulus carbon fiber PEEK",
++                                pdf_url="https://example.org/x.pdf", source="arxiv", query=query,
++                                abstract="thermoplastic composite tensile carbon fiber")
++
++
++real_oa, real_ax = pdf_crawler.search_openalex, pdf_crawler.search_arxiv
++pdf_crawler.search_openalex, pdf_crawler.search_arxiv = oa, ax
++try:
++    pdf_crawler.close_source("api.openalex.org", 3600, "429 budget refusal")
++    state = {"trigger": "t", "run_id": 1, "metrics": {},
++             "cfg": {"max_per_query": 4, "min_relevance_score": 4, "use_openalex": True,
++                     "use_arxiv": True, "use_semantic_scholar": False, "use_ntrs": False},
++             "queries": [(1, "q1"), (2, "q2")]}
++    cands = orchestrator._discover_round(FakeConn(), state, state["queries"], 1)
++    warns = [m for lvl, m in events if lvl == "warn" and "openalex skipped" in m]
++    check("closed lane is not called at all", calls["openalex"] == 0 and calls["arxiv"] == 2)
++    check("one warn event per cycle for the closed lane (not per query)", len(warns) == 1)
++    check("per-source stats record the closure reason",
++          "budget refusal" in state["metrics"]["sources"]["openalex"].get("closed", ""))
++    check("open lanes still yield candidates", len(cands) == 2)
++finally:
++    pdf_crawler.search_openalex, pdf_crawler.search_arxiv = real_oa, real_ax
++    orchestrator.agdb.log_event = real_log
++    pdf_crawler.reopen_sources()
++
++print("\n%d checks failed" % len(fails))
++sys.exit(1 if fails else 0)
+-- 
+2.43.0
+
+
+From 94bae56c7df591853e7d951e745cab235c3a3941 Mon Sep 17 00:00:00 2001
+From: Mathias Heider <mathias.heider@gmail.com>
+Date: Tue, 22 Sep 2026 15:39:37 -0400
+Subject: [PATCH 8/8] README: operations notes for the 22 Sep update (stall
+ detector, budgeted sources, cost column, figure linking)
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XQCk1NxTebEyRB5oQ7cHuh
+---
+ README.md | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/README.md b/README.md
+index c0ae88a..7c67ac0 100644
+--- a/README.md
++++ b/README.md
+@@ -130,6 +130,28 @@ default), `AGENT_FIGURE_MINING` (off = harvest+classify only),
+   which is what the long runs of `stale` cycles in August/September were.
+   The crawler's `Retry-After` sleeps are capped at 300 s (the cap had been
+   lost in the Aug 25 crawler sync), so that wait should no longer happen.
++* **Stall detector (22 Sep)**: besides the hard budget, a cycle whose last
++  agent event is older than `AGENT_CYCLE_STALL_MINUTES` (default 15) is
++  abandoned with the stall written into its verdict; a slow but reporting
++  cycle is bound only by the hard budget. `heartbeat_at` on `agent_runs` is
++  the liveness signal (every event touches it).
++* **Budgeted sources (22 Sep)**: a 429 whose `Retry-After` exceeds the 300 s
++  cap, or that reports a zero remaining budget (OpenAlex's per-request
++  billing), closes that host for its window with no retry and no sleep; the
++  lane is skipped with one warn event per cycle and the reason lands in
++  `agent_runs.sources`. Set the Space secret `OPENALEX_API_KEY` (a free
++  account key is ten times the shared anonymous allowance). `AGENT_USE_NTRS`
++  (default on) adds the NASA Technical Reports Server lane: free, no key,
++  direct PDFs.
++* **Cost column (22 Sep)**: Gemini `usageMetadata` is summed per cycle into
++  `tokens_in` / `tokens_out` (text + vision calls); Runs & Logs derives
++  dollars at read time from `AGENT_PRICE_IN_PER_M` / `AGENT_PRICE_OUT_PER_M`
++  (defaults 0.30 / 2.50 USD per million, Gemini 2.5 Flash list price).
++* **Figure citation linking (22 Sep)**: `AGENT_LINK_FIGURES` (default on,
++  Run Control toggle) links each text row to the figure its evidence cites
++  and embeds the PNG in the row's `image` column (no S3 needed). Adds three
++  columns (`figure_ref`, `figure_link_score`, `figure_link_signals`) that
++  the boot migration creates; `rows_linked` is counted per cycle.
+ * **Ephemeral disk**: PDFs live under `/tmp` only until ingested; provenance
+   (DOI, sha256, title, URL, query) is durable in `agent_doi_seen`.
+ * **Safety**: agent bookkeeping is in namespaced `agent_*` tables; controls
+-- 
+2.43.0
+
