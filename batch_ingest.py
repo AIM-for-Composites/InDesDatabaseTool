@@ -73,6 +73,7 @@ from migrate import (
     EXTRA_COLUMNS,
     backfill_material_key_grade,
     ensure_columns,
+    ensure_failures_table,
     ensure_figures_table,
     ensure_sources_sha1_unique,
 )
@@ -175,6 +176,8 @@ def init_db(path: Path) -> sqlite3.Connection:
     ensure_sources_sha1_unique(conn)
     # Figure provenance table (figure-mining phase; idempotent).
     ensure_figures_table(conn)
+    # Unusable extractions per sha1, so they are not re-sent forever.
+    ensure_failures_table(conn)
     conn.commit()
     return conn
 
@@ -484,6 +487,36 @@ def record_source(
 # ---------------------------------------------------------------------------
 
 
+# A PDF whose extraction came back unusable this many times is skipped on
+# later runs (its reason is in `extraction_failures`) until --retry-failed.
+MAX_EXTRACTION_ATTEMPTS = 2
+# doc_status values that are the reply's fault and are worth remembering.
+_RECORDED_FAILURES = ("truncated", "empty_extraction")
+
+
+def failed_attempts(conn: sqlite3.Connection, sha1: str) -> tuple[int, str]:
+    """(attempts, reason) recorded for this PDF; (0, '') when none."""
+    r = conn.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = ?",
+                     (sha1,)).fetchone()
+    return (int(r[0] or 0), r[1] or "") if r else (0, "")
+
+
+def record_failure(conn: sqlite3.Connection, pdf_path: Path, sha1: str, reason: str,
+                   finish_reason: str = "", output_tokens: Optional[int] = None) -> None:
+    conn.execute(
+        "INSERT INTO extraction_failures (pdf_sha1, pdf_filename, reason, attempts, "
+        "finish_reason, output_tokens, last_attempt_at) VALUES (?, ?, ?, 1, ?, ?, datetime('now')) "
+        "ON CONFLICT(pdf_sha1) DO UPDATE SET attempts = attempts + 1, reason = excluded.reason, "
+        "finish_reason = excluded.finish_reason, output_tokens = excluded.output_tokens, "
+        "pdf_filename = excluded.pdf_filename, last_attempt_at = excluded.last_attempt_at",
+        (sha1, pdf_path.name, reason, finish_reason or None, output_tokens),
+    )
+
+
+def clear_failure(conn: sqlite3.Connection, sha1: str) -> None:
+    conn.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = ?", (sha1,))
+
+
 def _empty_result(pdf_path: Path, started: float, error: str) -> PdfResult:
     return PdfResult(
         pdf=pdf_path.name,
@@ -648,10 +681,13 @@ def process_pdf(
     db: Any = None,
     figure_opts: Optional[FigureOptions] = None,
     link_opts: Optional[LinkOptions] = None,
+    retry_failed: bool = False,
 ) -> PdfResult:
     # `db` = backend module providing seen_sha1 / record_source /
     # already_inserted / insert_row. Defaults to this module (SQLite);
     # main() passes pg_mirror for --pg. Same logic either way.
+    # retry_failed: re-send a PDF whose extraction already failed
+    # MAX_EXTRACTION_ATTEMPTS times (--retry-failed).
     db = db or sys.modules[__name__]
     started = time.time()
     pdf_bytes = pdf_path.read_bytes()
@@ -681,10 +717,17 @@ def process_pdf(
             result.elapsed_s = time.time() - started
         return result
 
+    track_failures = hasattr(db, "failed_attempts")
+    if track_failures and not retry_failed:
+        attempts, reason = db.failed_attempts(conn, sha1)
+        if attempts >= MAX_EXTRACTION_ATTEMPTS:
+            return _empty_result(pdf_path, started, f"skipped_failed:{reason}:{attempts}x")
+
     try:
         extracted = extract_from_pdf(pdf_bytes, pdf_path.name, api_key)
     except requests.RequestException as exc:
-        return _empty_result(pdf_path, started, f"gemini_error:{exc}")
+        # requests puts the URL in the message; never let a key reach a log/DB
+        return _empty_result(pdf_path, started, f"gemini_error:{extraction.redact_key(exc)}")
 
     if extracted.doc_status == "scanned_no_text":
         # Don't fabricate rows from an image-only PDF (Task 10). Whole-page
@@ -693,7 +736,14 @@ def process_pdf(
         conn.commit()
         return _empty_result(pdf_path, started, "scanned_no_text")
     if extracted.doc_status != "ok" or not extracted.materials:
-        return _empty_result(pdf_path, started, "empty_extraction")
+        status = extracted.doc_status if extracted.doc_status != "ok" else "empty_extraction"
+        if track_failures and status in _RECORDED_FAILURES:
+            db.record_failure(conn, pdf_path, sha1, status, extracted.finish_reason,
+                              extracted.output_tokens)
+            conn.commit()
+        return _empty_result(pdf_path, started, status)
+    if track_failures:
+        db.clear_failure(conn, sha1)
 
     # Ground every value against the PDF text (Task 1).
     page_texts = extraction.pdf_page_texts(pdf_bytes)
@@ -918,6 +968,10 @@ def main() -> int:
                         help="Add hardening-phase columns to an existing DB and exit")
     parser.add_argument("--promote", type=Path, default=None,
                         help="Re-admit corrected rows from a review CSV as status='ok'")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="Re-send PDFs whose extraction already came back unusable "
+                             f"{MAX_EXTRACTION_ATTEMPTS} times (truncated reply / no JSON); "
+                             "they are skipped otherwise")
     parser.add_argument("--pg", action="store_true",
                         help="Write to the shared Postgres (env DB_HOST/... or "
                              "DATABASE_URL) instead of the local SQLite mirror")
@@ -1044,7 +1098,7 @@ def main() -> int:
     for i, pdf in enumerate(pdfs, start=1):
         log.info("[%d/%d] %s", i, len(pdfs), pdf.name)
         result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts,
-                             link_opts=link_opts)
+                             link_opts=link_opts, retry_failed=args.retry_failed)
         results.append(result)
         log.info(
             "  -> materials=%d classes=%s extracted=%d inserted=%d "

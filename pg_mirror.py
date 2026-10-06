@@ -247,8 +247,26 @@ def ensure_schema(conn) -> dict[str, list[str]]:
             f"CREATE UNIQUE INDEX IF NOT EXISTS {SOURCES_SHA1_INDEX} "
             "ON sources (pdf_sha1) WHERE pdf_sha1 IS NOT NULL"
         )
+        # Unusable extractions per sha1 (mirrors migrate.FAILURES_DDL).
+        cur.execute(FAILURES_TABLE_DDL)
     conn.commit()
     return added
+
+
+FAILURES_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS extraction_failures ("
+    " pdf_sha1 text PRIMARY KEY,"
+    " pdf_filename text,"
+    " reason text,"
+    " attempts integer,"
+    " finish_reason text,"
+    " output_tokens integer,"
+    " last_attempt_at text)"
+)
+
+
+def failures_table_exists(conn) -> bool:
+    return bool(existing_columns(conn, "extraction_failures"))
 
 
 def check_schema(conn) -> None:
@@ -266,6 +284,8 @@ def check_schema(conn) -> None:
         problems.append("sources table is missing")
     elif not sources_sha1_index_exists(conn):
         problems.append("sources is not keyed on pdf_sha1 (legacy pdf_filename key)")
+    if not failures_table_exists(conn):
+        problems.append("extraction_failures table is missing")
     if problems:
         raise RuntimeError(
             "Postgres schema is not migrated yet — run `python pg_migrate.py` "
@@ -318,6 +338,35 @@ def record_source(conn, pdf_path: Path, sha1: str,
             "ON CONFLICT (pdf_sha1) WHERE pdf_sha1 IS NOT NULL DO NOTHING",
             (pdf_path.name, sha1, now, material_class, abbr),
         )
+
+
+def failed_attempts(conn, sha1: str) -> tuple[int, str]:
+    """(attempts, reason) recorded for this PDF; (0, '') when none."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = %s",
+                    (sha1,))
+        r = cur.fetchone()
+    return (int(r[0] or 0), r[1] or "") if r else (0, "")
+
+
+def record_failure(conn, pdf_path: Path, sha1: str, reason: str,
+                   finish_reason: str = "", output_tokens: Optional[int] = None) -> None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO extraction_failures (pdf_sha1, pdf_filename, reason, attempts, "
+            "finish_reason, output_tokens, last_attempt_at) VALUES (%s, %s, %s, 1, %s, %s, %s) "
+            "ON CONFLICT (pdf_sha1) DO UPDATE SET "
+            "attempts = extraction_failures.attempts + 1, reason = EXCLUDED.reason, "
+            "finish_reason = EXCLUDED.finish_reason, output_tokens = EXCLUDED.output_tokens, "
+            "pdf_filename = EXCLUDED.pdf_filename, last_attempt_at = EXCLUDED.last_attempt_at",
+            (sha1, pdf_path.name, reason, finish_reason or None, output_tokens, now),
+        )
+
+
+def clear_failure(conn, sha1: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = %s", (sha1,))
 
 
 def already_inserted(conn, table: str, row: PropertyRow) -> bool:

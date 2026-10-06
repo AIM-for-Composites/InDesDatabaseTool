@@ -329,11 +329,21 @@ class Material:
 @dataclasses.dataclass
 class Extraction:
     materials: list[Material] = dataclasses.field(default_factory=list)
-    model: str = GEMINI_MODEL
+    # default read at construction, not at import (a runtime model swap
+    # must not leave rows stamped with the old model)
+    model: str = dataclasses.field(default_factory=lambda: GEMINI_MODEL)
     prompt_version: str = PROMPT_VERSION
-    doc_status: str = "ok"  # "ok" | "scanned_no_text" | "empty_extraction"
+    # "ok" | "scanned_no_text" | "empty_extraction" | "truncated" | "request_failed"
+    # truncated: the reply was cut at the output limit (finishReason MAX_TOKENS);
+    # empty_extraction: a reply came back with no usable JSON / no materials;
+    # request_failed: no reply at all (retries exhausted, upload failed).
+    doc_status: str = "ok"
     # processing routes the document reports (prompt 2.1); see ProcessRoute
     processes: list["ProcessRoute"] = dataclasses.field(default_factory=list)
+    # from the Gemini reply (reply_info); empty when no reply was received
+    finish_reason: str = ""
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -381,7 +391,7 @@ class PropertyRow:
     status: str = "ok"
     flag_reason: str = ""
     # bookkeeping
-    model: str = GEMINI_MODEL
+    model: str = dataclasses.field(default_factory=lambda: GEMINI_MODEL)
     prompt_version: str = PROMPT_VERSION
     # provenance kind (figure-mining phase): 'text' (grounded in the PDF
     # text) or 'figure' (read off a plot/table image — an estimate; see
@@ -425,6 +435,34 @@ def _retry_after(resp: requests.Response) -> Optional[float]:
         return None
 
 
+_KEY_IN_TEXT_RE = re.compile(r"([?&]key=)[^&\s'\"]+")
+
+
+def redact_key(text: str) -> str:
+    """Mask a `key=` query parameter in a URL or an exception message."""
+    return _KEY_IN_TEXT_RE.sub(r"\1REDACTED", str(text))
+
+
+def _key_to_header(url: str, headers: Optional[dict[str, str]]) -> tuple[str, dict[str, str]]:
+    """Move a `key=` query parameter into the `x-goog-api-key` header.
+
+    The URL templates (shared with figures.py / generate_queries.py) still
+    format the key in; it is taken out here, before the request, so the URL
+    that requests puts into exception text and logs never carries it.
+    """
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    keys = [v for k, v in query if k == "key"]
+    hdrs = dict(headers or {})
+    if not keys:
+        return url, hdrs
+    hdrs.setdefault("x-goog-api-key", keys[0])
+    rest = urlencode([(k, v) for k, v in query if k != "key"])
+    return urlunsplit(parts._replace(query=rest)), hdrs
+
+
 def _request_with_retry(
     method: str,
     url: str,
@@ -440,7 +478,9 @@ def _request_with_retry(
     upload / status poll): bounded retries with exponential backoff, honoring
     a Retry-After header. Returns the 200 Response, or None if retries are
     exhausted / the status is non-retryable (after raise_for_status).
+    The API key travels in the `x-goog-api-key` header, never in the URL.
     """
+    url, kw["headers"] = _key_to_header(url, kw.get("headers"))
     for attempt in range(MAX_RETRIES + 1):
         try:
             resp = requests.request(method, url, timeout=timeout, **kw)
@@ -448,7 +488,7 @@ def _request_with_retry(
             if attempt < MAX_RETRIES:
                 delay = BACKOFF_BASE * (2 ** attempt)
                 log.warning("%s request failed: %s; retry %d/%d in %.1fs",
-                            what, exc, attempt + 1, MAX_RETRIES, delay)
+                            what, redact_key(exc), attempt + 1, MAX_RETRIES, delay)
                 _sleep(delay)
                 continue
             raise
@@ -571,6 +611,25 @@ def _upload_pdf_file(
         uri = info.get("uri", uri)
 
 
+def reply_info(resp: requests.Response) -> dict[str, Any]:
+    """finishReason and token counts of a generateContent reply.
+
+    A reply cut at the output limit (finishReason MAX_TOKENS) is invalid
+    JSON; without this it looked exactly like an empty extraction.
+    """
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"finish_reason": "", "prompt_tokens": None, "output_tokens": None}
+    cands = data.get("candidates") or []
+    usage = data.get("usageMetadata") or {}
+    return {
+        "finish_reason": str((cands[0].get("finishReason") if cands else "") or ""),
+        "prompt_tokens": usage.get("promptTokenCount"),
+        "output_tokens": usage.get("candidatesTokenCount"),
+    }
+
+
 def _parse_extraction_json(resp: requests.Response) -> Optional[dict[str, Any]]:
     data = resp.json()
     candidates = data.get("candidates", [])
@@ -639,7 +698,7 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
     if use_file_api:
         uri = _upload_pdf_file(pdf_bytes, filename, api_key)
         if not uri:
-            return Extraction(doc_status="empty_extraction")
+            return Extraction(doc_status="request_failed")
         parts.append({"fileData": {"mimeType": "application/pdf", "fileUri": uri}})
     else:
         parts.append(
@@ -659,14 +718,30 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
             "responseSchema": EXTRACTION_SCHEMA,
         },
     }
-    url = GEMINI_URL_TEMPLATE.format(model=GEMINI_MODEL, key=api_key)
+    # Read the module variable once, here: the model in the request URL is the
+    # model stamped on the rows, even if a caller swaps GEMINI_MODEL at runtime.
+    model = GEMINI_MODEL
+    url = GEMINI_URL_TEMPLATE.format(model=model, key=api_key)
     resp = gemini_request(url, payload)
     if resp is None:
-        return Extraction(doc_status="empty_extraction")
+        # transient (retries exhausted / non-retryable status): no reply to blame
+        return Extraction(doc_status="request_failed", model=model)
+    info = reply_info(resp)
+    if info["finish_reason"] == "MAX_TOKENS":
+        log.warning("%s: Gemini reply cut at the output limit (prompt %s, output %s tokens)",
+                    filename, info["prompt_tokens"], info["output_tokens"])
+        return Extraction(doc_status="truncated", model=model, **info)
     raw = _parse_extraction_json(resp)
     if not raw:
-        return Extraction(doc_status="empty_extraction")
-    return _extraction_from_json(raw)
+        log.warning("%s: no usable JSON in the Gemini reply (finishReason=%s, output %s tokens)",
+                    filename, info["finish_reason"] or "?", info["output_tokens"])
+        return Extraction(doc_status="empty_extraction", model=model, **info)
+    ext = _extraction_from_json(raw)
+    ext.model = model
+    ext.finish_reason = info["finish_reason"]
+    ext.prompt_tokens = info["prompt_tokens"]
+    ext.output_tokens = info["output_tokens"]
+    return ext
 
 
 def _extraction_from_json(raw: dict[str, Any]) -> Extraction:

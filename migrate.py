@@ -122,6 +122,33 @@ FIGURE_EXTRA_COLUMNS: list[tuple[str, str]] = [
 ]
 
 
+# Extractions that came back unusable (reply cut at the output limit, no
+# usable JSON), keyed by content hash. A failed PDF is not in `sources`, so it
+# used to be re-sent (and paid for) on every run; batch_ingest skips it after
+# MAX_EXTRACTION_ATTEMPTS until --retry-failed. Transient request failures are
+# not recorded here. The Postgres twin is created by pg_migrate.py --apply.
+FAILURES_DDL = """
+CREATE TABLE IF NOT EXISTS extraction_failures (
+    pdf_sha1 TEXT PRIMARY KEY,
+    pdf_filename TEXT,
+    reason TEXT,
+    attempts INTEGER,
+    finish_reason TEXT,
+    output_tokens INTEGER,
+    last_attempt_at TEXT
+);
+"""
+
+
+def ensure_failures_table(conn: sqlite3.Connection) -> bool:
+    """Create `extraction_failures` if missing. Idempotent; True if created."""
+    existed = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extraction_failures'"
+    ).fetchone() is not None
+    conn.executescript(FAILURES_DDL)
+    return not existed
+
+
 def ensure_figures_table(conn: sqlite3.Connection) -> bool:
     """Create the `figures` table + index if missing, and add any missing
     FIGURE_EXTRA_COLUMNS to an existing one. Idempotent; True if created."""
@@ -275,6 +302,7 @@ def migrate(db_path: Path, backup: bool = True) -> dict[str, list[str]]:
         else:
             result["sources"] = []
         result["figures"] = ["created"] if ensure_figures_table(conn) else []
+        result["extraction_failures"] = ["created"] if ensure_failures_table(conn) else []
         conn.commit()
     finally:
         conn.close()
@@ -300,7 +328,7 @@ def main() -> int:
             print(f"{table}: already up to date")
         elif table == "sources":
             print(f"{table}: rebuilt -> {added[0]}")
-        elif table == "figures":
+        elif table in ("figures", "extraction_failures"):
             print(f"{table}: table created")
         else:
             print(f"{table}: added {len(added)} columns: {', '.join(added)}")

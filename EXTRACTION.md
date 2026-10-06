@@ -216,8 +216,18 @@ a discard pile. Corrected rows can be re-admitted with
 `python batch_ingest.py --promote review_queue.csv` (sets `status='ok'`).
 
 Document-level outcomes that produce **no** rows: `scanned_no_text` (image-only
-PDF, Task 10), `empty_extraction`, `skipped_seen_sha1` (recorded in the run
-report / `sources` table).
+PDF, Task 10), `empty_extraction` (a reply came back without usable JSON or
+materials), `truncated` (the reply was cut at the output limit,
+`finishReason=MAX_TOKENS`), `request_failed` (no reply: retries exhausted or
+the File API upload failed), `skipped_seen_sha1` (recorded in the run report
+/ `sources` table).
+
+`truncated` and `empty_extraction` are recorded per `pdf_sha1` in the
+`extraction_failures` table (reason, attempts, finishReason, output tokens).
+After `MAX_EXTRACTION_ATTEMPTS` (2) the PDF is skipped as
+`skipped_failed:<reason>:<n>x` instead of being re-sent and paid for on every
+run; `--retry-failed` re-sends it. A later success deletes the record.
+`request_failed` is transient and not recorded.
 
 ## Classification (Task 5)
 
@@ -293,6 +303,16 @@ all columns up front.
 `gemini_request()` retries 429/5xx and connection errors with bounded
 exponential backoff, honoring `Retry-After` — mirrored from
 `pdf_crawler.http_get()`. `temperature=0` throughout.
+
+The API key travels in the `x-goog-api-key` header: `_request_with_retry`
+takes any `key=` query parameter out of the URL before the request, so the URL
+that `requests` writes into exception text (and from there into logs and the
+`gemini_error:` run-report entry) never carries it; `redact_key()` masks one
+anyway. Every reply's `finishReason` and token counts are read
+(`reply_info`) and kept on the `Extraction`. The model stamped on rows is the
+model in the request URL, read when the call is made (a runtime swap of
+`extraction.GEMINI_MODEL` used to leave rows stamped with the import-time
+model).
 
 ## Config / env
 

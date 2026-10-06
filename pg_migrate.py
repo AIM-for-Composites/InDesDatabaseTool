@@ -74,6 +74,8 @@ def main() -> int:
             print("  sources table: missing")
         print(f"  figures table: "
               f"{'present' if pg_mirror.figures_table_exists(conn) else 'missing'}")
+        print(f"  extraction_failures table: "
+              f"{'present' if pg_mirror.failures_table_exists(conn) else 'missing'}")
 
         # ---------- plan ----------
         print("\n=== Plan ===")
@@ -106,6 +108,10 @@ def main() -> int:
             any_change = True
             print("  CREATE TABLE figures (crop provenance + image_bytes; "
                   "--figures/--link-figures with --pg refuse to run until this exists)")
+        if not pg_mirror.failures_table_exists(conn):
+            any_change = True
+            print("  CREATE TABLE extraction_failures (unusable Gemini replies per "
+                  "pdf_sha1, so they are not re-sent every run)")
         if not any_change:
             print("  Nothing to do — schema already migrated.")
 
