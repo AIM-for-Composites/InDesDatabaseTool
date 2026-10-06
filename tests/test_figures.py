@@ -136,11 +136,11 @@ TEXT_JSON = {"materials": [
     {"material_name": "PPS composite", "material_abbreviation": "PPS", "material_class": "Composite",
      "trade_grade": "", "manufacturer": "", "matrix": "PPS", "fiber": "carbon", "fiber_volume_fraction": "",
      "properties": [{"section": "Mechanical", "property_name": "Tensile strength", "value_raw": "608",
-                     "unit": "MPa", "source_quote": "Average tensile strength (608 MPa)", "page": 7}]},
+                     "unit": "MPa", "source_quote": "Average tensile strength (608 MPa)", "page": 1}]},
     {"material_name": "PEKK composite", "material_abbreviation": "PEKK", "material_class": "Composite",
      "trade_grade": "", "manufacturer": "", "matrix": "PEKK", "fiber": "carbon", "fiber_volume_fraction": "",
      "properties": [{"section": "Mechanical", "property_name": "Tensile strength", "value_raw": "824",
-                     "unit": "MPa", "source_quote": "PEKK composite (824 MPa", "page": 7}]},
+                     "unit": "MPa", "source_quote": "PEKK composite (824 MPa", "page": 1}]},
 ]}
 
 MINING_JSON = {

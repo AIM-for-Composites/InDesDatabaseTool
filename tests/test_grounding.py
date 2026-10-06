@@ -78,11 +78,12 @@ def test_grounded_on_cited_page_is_clean_ok():
     assert p.flag_reason == ""
 
 
-def test_off_page_fallback_stays_ok_but_records_soft_reason():
+def test_off_page_fallback_is_review_status():
+    # A4: was 'ok' with a soft note; the cited page is wrong -> review
     p = Property(section="Mechanical", property_name="Tensile strength", value_raw="100",
                  unit="MPa", page=1, value_num=100.0)
     verify_against_text(_ext(p), ["intro", "tensile strength 100 MPa"])
-    assert p.status == "ok"
+    assert p.status == "off_page"
     assert "grounded_off_page" in p.flag_reason
 
 
@@ -95,13 +96,23 @@ def test_hallucinated_short_value_is_unverified():
     assert "value_not_in_pdf_text" in p.flag_reason
 
 
-def test_quote_fallback_records_soft_reason():
-    p = Property(section="Mechanical", property_name="Tensile strength", value_raw="1.2e3",
+def test_quote_fallback_is_review_status():
+    # A5: was 'ok'. The value is in the quote, the quote's start is on the
+    # page, the value itself is not (glued footnote mark): quote_only.
+    p = Property(section="Mechanical", property_name="Tensile strength", value_raw="1200",
                  unit="MPa", page=1, value_num=1200.0,
-                 source_quote="tensile strength of 1200 MPa was measured")
-    verify_against_text(_ext(p), ["The tensile strength of 1200 MPa was measured."])
-    assert p.status == "ok"
+                 source_quote="tensile strength of the laminate was 1200 MPa")
+    verify_against_text(_ext(p), ["The tensile strength of the laminate was 12001 MPa."])
+    assert p.status == "quote_only"
     assert "grounded_via_quote" in p.flag_reason
+
+
+def test_short_quote_never_grounds():
+    # A5: a two-character quote used to ground anything that contains it
+    p = Property(section="Thermal", property_name="Tg", value_raw="143", unit="°C",
+                 page=1, value_num=143.0, source_quote="Tg")
+    verify_against_text(_ext(p), ["Tg was measured by DSC."])
+    assert p.status == "unverified"
 
 
 def test_precedence_unit_review_after_grounding():
@@ -111,8 +122,10 @@ def test_precedence_unit_review_after_grounding():
     assert p.status == "unit_review"
 
 
-def test_no_page_texts_skips_grounding():
+def test_no_page_texts_is_unchecked_not_ok():
+    # was: status ok with no check at all (PyMuPDF missing / PDF won't open)
     p = Property(section="Mechanical", property_name="Tensile strength", value_raw="100",
                  unit="MPa", page=1, value_num=100.0)
     verify_against_text(_ext(p), [])
-    assert p.status == "ok"
+    assert p.status == "unchecked"
+    assert "no_pdf_text" in p.flag_reason

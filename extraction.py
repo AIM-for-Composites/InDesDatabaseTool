@@ -34,6 +34,7 @@ import base64
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -874,19 +875,61 @@ def _clean_number(tok: str) -> Optional[float]:
         return None
 
 
-def parse_value_raw(value_raw: str) -> tuple[Optional[float], Optional[float], Optional[float], str]:
-    """Parse a printed value into (value_num, value_min, value_max, qualifier).
+# '2.5 x 10^3', '2.5 × 10^-8', '3.1×10-8' (a superscript exponent arrives as
+# '^-8' after _prep_numeric_text) -> '2.5e3'. The exponent needs a '^' or a
+# sign so a dimension like '2 x 100' or '2 x 10 mm' is left alone.
+_SCI_TIMES_RE = re.compile(
+    r"(\d*\.?\d+)\s*[x×*·]\s*10\s*(?:\^\s*([-+]?\d+)|([-+]\d+))(?!\d)", re.IGNORECASE)
+# A comma between digits that cannot be a thousands separator is a decimal
+# comma: '0,496', '3,5', '12,75', '12345,6'. '1,200' stays thousands.
+_DECIMAL_COMMA_RE = re.compile(r"(?<![\d,.])(\d+),(\d+)(?![\d,]|\.\d)")
 
-    Handles ranges ('100-120', '100 to 120'), qualifiers ('<= -18', '~3.5'),
-    plus-minus ('5.0 +/- 0.2'), thousands separators and scientific notation.
-    """
-    if not value_raw:
-        return None, None, None, ""
-    s = unicodedata.normalize("NFKC", value_raw).strip()
+
+def _decimal_comma(m: "re.Match[str]") -> str:
+    whole, frac = m.group(1), m.group(2)
+    if whole.startswith("0") or len(frac) != 3 or len(whole) > 3:
+        return f"{whole}.{frac}"
+    return m.group(0)
+
+
+def _prep_numeric_text(text: str) -> str:
+    """Fold a printed value into plain ASCII number syntax: superscript
+    exponents, NFKC, typographic minus/dashes, 'x 10^n' and decimal commas."""
+    s = _SUPERSCRIPT_RE.sub(lambda m: "^" + m.group(1).translate(_SUP_TRANS), text)
+    s = unicodedata.normalize("NFKC", s).strip()
     # NFKC does NOT fold the typographic minus (U+2212) or dashes to '-'. PDFs
     # typeset negatives and ranges with them, so without this a Tg of '−60 °C'
     # parses as +60 and '20−30' loses its range. Same folding as _normalize_text.
     s = s.replace("−", "-").replace("–", "-").replace("—", "-")
+    s = _SCI_TIMES_RE.sub(lambda m: f"{m.group(1)}e{m.group(2) or m.group(3)}", s)
+    return _DECIMAL_COMMA_RE.sub(_decimal_comma, s)
+
+
+# A number as printed in a value: not glued to a letter on its left, so the
+# '2' of 'kJ/m2' or the '6' of 'C6' is not read as part of the value.
+_VALUE_NUM_RE = re.compile(rf"(?<![A-Za-z^])(?:{_NUM_RE.pattern})")
+
+
+def value_numbers(value_raw: str) -> list[float]:
+    """Every number printed in `value_raw`, in order (unit digits excluded)."""
+    out: list[float] = []
+    for tok in _VALUE_NUM_RE.findall(_prep_numeric_text(value_raw or "")):
+        v = _clean_number(tok)
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def parse_value_raw(value_raw: str) -> tuple[Optional[float], Optional[float], Optional[float], str]:
+    """Parse a printed value into (value_num, value_min, value_max, qualifier).
+
+    Handles ranges ('100-120', '100 to 120'), qualifiers ('<= -18', '~3.5'),
+    plus-minus ('5.0 +/- 0.2'), thousands separators, decimal commas ('0,496')
+    and scientific notation ('2.5e3', '2.5 x 10^3', '2.5 × 10⁻⁸').
+    """
+    if not value_raw:
+        return None, None, None, ""
+    s = _prep_numeric_text(value_raw)
 
     qualifier = ""
     for needle, canon in _QUALIFIER_MAP:
@@ -1275,6 +1318,11 @@ def canonicalize(prop: Property) -> tuple[str, Optional[float], Optional[str]]:
                 return (fam.display, None, f"unit_review:bad_temp_unit:{prop.unit}")
             q = _UREG.Quantity(rep, src)
             value_si = q.to("kelvin").magnitude
+            if not key:
+                # Assumed °C (the usual case), but a bare number may as well
+                # be K or °F: keep the guess and send it to review, like the
+                # pressure families' missing_unit.
+                return (fam.display, value_si, "unit_review:missing_unit")
             return (fam.display, value_si, None)
 
         # physical (pressure, density, ...)
@@ -1320,6 +1368,37 @@ def _canonical_value(prop: Property, fam: _Family) -> Optional[float]:
         return q.to(fam.canonical).magnitude
     except Exception:
         return None
+
+
+def _same_number(a: float, b: float) -> bool:
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def value_mismatch(prop: Property) -> Optional[str]:
+    """Is every number the model returned (value_num/min/max) printed in
+    value_raw? Grounding checks value_raw; value_si, the range check and every
+    consumer read value_num. A model that prints '2410' and returns 2140 used to
+    pass. Returns a reason, or None when the numbers agree.
+
+    Accepted: any number printed in value_raw, the parsed num/min/max, and a
+    value_num inside a printed range (a midpoint the model chose to give).
+    """
+    claimed = [(n, v) for n, v in (("value_num", prop.value_num),
+                                   ("value_min", prop.value_min),
+                                   ("value_max", prop.value_max)) if v is not None]
+    if not claimed:
+        return None
+    num, lo, hi, _ = parse_value_raw(prop.value_raw)
+    printed = [x for x in (num, lo, hi) if x is not None] + value_numbers(prop.value_raw)
+    if not printed:
+        return "value_mismatch:no_number_in_value_raw"
+    for name, v in claimed:
+        if any(_same_number(v, p) for p in printed):
+            continue
+        if name == "value_num" and lo is not None and hi is not None and lo <= v <= hi:
+            continue
+        return f"value_mismatch:{name}={v:g}!~{prop.value_raw}"
+    return None
 
 
 def plausibility_problem(prop: Property) -> Optional[str]:
@@ -1406,14 +1485,82 @@ def _grounded(needle: str, haystacks: list[str]) -> bool:
     return any(n in h for h in haystacks)
 
 
-def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extraction:
-    """Ground each property's value in the PDF text (Task 1).
+# Row status by precedence: every check runs and every reason is kept in
+# flag_reason; the row's status is the first entry here that some check
+# raised ('ok' when none did). Running all checks matters for the review
+# queue: a row that failed grounding used to skip the unit and range checks,
+# so a reviewer never saw that it was also in the wrong unit.
+STATUS_PRECEDENCE = (
+    "empty_value",      # nothing to check
+    "value_mismatch",   # value_num/min/max are not the printed value_raw
+    "unverified",       # value not found in the PDF text
+    "unchecked",        # no PDF text to check against (never 'ok' unchecked)
+    "quote_only",       # value not found; only the quote (>= 20 chars, holding the value) was
+    "off_page",         # value found, but not on the cited page
+    "unit_review",      # unit missing / wrong dimension for the family
+    "out_of_range",     # outside the family's plausible band after conversion
+)
 
-    For every property: if `value_raw` (or a chunk of `source_quote`) appears on
-    the cited page (falling back to any page), mark `status='ok'`; otherwise
-    `status='unverified'`. Also folds in empty-value, unit, and range checks,
-    using this precedence:
-        empty_value > unverified > unit_review > out_of_range > ok
+
+def _status_from(raised: list[str]) -> str:
+    for s in STATUS_PRECEDENCE:
+        if s in raised:
+            return s
+    return "ok"
+
+
+# The quote fallback: a quote shorter than this ('Tg', 'Table 2') says nothing.
+MIN_QUOTE_FALLBACK_CHARS = 20
+# Leading number of a value printed with its unit ('2410 MPa', '≤ -18.0 °C').
+_VALUE_PREFIX_RE = re.compile(r"^[-+~<>=≤≥≈±.,\d\s/]*\d[-+~<>=≤≥≈±.,\d\s/eE]*")
+
+
+def _value_needle(value_raw: str) -> str:
+    """value_raw with a trailing unit split off, so the number is grounded on
+    digit boundaries: '2410 MPa' was a text needle and matched '12410 MPa'."""
+    v = value_raw.strip()
+    m = _VALUE_PREFIX_RE.match(v)
+    if m and m.end() < len(v):
+        core = m.group(0).rstrip().rstrip("eE").rstrip()
+        if re.search(r"\d", core):
+            return core
+    return v
+
+
+def _ground_value(prop: Property, norm_pages: list[str], reasons: list[str]) -> str:
+    """Value grounding: cited page, then any page, then the quote fallback.
+
+    Returns the path that grounded the value — 'cited_page', 'off_page',
+    'quote_only' — or '' when nothing did; the two weak paths also leave
+    their note in `reasons` (and set the row status: off_page / quote_only).
+    """
+    needle = _value_needle(prop.value_raw)
+    page_idx = (prop.page - 1) if prop.page else None
+    if page_idx is not None and 0 <= page_idx < len(norm_pages):
+        if _grounded(needle, [norm_pages[page_idx]]):
+            return "cited_page"
+    if _grounded(needle, norm_pages):
+        # The number IS in the PDF, but not where the row says. A missing or
+        # non-existent cited page is a wrong page too.
+        reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
+        return "off_page"
+    quote = prop.source_quote or ""
+    if len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS and _grounded(needle, [_normalize_text(quote)]):
+        # Value not found as printed (text-layer quirk), but a real-length quote
+        # that contains it is: weak evidence, sent to review.
+        if _grounded(quote[:40], norm_pages):
+            reasons.append("grounded_via_quote")
+            return "quote_only"
+    return ""
+
+
+def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extraction:
+    """Validate each property against the PDF text (Task 1).
+
+    Checks, all run on every row (see STATUS_PRECEDENCE for how the status
+    is picked and what each one means): empty value, value_num agrees with
+    value_raw, value grounded in the text (cited page first), unit, range.
+    With no PDF text the row is 'unchecked', never 'ok'.
     """
     if not page_texts:
         norm_pages: list[str] = []
@@ -1428,52 +1575,39 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
             prop.value_si = value_si
 
             reasons: list[str] = []
-            status = "ok"
+            raised: list[str] = []
 
             if _empty_value(prop):
-                status = "empty_value"
+                raised.append("empty_value")
                 reasons.append("empty_value")
             else:
-                # grounding
-                if norm_pages:
-                    page_idx = (prop.page - 1) if prop.page else None
-                    page_in_range = page_idx is not None and 0 <= page_idx < len(norm_pages)
-                    cited = [norm_pages[page_idx]] if page_in_range else []
-                    if page_idx is not None and not page_in_range:
-                        # A cited page that doesn't exist is a wrong page too:
-                        # ground anywhere, but say so.
-                        found = _grounded(prop.value_raw, norm_pages)
-                        if found:
-                            reasons.append("grounded_off_page")
-                    else:
-                        found = _grounded(prop.value_raw, cited or norm_pages)
-                    if not found and cited:
-                        # Fallback: any page. Still grounded (the number IS in
-                        # the PDF) but the cited page was wrong — record it as
-                        # a soft reason so reviewers can see the weaker chain.
-                        found = _grounded(prop.value_raw, norm_pages)
-                        if found:
-                            reasons.append("grounded_off_page")
-                    if not found and prop.source_quote:
-                        chunk = prop.source_quote[:40]
-                        found = _grounded(chunk, norm_pages)
-                        if found:
-                            reasons.append("grounded_via_quote")
-                    if not found:
-                        status = "unverified"
+                mismatch = value_mismatch(prop)
+                if mismatch:
+                    raised.append("value_mismatch")
+                    reasons.append(mismatch)
+                if not norm_pages:
+                    # PyMuPDF missing or the PDF would not open: nothing was
+                    # checked, so the row must not read as verified.
+                    raised.append("unchecked")
+                    reasons.append("no_pdf_text")
+                else:
+                    level = _ground_value(prop, norm_pages, reasons)
+                    if not level:
+                        raised.append("unverified")
                         reasons.append("value_not_in_pdf_text")
-                # unit problem
-                if status == "ok" and unit_problem:
-                    status = "unit_review"
+                    elif level in ("off_page", "quote_only"):
+                        raised.append(level)
+                if unit_problem:
+                    raised.append("unit_review")
                     reasons.append(unit_problem)
-                # plausibility (only meaningful once unit is sane)
-                if status == "ok":
-                    rng = plausibility_problem(prop)
-                    if rng:
-                        status = "out_of_range"
-                        reasons.append(rng)
+                # plausibility_problem returns None when the unit cannot be
+                # converted, so it is safe to run next to a unit problem.
+                rng = plausibility_problem(prop)
+                if rng:
+                    raised.append("out_of_range")
+                    reasons.append(rng)
 
-            prop.status = status
+            prop.status = _status_from(raised)
             prop.flag_reason = "; ".join(reasons)
     verify_processes(extraction, norm_pages)
     return extraction

@@ -174,14 +174,21 @@ Matching rules (2026-08 fixes):
 ## Per-row status (Task 4 — nothing is dropped)
 
 Every inserted row carries a `status` and (when not `ok`) a `flag_reason`.
-Precedence when several issues apply: `empty_value` → `unverified` →
-`unit_review` → `out_of_range` → `ok`.
+Every check runs on every row and **every** reason is kept in `flag_reason`
+(`; `-joined); the status is the first one raised in this precedence
+(`extraction.STATUS_PRECEDENCE`, validation fixes of 6 Oct 2026):
+`empty_value` → `value_mismatch` → `unverified` → `unchecked` → `quote_only`
+→ `off_page` → `unit_review` → `out_of_range` → `ok`.
 
 | status | meaning |
 |--------|---------|
-| `ok` | grounded in the PDF, unit sane, value in range |
+| `ok` | value grounded **on the cited page**, `value_num` agrees with `value_raw`, unit sane, value in range |
+| `value_mismatch` | `value_num` / `value_min` / `value_max` are not the number printed in `value_raw` (a model that prints `2410` and returns 2140) |
 | `unverified` | value (and `source_quote`) not locatable in the PDF text (Task 1) — **never** silently trusted |
-| `unit_review` | unit missing or dimensionally wrong for the property family |
+| `unchecked` | no PDF text to check against (PyMuPDF missing, PDF would not open) — never `ok` without a check |
+| `quote_only` | value not found as printed; only a `source_quote` of ≥ 20 characters that contains the value was (`grounded_via_quote`) |
+| `off_page` | value found, but not on the cited page — or the cited page does not exist or is missing (`grounded_off_page`) |
+| `unit_review` | unit missing or dimensionally wrong for the property family (a bare temperature is assumed °C, converted, and still sent here as `missing_unit`) |
 | `out_of_range` | value implausible **after** unit conversion |
 | `empty_value` | value is blank / `n/a` / `-` / placeholder |
 | `figure_estimate` | read off a plot / table image by `figures.py` (`origin='figure'`); unit sane, value in range, but an **estimate** — never `ok` unless a human promotes it (see FIGURES.md) |
@@ -197,12 +204,12 @@ Grounding matches purely numeric values on **digit boundaries** — a value of
 on the page (`70 – 75`, `– 2250`, `2818 -0.46`) — the needle tolerates that;
 superscript footnote digits (`776¹`) and a sentence-ending `.` are boundaries;
 a needle with no digit (`–`, `.`, `e`) never grounds, and a lone typographic
-dash in `value_raw` is an `empty_value`. An `ok` row can additionally carry a
-*soft* reason in `flag_reason` that does not change its status:
-`grounded_off_page` (the value is in the PDF but not on the cited page — or
-the cited page number doesn't exist) or `grounded_via_quote` (only the
-`source_quote` was found). Reviewers can grep for these to inspect the weaker
-provenance chains.
+dash in `value_raw` is an `empty_value`. A unit printed inside `value_raw`
+(`2410 MPa`) is split off first, so the number still grounds on digit
+boundaries (it used to be a plain substring and matched `12410 MPa`). Until
+6 Oct 2026 the two weak paths (`grounded_off_page`, `grounded_via_quote`)
+left the row `ok` with a soft note; they are now the review statuses
+`off_page` and `quote_only`.
 
 `review_queue.csv` is a `SELECT … WHERE status != 'ok'` **view** over the DB, not
 a discard pile. Corrected rows can be re-admitted with

@@ -195,14 +195,18 @@ def test_sentence_end_and_superscript_footnotes():
 # [10] cited page out of range records the soft reason
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("page, reason", [(2, ""), (1, "grounded_off_page"),
-                                          (99, "grounded_off_page"), (None, "")])
-def test_out_of_range_page_soft_reason(page, reason):
+# Validation fix A4 (6 Oct 2026): a wrong, impossible or missing page is a
+# review status (off_page), no longer 'ok' with a soft note.
+@pytest.mark.parametrize("page, status, reason", [
+    (2, "ok", ""), (1, "off_page", "grounded_off_page"),
+    (99, "off_page", "grounded_off_page"),
+    (None, "off_page", "grounded_off_page:no_page_cited")])
+def test_out_of_range_page_soft_reason(page, status, reason):
     p = Property(section="M", property_name="Tensile Modulus", value_raw="3.5", unit="GPa",
                  page=page, value_num=3.5)
     verify_against_text(E.Extraction(materials=[E.Material(material_name="PEEK", properties=[p])]),
                         ["Intro page.", "Tensile modulus 3.5 GPa per ISO 527."])
-    assert p.status == "ok" and p.flag_reason == reason
+    assert p.status == status and p.flag_reason == reason
 
 
 # ---------------------------------------------------------------------------
