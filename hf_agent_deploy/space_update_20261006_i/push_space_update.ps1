@@ -11,7 +11,7 @@
 $ErrorActionPreference = "Stop"
 $space  = "https://huggingface.co/spaces/aim4composites/AutonomousAgent"
 $base   = "3d349536d7ed574086733abaa73ac497da07d18b"
-$target = "18162f2ec5d75e7357e820931903f75a4676f199"
+$target = "e7363b2abb31a29113c3ba54468b80d5ad3dcda6"
 $bundle = Join-Path $PSScriptRoot "space_update_20261006_i.bundle"
 $work   = Join-Path $env:TEMP ("AutonomousAgent_push_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
 if (-not (Test-Path $bundle)) { throw "bundle not found next to this script: $bundle" }
@@ -27,7 +27,7 @@ git -c core.autocrlf=false merge --ff-only update
 $now = (git rev-parse HEAD).Trim()
 if ($now -ne $target) { throw "unexpected HEAD after fast-forward: $now" }
 git tag -a deploy-20261006-i $now -m "Update h + i (fix plan of 6 Oct 2026, phases 5 and 6)"
-git log --oneline -18
+git log --oneline -25
 Write-Host "Pushing branch and tags ..."
 git push origin HEAD:main
 git push origin deploy-20261005-kg2 deploy-20261006-i

@@ -1,9 +1,9 @@
 diff --git a/OPERATIONS.md b/OPERATIONS.md
 new file mode 100644
-index 0000000..ee08af8
+index 0000000..4099910
 --- /dev/null
 +++ b/OPERATIONS.md
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,117 @@
 +# Operating the agent Space (update "i", 6 Oct 2026)
 +
 +How the robustness pieces of update "i" (fix plan of 6 Oct 2026, phases 5 and 6) are switched on, read and
@@ -16,7 +16,8 @@ index 0000000..ee08af8
 +| `AGENT_ALERT_WEBHOOK_URL` | secret | Alerts go here as one JSON POST (`text` for Slack, `content` for Discord). Without it, problems are only written to the event log. | unset |
 +| `AGENT_BACKUP_REPO` | secret | Private Hugging Face dataset for the nightly backup, e.g. `aim4composites/agent-backups`. Created private if missing. | unset (no backup) |
 +| `HF_TOKEN` | secret | Write token for that dataset. | unset |
-+| `AGENT_GEMINI_FALLBACK_MODEL` | variable | Second stable text model (6.10). Preview / experimental names are refused. | unset (off) |
++| `AGENT_GEMINI_FALLBACK_MODEL` | variable | Second stable text model (6.10), also the second-reading model. Preview / experimental names are refused. | unset (off) |
++| `AGENT_SECOND_READING_PER_DAY` | variable | Weak rows a day that get a second reading of their cited page by the fallback model (6.12). Measure first: `python -m eval --second-reading` in the pipeline repo. | 0 (off) |
 +| `AGENT_HEALTH_MINUTES` | variable | Health job interval; 0 turns it off. | 15 |
 +| `AGENT_FAILURE_STOP_AFTER` | variable | Same-class failed cycles in a row before the scheduler pauses; 0 = never. | 3 |
 +| `AGENT_PROBE_HOURS` | variable | Hours between probes while paused. | 3 |
@@ -52,6 +53,24 @@ index 0000000..ee08af8
 +or a connection (database); for other classes one cycle is let through. A passing probe lifts the pause; a
 +cycle that then fails the same way pauses again at once. To lift it by hand: Health → **Resume now**, or a
 +successful **Run now** in Run Control.
++
++## Review decisions
++
++The Review Queue page decides one row at a time: promote (status ok), correct (enter the right value; it is
++re-checked for unit and range, and only passes become ok), reject (out of the queue for good). A reviewer name is
++required and stored with the time; the original flag reason is kept. Every decision first copies the row's
++previous values into `row_history`, so a batch can be undone from the pipeline repo:
++`python undo_changes.py undo --by <name> --since <time> --apply`. The page no longer promotes a whole PDF at once
++and never figure estimates in bulk.
++
++## Second reading (off by default)
++
++With `AGENT_SECOND_READING_PER_DAY` > 0 and a fallback model set, after each cycle up to the day's remaining
++budget of weak rows (value only off the cited page, only through its quote, a short number without a unit or
++property word nearby, a bare table cell) get one question to the fallback model about their cited page's stored
++text. Agreement or disagreement is appended to the row's flag reason (`second_reading:agree:<model>` /
++`second_reading:disagree:<model>:<value>`); the status never changes. Readings are in `second_readings`; the
++Health page shows the last week's verdicts.
 +
 +## Staging cycle (before new code writes to the shared tables)
 +
@@ -807,10 +826,10 @@ index 0000000..ce2bc21
 +    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 +    raise SystemExit(main())
 diff --git a/agent/config.py b/agent/config.py
-index 83bd9bf..9bf395e 100644
+index 83bd9bf..ce914e1 100644
 --- a/agent/config.py
 +++ b/agent/config.py
-@@ -161,6 +161,13 @@ DEFAULTS = {
+@@ -161,6 +161,18 @@ DEFAULTS = {
      # classify call per PDF is an easy task for the Lite model.
      "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
      "gemini_vision_model": os.environ.get("GEMINI_VISION_MODEL", "").strip(),
@@ -821,10 +840,15 @@ index 83bd9bf..9bf395e 100644
 +    # (extraction.text_model()), and an alert goes out; then the primary is
 +    # tried again. "" = off. Preview / experimental names are refused.
 +    "gemini_fallback_model": os.environ.get("AGENT_GEMINI_FALLBACK_MODEL", "").strip(),
++    # Second reading of weak rows (fix plan 6.12): at most this many rows a
++    # day get an independent reading of their cited page by the fallback
++    # model above (agreement / disagreement noted on the row, status never
++    # changed). 0 = off (the default); also off without a fallback model.
++    "second_reading_per_day": _i("AGENT_SECOND_READING_PER_DAY", 0),
      # Daily Gemini budget in USD (update "h", 5 Oct 2026; 0 = no limit). Once
      # today's (UTC) cost of the runs reaches it, cycles start no download and
      # no extraction until 00:00 UTC; PDFs already on disk wait. Cost is known
-@@ -244,6 +251,11 @@ DISCOVERY_SOFT_MINUTES = _f("AGENT_DISCOVERY_SOFT_MINUTES", 37.0)
+@@ -244,6 +256,11 @@ DISCOVERY_SOFT_MINUTES = _f("AGENT_DISCOVERY_SOFT_MINUTES", 37.0)
  # X-RateLimit-Remaining: 0, which the crawler's breaker reads as a spent
  # budget and closes the lane for an hour. 2.5 is enough on the personal tier.
  CORE_MIN_INTERVAL_S = _f("AGENT_CORE_MIN_INTERVAL_S", 6.5)
@@ -926,10 +950,10 @@ index 5b0cbcc..9381d75 100644
                  flush()                              # queued first ...
 diff --git a/agent/health.py b/agent/health.py
 new file mode 100644
-index 0000000..4c2c567
+index 0000000..a94e812
 --- /dev/null
 +++ b/agent/health.py
-@@ -0,0 +1,777 @@
+@@ -0,0 +1,787 @@
 +"""Health checks, alerts and the failure stop (update "i", 6 Oct 2026).
 +
 +Fix plan phase 6, items 6.1, 6.3, 6.4 (the facts the Health page shows) and
@@ -1336,7 +1360,7 @@ index 0000000..4c2c567
 +                cur.execute(f'SELECT COALESCE(status, \'ok\'), count(*) FROM "{t}" GROUP BY 1')
 +                for s, n in cur.fetchall():
 +                    by_status[s] = by_status.get(s, 0) + int(n)
-+                    if s != "ok":
++                    if s not in ("ok", "rejected"):
 +                        flagged += int(n)
 +            try:
 +                with conn.cursor() as cur:
@@ -1367,6 +1391,16 @@ index 0000000..4c2c567
 +        f["backup"] = {"repo": backup.BACKUP_REPO,
 +                       "last": agdb.get_state(conn, backup.STATE_KEY, None)}
 +
++    def second():
++        with conn.cursor() as cur:
++            cur.execute("SELECT to_regclass('second_readings')")
++            if cur.fetchone()[0] is None:
++                f["second_reading"] = None
++                return
++            cur.execute("SELECT verdict, count(*) FROM second_readings WHERE read_at >= now() - interval '7 days' "
++                        "GROUP BY 1")
++            f["second_reading"] = {v: int(n) for v, n in cur.fetchall()}
++
 +    def swallowed():
 +        r = _one(conn, "SELECT count(*), max(left(message, 160)) FROM agent_events WHERE node = %s "
 +                       "AND ts >= now() - interval '24 hours'", (agdb.SWALLOWED_NODE,))
@@ -1374,7 +1408,7 @@ index 0000000..4c2c567
 +
 +    for name, fn in (("runs", runs), ("spend", spend), ("rows", rows), ("lanes", breakers),
 +                     ("pause", pause), ("queue", queue), ("swallowed", swallowed),
-+                     ("backups", backups)):
++                     ("backups", backups), ("second_reading", second)):
 +        guarded(name, fn)
 +    return f
 +
@@ -1755,7 +1789,7 @@ index b2977d3..2b62e30 100644
  
  
 diff --git a/agent/orchestrator.py b/agent/orchestrator.py
-index 7344bdf..e8d9cf4 100644
+index 7344bdf..57400d8 100644
 --- a/agent/orchestrator.py
 +++ b/agent/orchestrator.py
 @@ -85,6 +85,69 @@ class AgentState(TypedDict, total=False):
@@ -2080,19 +2114,26 @@ index 7344bdf..e8d9cf4 100644
              if rec.get("_text_error"):
                  text_errors.append(f"{rec['filename']}: {rec['_text_error']}")
              if isinstance(exc, _NotStarted):
-@@ -1032,6 +1217,11 @@ def node_ingest(state: AgentState) -> AgentState:
+@@ -1032,9 +1217,17 @@ def node_ingest(state: AgentState) -> AgentState:
                  pdf_path.unlink(missing_ok=True)
                  continue
              results.append(result)
-+            if result.error and str(result.error).startswith("gemini_error") \
-+                    and _MODEL_FAILURE_RE.search(str(result.error)):
-+                model_failures.append(str(result.error))
++            err_text = str(result.error or "")
++            if ((err_text.startswith("gemini_error") and _MODEL_FAILURE_RE.search(err_text))
++                    or err_text == "request_failed"):
++                model_failures.append(err_text)
 +            elif not result.error:
 +                model_successes += 1
              if result.error:
                  final_error = str(result.error)
-                 if final_error.startswith("gemini_error"):
-@@ -1132,6 +1322,8 @@ def node_ingest(state: AgentState) -> AgentState:
+-                if final_error.startswith("gemini_error"):
++                # request_failed (synced pipeline, 6 Oct 2026): no reply at
++                # all after the retries — transient like a gemini_error.
++                if final_error.startswith(("gemini_error", "request_failed")):
+                     tries = agdb.bump_ingest_attempts(meta_conn, rec["filename"])
+                     if tries < C.MAX_INGEST_ATTEMPTS:
+                         # Transient (rate limit, 5xx, network): keep the PDF
+@@ -1132,6 +1325,8 @@ def node_ingest(state: AgentState) -> AgentState:
                                        "downloads resume next cycle",
                             node="ingest", run_id=state["run_id"])
  
@@ -2101,7 +2142,7 @@ index 7344bdf..e8d9cf4 100644
          # per-query yield bookkeeping happens in node_report (every cycle,
          # dry ones included) — rows per PDF are handed over here.
          state["rows_by_file"] = rows_by_file
-@@ -1139,8 +1331,12 @@ def node_ingest(state: AgentState) -> AgentState:
+@@ -1139,8 +1334,12 @@ def node_ingest(state: AgentState) -> AgentState:
          try:
              n_review = pg_mirror.export_review_queue(pg, C.REVIEW_CSV)
              m["review_rows"] = n_review
@@ -2116,7 +2157,7 @@ index 7344bdf..e8d9cf4 100644
      finally:
          pg.close()
          meta_conn.close()
-@@ -1205,13 +1401,20 @@ def _ingest_one(rec: dict, figure_opts, link_opts, stop: Optional[threading.Even
+@@ -1205,13 +1404,20 @@ def _ingest_one(rec: dict, figure_opts, link_opts, stop: Optional[threading.Even
          # The text first, on the clean private connection: it is kept even
          # when the Gemini call below hangs, fails or is never answered.
          sha1 = _keep_page_text(pg, rec, pdf_path)
@@ -2137,7 +2178,7 @@ index 7344bdf..e8d9cf4 100644
          if stop is not None and getattr(result, "quota", False):
              stop.set()          # set by the worker itself, before a queued PDF can start
          return rec, result, None
-@@ -1232,6 +1435,46 @@ def _ingest_one(rec: dict, figure_opts, link_opts, stop: Optional[threading.Even
+@@ -1232,6 +1438,46 @@ def _ingest_one(rec: dict, figure_opts, link_opts, stop: Optional[threading.Even
                  pass
  
  
@@ -2184,7 +2225,7 @@ index 7344bdf..e8d9cf4 100644
  def _keep_page_text(pg, rec: dict, pdf_path: Path) -> Optional[str]:
      """Keep the PDF's page text in agent_doc_text (unless it is already
      there: a document ingested before 5 Oct 2026 gets it the next time it is
-@@ -1390,21 +1633,21 @@ def _mark_queries_used(conn, state: AgentState) -> None:
+@@ -1390,21 +1636,21 @@ def _mark_queries_used(conn, state: AgentState) -> None:
      every one of the ~280 cycles discovered the identical 109 candidates
      (42 DOIs already registered, 66 URLs already final), "harvest dry"
      forever, while the Gemini-expanded queries piled up unreached.
@@ -2219,7 +2260,7 @@ index 7344bdf..e8d9cf4 100644
  
  
  def node_report(state: AgentState) -> AgentState:
-@@ -1419,6 +1662,8 @@ def node_report(state: AgentState) -> AgentState:
+@@ -1419,6 +1665,8 @@ def node_report(state: AgentState) -> AgentState:
  
          status = "error" if state.get("error") else "ok"
          report = dict(state.get("report") or {})
@@ -2230,10 +2271,10 @@ index 7344bdf..e8d9cf4 100644
                             run_id=state["run_id"])
 diff --git a/agent/review_q.py b/agent/review_q.py
 new file mode 100644
-index 0000000..08298aa
+index 0000000..d70e6ff
 --- /dev/null
 +++ b/agent/review_q.py
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,96 @@
 +"""The Review Queue's per-table query, shared by the page and the health job.
 +
 +The team's material tables follow the 34-column InDeS schema (no id column;
@@ -2259,11 +2300,15 @@ index 0000000..08298aa
 +        ("origin", "text"), ("figure_id", "text"),
 +        # processing route of the specimen (prompt 2.1; NULL on older rows)
 +        ("process_type", "text"), ("process_conditions", "text"),
-+        ("process_status", "text"))
++        ("process_status", "text"),
++        # validation bookkeeping (fix plan of 6 Oct 2026; NULL before the migration)
++        ("source_sha1", "text"), ("evidence_level", "text"), ("verifier_version", "text"))
 +
 +
 +def queue_select(table: str, have: dict, limit: int = 500) -> str:
-+    parts = []
++    # row_id: the address a per-row decision is applied to — id where the
++    # table has one, else the ctid (checked against the row's content first)
++    parts = ["id::text AS row_id" if "id" in have else "ctid::text AS row_id"]
 +    for col, typ in WANT:
 +        if col == "origin":
 +            parts.append("COALESCE(origin, 'text') AS origin" if col in have
@@ -2273,10 +2318,61 @@ index 0000000..08298aa
 +        else:
 +            parts.append(f"NULL::{typ} AS {col}")
 +    order = "extracted_at DESC NULLS LAST" if "extracted_at" in have else "source_pdf"
++    # a reviewer's decision is final: rejected rows leave the queue
 +    return (f"SELECT '{table}' AS table_name, {', '.join(parts)} FROM \"{table}\" "
-+            f"WHERE COALESCE(status, 'ok') <> 'ok' ORDER BY {order} LIMIT {int(limit)}")
++            f"WHERE COALESCE(status, 'ok') NOT IN ('ok', 'rejected') "
++            f"ORDER BY {order} LIMIT {int(limit)}")
++
++
++DECISIONS = ("promote", "correct", "reject")
++
++
++def apply_decisions(conn, decisions: list[dict], reviewer: str) -> int:
++    """Apply per-row review decisions (fix plan 2.5) with the pipeline's own
++    rules (batch_ingest.apply_review_rows: promote / correct, re-checked /
++    reject; who, when and the corrected value recorded; the original
++    flag_reason kept). Each decision carries the queue row's table_name,
++    row_id, source_sha1, property_name, value_raw (+ material_key, section,
++    test_condition, origin for the fallback match), review_action and
++    value_corrected. Never per PDF, never figure rows in bulk: one row each.
++    Returns the number of rows changed."""
++    import batch_ingest as _bi
++    import pg_mirror
++    if not (reviewer or "").strip():
++        raise ValueError("a reviewer name is required")
++    rows = []
++    for d in decisions:
++        # the page's editor names the column `decision`; a CSV-shaped dict `review_action`
++        action = str(d.get("review_action") or d.get("decision") or "").strip().lower()
++        if action not in DECISIONS:
++            continue
++        rows.append({"table_name": d.get("table_name"), "id": str(d.get("row_id") or ""),
++                     "source_sha1": d.get("source_sha1") or "", "source_pdf": d.get("source_pdf") or "",
++                     "property_name": d.get("property_name") or "", "value_raw": d.get("value_raw") or "",
++                     "material_key": d.get("material_key") or "", "section": d.get("section") or "",
++                     "test_condition": d.get("test_condition") or "", "origin": d.get("origin") or "text",
++                     "review_action": action, "value_corrected": str(d.get("value_corrected") or "").strip(),
++                     "reviewed_by": reviewer.strip()})
++    if not rows:
++        return 0
++    ids = {t: ("id" if pg_mirror._has_id_column(conn, t) else "ctid") for t in TABLES}
++    with conn.cursor() as cur:
++        def fetch(sql, params):
++            cur.execute(sql, params)
++            return cur.fetchall()
++
++        def execute(sql, params):
++            cur.execute(sql, params)
++            return cur.rowcount
++
++        n = _bi.apply_review_rows(rows, fetch, execute, ph="%s", reviewer=reviewer.strip(),
++                                  quote=pg_mirror._q, id_col=lambda t: ids.get(t, "id"),
++                                  history_json=("jsonb_build_object"
++                                                if pg_mirror.history_table_exists(conn) else None))
++    conn.commit()
++    return n
 diff --git a/agent/scheduler.py b/agent/scheduler.py
-index 5a6d2fb..b940cdc 100644
+index 5a6d2fb..511b95c 100644
 --- a/agent/scheduler.py
 +++ b/agent/scheduler.py
 @@ -35,7 +35,7 @@ from datetime import datetime, timezone
@@ -2288,16 +2384,17 @@ index 5a6d2fb..b940cdc 100644
  
  log = logging.getLogger("agent.scheduler")
  
-@@ -45,6 +45,8 @@ JOB_ID = "agent-cycle"
+@@ -45,6 +45,9 @@ JOB_ID = "agent-cycle"
  DISCOVERY_JOB_ID = "agent-discovery"
  DISCOVERY_NOW_ID = "agent-discovery-now"
  KG_JOB_ID = "kg-refresh"
 +HEALTH_JOB_ID = "agent-health"
 +BACKUP_JOB_ID = "agent-backup"
++SECOND_READING_JOB_ID = "agent-second-reading"
  MIN_INTERVAL_HOURS = 0.25
  # Cycles one job instance runs back to back while each overruns its interval
  # (2 days at 30 min) — a bound, not an expected value.
-@@ -237,12 +239,19 @@ def _dispatch_requested_pass() -> None:
+@@ -237,12 +240,20 @@ def _dispatch_requested_pass() -> None:
  def _cycle_job() -> None:
      job_start = _clock()
      for i in range(BACK_TO_BACK_MAX):
@@ -2314,10 +2411,11 @@ index 5a6d2fb..b940cdc 100644
              out = {}
 +        if not out.get("skipped"):              # another cycle held the lock: no new run
 +            health.after_cycle()
++            _dispatch_second_reading()
          if float(getattr(C, "KG_REFRESH_MINUTES", 0) or 0) > 0:
              # the graph follows the database: rebuild right after a cycle (the
              # pictures of new figures follow on the timer, off this thread)
-@@ -367,14 +376,76 @@ def sync_from_config() -> dict:
+@@ -367,14 +378,133 @@ def sync_from_config() -> dict:
          _ensure_kg_job(sched)
      except Exception:
          log.exception("could not schedule the knowledge-graph refresh")
@@ -2351,6 +2449,63 @@ index 5a6d2fb..b940cdc 100644
 +    if job is None:
 +        sched.add_job(_backup_job, "cron", hour=backup.BACKUP_HOUR_UTC, minute=17, id=BACKUP_JOB_ID)
 +        log.info("nightly backup at %02d:17 UTC to %s", backup.BACKUP_HOUR_UTC, backup.BACKUP_REPO)
++
++
++def second_reading_budget(conn, cfg: dict) -> int:
++    """Rows the second reading may still read today (UTC): 0 when it is off
++    (cap 0 or no stable fallback model)."""
++    cap = int(cfg.get("second_reading_per_day", 0) or 0)
++    if cap <= 0 or not orchestrator.fallback_model(cfg):
++        return 0
++    # not while the failure stop holds the cycles, nor past the daily budget
++    if health.paused(conn):
++        return 0
++    budget = float(cfg.get("budget_usd_per_day", 0) or 0)
++    if budget > 0 and agdb.cost_today_usd(conn) >= budget:
++        return 0
++    with conn.cursor() as cur:
++        cur.execute("SELECT to_regclass('second_readings')")
++        if cur.fetchone()[0] is None:
++            return cap
++        cur.execute("SELECT count(*) FROM second_readings WHERE read_at >= "
++                    "(date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')")
++        return max(0, cap - int(cur.fetchone()[0]))
++
++
++def _second_reading_job() -> None:
++    """Fix plan 6.12, off by default: today's remaining budget of weak rows
++    get a second reading by the fallback model (second_reading.py)."""
++    try:
++        conn = agdb.connect()
++        try:
++            cfg = agdb.get_config(conn)
++            left = second_reading_budget(conn, cfg)
++            if left <= 0 or not C.GEMINI_API_KEY:
++                return
++            import second_reading
++            out = second_reading.run(conn, orchestrator.fallback_model(cfg), C.GEMINI_API_KEY, left, apply=True)
++            if out.get("read"):
++                agdb.log_event(conn, f"second reading ({out['model']}): {out['read']} weak row(s) read — "
++                                     f"{out['agree']} agree, {out['disagree']} disagree, {out['not_found']} not "
++                                     f"found; tokens {out['tokens_in']:,} in / {out['tokens_out']:,} out",
++                               node="review")
++        finally:
++            conn.close()
++    except Exception as exc:
++        agdb.report_exception("second reading", exc)
++
++
++def _dispatch_second_reading() -> None:
++    try:
++        conn = agdb.connect()
++        try:
++            left = second_reading_budget(conn, agdb.get_config(conn))
++        finally:
++            conn.close()
++        if left > 0:
++            get_scheduler().add_job(_second_reading_job, id=SECOND_READING_JOB_ID, replace_existing=True)
++    except Exception:
++        log.exception("could not start the second reading")
 +
 +
 +def _manual_cycle_job() -> None:
@@ -2438,24 +2593,710 @@ index 43e4f2b..96f2974 100644
      ]
  }
  
+diff --git a/batch_ingest.py b/batch_ingest.py
+index e35017b..e52554a 100644
+--- a/batch_ingest.py
++++ b/batch_ingest.py
+@@ -73,6 +73,7 @@ from migrate import (
+     EXTRA_COLUMNS,
+     backfill_material_key_grade,
+     ensure_columns,
++    ensure_failures_table,
+     ensure_figures_table,
+     ensure_sources_sha1_unique,
+ )
+@@ -192,6 +193,8 @@ def init_db(path: Path) -> sqlite3.Connection:
+     ensure_sources_sha1_unique(conn)
+     # Figure provenance table (figure-mining phase; idempotent).
+     ensure_figures_table(conn)
++    # Unusable extractions per sha1, so they are not re-sent forever.
++    ensure_failures_table(conn)
+     conn.commit()
+     return conn
+ 
+@@ -278,6 +281,14 @@ def _row_values(row: PropertyRow) -> tuple:
+         "process_quote": row.process_quote or None,
+         "process_page": row.process_page,
+         "process_status": row.process_status or None,
++        # validation bookkeeping (6 Oct 2026): which rule the row passed and
++        # how strong its evidence is; the review trail starts empty.
++        "verifier_version": row.verifier_version or None,
++        "evidence_level": row.evidence_level or None,
++        "reviewed_by": None,
++        "reviewed_at": None,
++        "review_action": None,
++        "value_corrected": None,
+     }
+     return tuple(mapping[c] for c in _INSERT_COLS)
+ 
+@@ -501,6 +512,44 @@ def record_source(
+ # ---------------------------------------------------------------------------
+ 
+ 
++# A PDF whose extraction came back unusable this many times is skipped on
++# later runs (its reason is in `extraction_failures`) until --retry-failed.
++MAX_EXTRACTION_ATTEMPTS = 2
++# doc_status values that are the reply's fault and are worth remembering.
++_RECORDED_FAILURES = ("truncated", "empty_extraction")
++
++
++def failed_attempts(conn: sqlite3.Connection, sha1: str) -> tuple[int, str]:
++    """(attempts, reason) recorded for this PDF; (0, '') when none — also on
++    a connection not built by init_db (no extraction_failures table)."""
++    try:
++        r = conn.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = ?",
++                         (sha1,)).fetchone()
++    except sqlite3.OperationalError:
++        return (0, "")
++    return (int(r[0] or 0), r[1] or "") if r else (0, "")
++
++
++def record_failure(conn: sqlite3.Connection, pdf_path: Path, sha1: str, reason: str,
++                   finish_reason: str = "", output_tokens: Optional[int] = None) -> None:
++    ensure_failures_table(conn)
++    conn.execute(
++        "INSERT INTO extraction_failures (pdf_sha1, pdf_filename, reason, attempts, "
++        "finish_reason, output_tokens, last_attempt_at) VALUES (?, ?, ?, 1, ?, ?, datetime('now')) "
++        "ON CONFLICT(pdf_sha1) DO UPDATE SET attempts = attempts + 1, reason = excluded.reason, "
++        "finish_reason = excluded.finish_reason, output_tokens = excluded.output_tokens, "
++        "pdf_filename = excluded.pdf_filename, last_attempt_at = excluded.last_attempt_at",
++        (sha1, pdf_path.name, reason, finish_reason or None, output_tokens),
++    )
++
++
++def clear_failure(conn: sqlite3.Connection, sha1: str) -> None:
++    try:
++        conn.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = ?", (sha1,))
++    except sqlite3.OperationalError:
++        pass                                # no table: nothing recorded
++
++
+ def _empty_result(pdf_path: Path, started: float, error: str) -> PdfResult:
+     return PdfResult(
+         pdf=pdf_path.name,
+@@ -672,6 +721,7 @@ def process_pdf(
+     db: Any = None,
+     figure_opts: Optional[FigureOptions] = None,
+     link_opts: Optional[LinkOptions] = None,
++    retry_failed: bool = False,
+     *,
+     pre_extracted: Optional[Extraction] = None,
+ ) -> PdfResult:
+@@ -681,6 +731,8 @@ def process_pdf(
+     #
+     # pre_extracted: the text call's result obtained elsewhere (the Gemini
+     # Batch API); no text call is made here then.
++    # retry_failed: re-send a PDF whose extraction already failed
++    # MAX_EXTRACTION_ATTEMPTS times (--retry-failed).
+     db = db or sys.modules[__name__]
+     started = time.time()
+     pdf_bytes = pdf_path.read_bytes()
+@@ -710,6 +762,12 @@ def process_pdf(
+             result.elapsed_s = time.time() - started
+         return result
+ 
++    track_failures = hasattr(db, "failed_attempts")
++    if track_failures and not retry_failed:
++        attempts, reason = db.failed_attempts(conn, sha1)
++        if attempts >= MAX_EXTRACTION_ATTEMPTS:
++            return _empty_result(pdf_path, started, f"skipped_failed:{reason}:{attempts}x")
++
+     try:
+         extracted = (pre_extracted if pre_extracted is not None
+                      else extract_from_pdf(pdf_bytes, pdf_path.name, api_key))
+@@ -732,10 +790,17 @@ def process_pdf(
+         return _empty_result(pdf_path, started, "scanned_no_text")
+     if extracted.doc_status != "ok" or not extracted.materials:
+         # Billed even though nothing came back: keep the usage on the result.
+-        empty = _empty_result(pdf_path, started, "empty_extraction")
++        status = extracted.doc_status if extracted.doc_status != "ok" else "empty_extraction"
++        if track_failures and status in _RECORDED_FAILURES:
++            db.record_failure(conn, pdf_path, sha1, status, extracted.finish_reason,
++                              extracted.output_tokens)
++            conn.commit()
++        empty = _empty_result(pdf_path, started, status)
+         empty.tokens_in, empty.tokens_out = tokens_in, tokens_out
+         empty.tokens_thinking, empty.text_model = tokens_thinking, text_model_used
+         return empty
++    if track_failures:
++        db.clear_failure(conn, sha1)
+ 
+     # Ground every value against the PDF text (Task 1).
+     page_texts = extraction.pdf_page_texts(pdf_bytes)
+@@ -800,7 +865,9 @@ def process_pdf(
+ # ---------------------------------------------------------------------------
+ 
+ _REVIEW_COLUMNS = [
+-    "table_name", "source_pdf", "page", "status", "flag_reason",
++    # `table_name` + `id` identify the row: --promote matches on them (C3).
++    "table_name", "id", "source_pdf", "source_sha1", "page", "status", "flag_reason",
++    "evidence_level", "verifier_version",
+     "material_name", "material_key", "material_class", "section",
+     "property_name", "value_raw", "value_num", "unit", "unit_canonical",
+     "value_si", "test_condition", "source_quote", "comments",
+@@ -810,11 +877,20 @@ _REVIEW_COLUMNS = [
+     "origin", "figure_id",
+     # processing route of the specimen, so a reviewer sees how it was made
+     "process_type", "process_conditions", "process_status",
++    # Filled in by the reviewer (see promote_review_queue): review_action is
++    # promote | correct | reject ('' = promote, or correct when
++    # value_corrected is set); reviewed_by overrides --reviewer.
++    "review_action", "value_corrected", "reviewed_by",
+ ]
+ 
++# Rows a reviewer rejected stay out of 'ok' and out of the queue.
++REJECTED_STATUS = "rejected"
++REVIEW_ACTIONS = ("promote", "correct", "reject")
++
+ 
+ def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
+-    """Write review_queue.csv as SELECT ... WHERE status != 'ok' across tables."""
++    """Write review_queue.csv as SELECT ... WHERE status != 'ok' across tables
++    (rows a reviewer rejected are left out)."""
+     import csv
+ 
+     select_cols = [c for c in _REVIEW_COLUMNS if c != "table_name"]
+@@ -822,7 +898,7 @@ def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
+     for table in ALL_TABLES:
+         cur = conn.execute(
+             f"SELECT {', '.join(select_cols)} FROM {table} "
+-            f"WHERE IFNULL(status,'ok') != 'ok'"
++            f"WHERE IFNULL(status,'ok') NOT IN ('ok', '{REJECTED_STATUS}')"
+         )
+         for r in cur.fetchall():
+             rows.append([table, *r])
+@@ -834,43 +910,195 @@ def export_review_queue(conn: sqlite3.Connection, path: Path) -> int:
+     return len(rows)
+ 
+ 
+-def promote_review_queue(conn: sqlite3.Connection, path: Path) -> int:
+-    """Re-admit corrected rows from a review CSV as status='ok' (Task 4, optional).
++def _recheck_corrected(section: str, property_name: str, unit: str,
++                       corrected: str) -> tuple[Optional[str], dict[str, Any]]:
++    """Unit + range check of a reviewer's corrected value (the PDF text is not
++    at hand, so this is the part of the verifier that can run). Returns
++    (problem or None, the numeric columns to store)."""
++    prop = extraction.Property(section=section or "", property_name=property_name or "",
++                               value_raw=corrected, unit=unit or "")
++    extraction._fill_numeric(prop)
++    if extraction._representative_value(prop) is None:
++        return "no_number_in_correction", {}
++    unit_canonical, value_si, problem = extraction.canonicalize(prop)
++    problem = problem or extraction.plausibility_problem(prop)
++    return problem, {
++        "value": corrected, "value_num": prop.value_num, "value_min": prop.value_min,
++        "value_max": prop.value_max, "qualifier": prop.qualifier,
++        "unit_canonical": unit_canonical, "value_si": value_si,
++    }
++
+ 
+-    Matches on the full dedup grain — (table_name, source_pdf, material_key,
+-    section, property_name, test_condition, value_raw, origin) — and only
+-    touches rows whose status is not already 'ok', so promoting one flagged
+-    row cannot rewrite the flag_reason of an already-ok sibling in another
+-    section, and promoting a text row cannot silently bless the figure row
+-    that reports the same number (or vice versa). A CSV without an `origin`
+-    column (pre-figure-phase export) matches text rows only.
+-    Sets status='ok', flag_reason='promoted'.
++# Columns whose previous values go to row_history before a row is changed
++# in place (fix plan 6.14).
++HISTORY_COLS = ("status", "flag_reason", "evidence_level", "verifier_version", "value",
++                "value_num", "value_min", "value_max", "qualifier", "value_si", "unit_canonical",
++                "review_action", "value_corrected", "reviewed_by", "reviewed_at")
++
++
++def grain_guard(ph: str) -> str:
++    """SQL that pins a row to its whole dedup grain (+ origin). Used with a
++    ctid, which a different row can take over after an update and a page
++    prune: the address alone could hit a sibling row of the same PDF."""
++    return (f"COALESCE(source_sha1,'')={ph} AND COALESCE(material_key,'')={ph} "
++            f"AND COALESCE(section,'')={ph} AND COALESCE(property_name,'')={ph} "
++            f"AND COALESCE(test_condition,'')={ph} AND COALESCE(value_raw,'')={ph} "
++            f"AND COALESCE(origin,'text')={ph}")
++
++
++def grain_values(r: dict) -> tuple:
++    return ((r.get("source_sha1") or "").strip(), r.get("material_key") or "", r.get("section") or "",
++            r.get("property_name") or "", r.get("test_condition") or "", r.get("value_raw") or "",
++            (r.get("origin") or "text").strip() or "text")
++
++
++def record_history(execute, ph: str, quote, json_fn: str, table: str, where_sql: str,
++                   where_params: tuple, kind: str, by: str) -> int:
++    """Copy the current values of the rows `where_sql` selects into
++    row_history, in one INSERT ... SELECT, before the caller changes them.
++    `json_fn` = jsonb_build_object (Postgres) or json_object (SQLite)."""
++    pairs = ", ".join(f"'{c}', {c}" for c in HISTORY_COLS)
++    return execute(
++        "INSERT INTO row_history (table_name, source_sha1, material_key, section, property_name, "
++        "test_condition, value_raw, origin, change_kind, changed_by, old_values) "
++        f"SELECT {ph}, source_sha1, material_key, section, property_name, test_condition, value_raw, "
++        f"COALESCE(origin, 'text'), {ph}, {ph}, {json_fn}({pairs}) FROM {quote(table)} WHERE {where_sql}",
++        (table, kind, by, *where_params))
++
++
++def apply_review_rows(rows: Iterable[dict], fetch, execute, ph: str, reviewer: str,
++                      quote=lambda t: t, id_col=lambda t: "id",
++                      history_json: Optional[str] = None) -> int:
++    """Backend-neutral --promote. `fetch(sql, params) -> list[tuple]`,
++    `execute(sql, params) -> rowcount`, `ph` = the driver's placeholder,
++    `quote(table)` = the table name as SQL (Postgres needs "Polymers").
++
++    `history_json` (jsonb_build_object / json_object): when given, each
++    row's previous values go to row_history first (6.14; undo_changes.py).
++
++    `id_col(table)` names the row address: 'id', or 'ctid' for a Postgres
++    table without an id column (the team's shared schema). A ctid is only
++    trusted when the row there still has the CSV's whole dedup grain
++    (source_sha1, material_key, section, property_name, test_condition,
++    value_raw, origin) — a ctid moves when a row is updated;
++    otherwise the dedup-grain match below is used.
++
++    A row is found by (table_name, id) — a CSV from before the id column
++    falls back to the dedup grain, by source_sha1 when present (two PDFs can
++    share a file name), with origin in the match so a text row never blesses
++    its figure twin. Only rows not already 'ok' or rejected are touched.
++    The original status and flag_reason are kept; the decision goes to
++    review_action / reviewed_by / reviewed_at:
++
++    * promote — status 'ok'.
++    * correct — value_corrected is stored and re-checked (unit + range; the
++      PDF text is not at hand). If it passes: status 'ok', `value` and the
++      numeric columns take the corrected value, value_raw stays as printed.
++      If not: status unchanged, review_action 'correct_rejected', the
++      problem appended to flag_reason.
++    * reject — status 'rejected' (never 'ok', not exported again).
++
++    Returns the number of rows a decision was applied to.
+     """
+-    import csv
++    from datetime import datetime, timezone
+ 
+-    promoted = 0
+-    with path.open("r", newline="", encoding="utf-8") as fh:
+-        for r in csv.DictReader(fh):
+-            table = r.get("table_name")
+-            if table not in ALL_TABLES:
++    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
++    open_rows = f"COALESCE(status,'ok') NOT IN ('ok', '{REJECTED_STATUS}')"
++    applied = 0
++    for r in rows:
++        table = r.get("table_name")
++        if table not in ALL_TABLES:
++            continue
++        corrected = (r.get("value_corrected") or "").strip()
++        action = (r.get("review_action") or "").strip().lower() or (
++            "correct" if corrected else "promote")
++        if action not in REVIEW_ACTIONS or (action == "correct" and not corrected):
++            logging.getLogger("batch_ingest").warning(
++                "review row skipped: action %r (value_corrected=%r)", action, corrected)
++            continue
++        who = (r.get("reviewed_by") or "").strip() or reviewer
++        idc = id_col(table)
++        by_ctid = idc == "ctid"
++        cols = ("ctid::text" if by_ctid else "id") + ", section, property_name, unit"
++        where_id = f"ctid = {ph}::tid" if by_ctid else f"id = {ph}"
++        qt = quote(table)
++        rid = (r.get("id") or "").strip()
++        targets = []
++        if rid and by_ctid:
++            targets = fetch(
++                f"SELECT {cols} FROM {qt} WHERE {where_id} AND {grain_guard(ph)} AND {open_rows}",
++                (rid, *grain_values(r)))
++        elif rid:
++            try:
++                rid_int = int(float(rid))
++            except (ValueError, OverflowError):     # '', 'abc', 'inf'
+                 continue
+-            cur = conn.execute(
+-                f"UPDATE {table} SET status='ok', flag_reason='promoted' "
+-                f"WHERE IFNULL(source_pdf,'')=? AND IFNULL(material_key,'')=? "
+-                f"  AND IFNULL(section,'')=? "
+-                f"  AND IFNULL(property_name,'')=? AND IFNULL(test_condition,'')=? "
+-                f"  AND IFNULL(value_raw,'')=? "
+-                f"  AND IFNULL(origin,'text')=? "
+-                f"  AND IFNULL(status,'ok') != 'ok'",
+-                (r.get("source_pdf") or "", r.get("material_key") or "",
+-                 r.get("section") or "",
++            targets = fetch(f"SELECT {cols} FROM {qt} WHERE id = {ph} AND {open_rows}",
++                            (rid_int,))
++        if not targets and (not rid or by_ctid):
++            sha1 = (r.get("source_sha1") or "").strip()
++            src_col, src_val = ("source_sha1", sha1) if sha1 else ("source_pdf", r.get("source_pdf") or "")
++            targets = fetch(
++                f"SELECT {cols} FROM {qt} "
++                f"WHERE COALESCE({src_col},'')={ph} AND COALESCE(material_key,'')={ph} "
++                f"  AND COALESCE(section,'')={ph} "
++                f"  AND COALESCE(property_name,'')={ph} AND COALESCE(test_condition,'')={ph} "
++                f"  AND COALESCE(value_raw,'')={ph} "
++                f"  AND COALESCE(origin,'text')={ph} "
++                f"  AND {open_rows}",
++                (src_val, r.get("material_key") or "", r.get("section") or "",
+                  r.get("property_name") or "", r.get("test_condition") or "",
+                  r.get("value_raw") or "",
+                  (r.get("origin") or "text").strip() or "text"),
+             )
+-            promoted += cur.rowcount
++        for t_id, section, prop_name, unit in targets:
++            sets: dict[str, Any] = {"review_action": action, "reviewed_by": who,
++                                    "reviewed_at": now}
++            extra_sql = ""
++            if action == "promote":
++                sets["status"] = "ok"
++            elif action == "reject":
++                sets["status"] = REJECTED_STATUS
++            else:
++                problem, numeric = _recheck_corrected(section, prop_name, unit, corrected)
++                sets["value_corrected"] = corrected
++                if problem:
++                    sets["review_action"] = "correct_rejected"
++                    extra_sql = (f", flag_reason = COALESCE(flag_reason,'') || {ph}")
++                else:
++                    sets.update(numeric)
++                    sets["status"] = "ok"
++            assign = ", ".join(f"{c} = {ph}" for c in sets) + extra_sql
++            params = list(sets.values())
++            if extra_sql:
++                params.append(f"; correction_failed:{problem}")
++            if history_json:
++                record_history(execute, ph, quote, history_json, table, where_id, (t_id,),
++                               sets["review_action"], who)
++            applied += execute(f"UPDATE {qt} SET {assign} WHERE {where_id}",
++                               (*params, t_id))
++    return applied
++
++
++def _default_reviewer() -> str:
++    return os.environ.get("REVIEWER") or os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
++
++
++def promote_review_queue(conn: sqlite3.Connection, path: Path, reviewer: str = "") -> int:
++    """Apply a reviewed review_queue.csv (--promote). See apply_review_rows."""
++    import csv
++
++    with path.open("r", newline="", encoding="utf-8") as fh:
++        n = apply_review_rows(
++            list(csv.DictReader(fh)),
++            fetch=lambda sql, p: conn.execute(sql, p).fetchall(),
++            execute=lambda sql, p: conn.execute(sql, p).rowcount,
++            ph="?", reviewer=reviewer or _default_reviewer(),
++            history_json="json_object" if conn.execute(
++                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_history'").fetchone() else None,
++        )
+     conn.commit()
+-    return promoted
++    return n
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -970,7 +1198,16 @@ def main() -> int:
+     parser.add_argument("--migrate", action="store_true",
+                         help="Add hardening-phase columns to an existing DB and exit")
+     parser.add_argument("--promote", type=Path, default=None,
+-                        help="Re-admit corrected rows from a review CSV as status='ok'")
++                        help="Apply a reviewed review CSV: per row (table_name + id) "
++                             "promote, correct (value_corrected) or reject")
++    parser.add_argument("--reviewer", default="",
++                        help="Name stamped in reviewed_by by --promote (default: "
++                             "$REVIEWER, else the login name); a reviewed_by cell in "
++                             "the CSV wins")
++    parser.add_argument("--retry-failed", action="store_true",
++                        help="Re-send PDFs whose extraction already came back unusable "
++                             f"{MAX_EXTRACTION_ATTEMPTS} times (truncated reply / no JSON); "
++                             "they are skipped otherwise")
+     parser.add_argument("--pg", action="store_true",
+                         help="Write to the shared Postgres (env DB_HOST/... or "
+                              "DATABASE_URL) instead of the local SQLite mirror")
+@@ -1052,10 +1289,10 @@ def main() -> int:
+         conn = db.connect_from_env() if args.pg else init_db(args.db)
+         if args.pg:
+             db.check_schema(conn)
+-        n = db.promote_review_queue(conn, args.promote)
++        n = db.promote_review_queue(conn, args.promote, reviewer=args.reviewer)
+         db.export_review_queue(conn, args.review)
+         conn.close()
+-        log.info("Promoted %d rows to status='ok' from %s", n, args.promote)
++        log.info("Applied review decisions to %d rows from %s", n, args.promote)
+         return 0
+ 
+     if not args.input:
+@@ -1097,7 +1334,7 @@ def main() -> int:
+     for i, pdf in enumerate(pdfs, start=1):
+         log.info("[%d/%d] %s", i, len(pdfs), pdf.name)
+         result = process_pdf(pdf, conn, api_key, db=db, figure_opts=figure_opts,
+-                             link_opts=link_opts)
++                             link_opts=link_opts, retry_failed=args.retry_failed)
+         results.append(result)
+         log.info(
+             "  -> materials=%d classes=%s extracted=%d inserted=%d "
 diff --git a/extraction.py b/extraction.py
-index a300b61..6fe86eb 100644
+index a300b61..e30a796 100644
 --- a/extraction.py
 +++ b/extraction.py
-@@ -843,10 +843,23 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
-     return extraction_from_response(resp, model)
+@@ -34,6 +34,7 @@ import base64
+ import dataclasses
+ import json
+ import logging
++import math
+ import os
+ import re
+ import time
+@@ -71,6 +72,14 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+ # vision_model(), never through a name imported at module load.
+ GEMINI_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "").strip()
+ PROMPT_VERSION = "2.1"   # 2.1: processing route + conditions per property
++# Version of the validation rules (verify_against_text and the checks it
++# calls). Stamped on every row; bump on ANY change to how a status or an
++# evidence_level is decided, so rows checked under an older rule can be found
++# and re-verified. NULL on rows from before versioning.
++VERIFIER_VERSION = "6"   # 3: numbers matched as numbers, whole quote, short values, text-poor pages
++                         # 4: shields + new checked families, bare-unit and conflict notes
++                         # 5: decimal-comma pages read '1,601' as 1.601 too
++                         # 6: review fixes (value_num = parsed value, line-bound joins, short 3.00, ...)
  
+ 
+ def text_model() -> str:
+@@ -323,6 +332,9 @@ class Property:
+     value_si: Optional[float] = None
+     status: str = "ok"
+     flag_reason: str = ""
++    # how the value grounded (see EVIDENCE_LEVELS) and under which rule set
++    evidence_level: str = ""
++    verifier_version: str = ""
+ 
+ 
+ @dataclasses.dataclass
+@@ -358,7 +370,11 @@ class Extraction:
+     materials: list[Material] = dataclasses.field(default_factory=list)
+     model: str = dataclasses.field(default_factory=text_model)
+     prompt_version: str = PROMPT_VERSION
+-    doc_status: str = "ok"  # "ok" | "scanned_no_text" | "empty_extraction"
++    # "ok" | "scanned_no_text" | "empty_extraction" | "truncated" | "request_failed"
++    # truncated: the reply was cut at the output limit (finishReason MAX_TOKENS);
++    # empty_extraction: a reply came back with no usable JSON / no materials;
++    # request_failed: no reply at all (retries exhausted, upload failed).
++    doc_status: str = "ok"
+     # processing routes the document reports (prompt 2.1); see ProcessRoute
+     processes: list["ProcessRoute"] = dataclasses.field(default_factory=list)
+     # Gemini usage for the text call (0 when no call was made). tokens_out
+@@ -367,6 +383,10 @@ class Extraction:
+     tokens_in: int = 0
+     tokens_out: int = 0
+     tokens_thinking: int = 0
++    # from the Gemini reply (reply_info); empty when no reply was received
++    finish_reason: str = ""
++    prompt_tokens: Optional[int] = None
++    output_tokens: Optional[int] = None
+ 
+ 
+ def usage_detail(resp: Any) -> tuple[int, int, int]:
+@@ -473,6 +493,9 @@ class PropertyRow:
+     process_quote: str = ""
+     process_page: Optional[int] = None
+     process_status: str = ""
++    # validation bookkeeping: see Property / EVIDENCE_LEVELS
++    evidence_level: str = ""
++    verifier_version: str = ""
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -535,6 +558,34 @@ def _retry_after(resp: requests.Response) -> Optional[float]:
+         return None
+ 
+ 
++_KEY_IN_TEXT_RE = re.compile(r"([?&]key=)[^&\s'\"]+")
++
++
++def redact_key(text: str) -> str:
++    """Mask a `key=` query parameter in a URL or an exception message."""
++    return _KEY_IN_TEXT_RE.sub(r"\1REDACTED", str(text))
++
++
++def _key_to_header(url: str, headers: Optional[dict[str, str]]) -> tuple[str, dict[str, str]]:
++    """Move a `key=` query parameter into the `x-goog-api-key` header.
++
++    The URL templates (shared with figures.py / generate_queries.py) still
++    format the key in; it is taken out here, before the request, so the URL
++    that requests puts into exception text and logs never carries it.
++    """
++    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
++
++    parts = urlsplit(url)
++    query = parse_qsl(parts.query, keep_blank_values=True)
++    keys = [v for k, v in query if k == "key"]
++    hdrs = dict(headers or {})
++    if not keys:
++        return url, hdrs
++    hdrs.setdefault("x-goog-api-key", keys[0])
++    rest = urlencode([(k, v) for k, v in query if k != "key"])
++    return urlunsplit(parts._replace(query=rest)), hdrs
++
++
+ def _request_with_retry(
+     method: str,
+     url: str,
+@@ -550,7 +601,9 @@ def _request_with_retry(
+     upload / status poll): bounded retries with exponential backoff, honoring
+     a Retry-After header. Returns the 200 Response, or None if retries are
+     exhausted / the status is non-retryable (after raise_for_status).
++    The API key travels in the `x-goog-api-key` header, never in the URL.
+     """
++    url, kw["headers"] = _key_to_header(url, kw.get("headers"))
+     for attempt in range(MAX_RETRIES + 1):
+         try:
+             resp = requests.request(method, url, timeout=timeout, **kw)
+@@ -592,7 +645,7 @@ def _request_with_retry(
+         # The message names the endpoint and the API's detail, never the
+         # keyed URL (requests' own raise_for_status() message does).
+         log.error("%s -> %s: %s", what, resp.status_code, resp.text[:300])
+-        raise GeminiHTTPError(f"{resp.status_code} {resp.reason or 'error'} from {what}"
++        raise GeminiHTTPError(f"{resp.status_code} {getattr(resp, 'reason', '') or 'error'} from {what}"
+                               + (f": {status} {detail}".rstrip() if (status or detail) else ""),
+                               resp, status, detail)
+     return None
+@@ -747,6 +800,26 @@ def _upload_pdf_file(
+         uri = info.get("uri", uri)
+ 
+ 
++def reply_info(resp: Any) -> dict[str, Any]:
++    """finishReason and token counts of a generateContent reply (a response
++    object or its parsed dict).
++
++    A reply cut at the output limit (finishReason MAX_TOKENS) is invalid
++    JSON; without this it looked exactly like an empty extraction.
++    """
++    try:
++        data = resp.json() if hasattr(resp, "json") else (resp or {})
++    except ValueError:
++        return {"finish_reason": "", "prompt_tokens": None, "output_tokens": None}
++    cands = (data or {}).get("candidates") or []
++    usage = (data or {}).get("usageMetadata") or {}
++    return {
++        "finish_reason": str((cands[0].get("finishReason") if cands else "") or ""),
++        "prompt_tokens": usage.get("promptTokenCount"),
++        "output_tokens": usage.get("candidatesTokenCount"),
++    }
++
++
+ def _parse_extraction_json(resp: Any) -> Optional[dict[str, Any]]:
+     data = resp.json() if hasattr(resp, "json") else (resp or {})
+     candidates = data.get("candidates", [])
+@@ -769,8 +842,62 @@ def _parse_extraction_json(resp: Any) -> Optional[dict[str, Any]]:
+ # ---------------------------------------------------------------------------
+ 
+ 
++# '... x 10' or a bare '10' ('10⁻⁶ K⁻¹', '10⁶ cycles'): a raised span after it
++# is an exponent. (A footnote on a value of 10 then reads '10^1' — the 10 is
++# still there.)
++_EXPONENT_BASE_RE = re.compile(r"(?:[x×*·]\s*10|(?<![\d.,])10)\s*$")
++
++
++def _raised(span: dict, base_size: float, base_y: float) -> bool:
++    """A span set smaller and higher than its line: a footnote mark, an
++    exponent or a unit power."""
++    if not span.get("text", "").strip():
++        return False
++    if span.get("flags", 0) & 1:          # PyMuPDF's superscript flag
++        return True
++    size = span.get("size", base_size)
++    return size < 0.8 * base_size and span["origin"][1] < base_y - 0.15 * base_size
++
++
++def _page_text_from_spans(page: Any) -> str:
++    """Page text rebuilt from spans so raised characters stay apart from the
++    number before them: get_text() glues a footnote mark onto its value
++    ('776' + raised '1' -> '7761') and an exponent onto its base
++    ('3.1 x 10' + raised '-8' -> '10-8'). An exponent becomes '^-8'; a
++    footnote mark after a number is dropped (a space); a raised character
++    after a letter (m², a unit power) becomes '^2'."""
++    lines_out: list[str] = []
++    for block in page.get_text("dict").get("blocks", []):
++        for line in block.get("lines", []):
++            spans = line.get("spans", [])
++            if not spans:
++                continue
++            main = max(spans, key=lambda s: (s.get("size", 0), len(s.get("text", ""))))
++            base_size, base_y = main.get("size", 0) or 1.0, main["origin"][1]
++            buf = ""
++            for sp in spans:
++                t = sp.get("text", "")
++                if _raised(sp, base_size, base_y):
++                    t = t.strip()
++                    if _EXPONENT_BASE_RE.search(buf):
++                        buf += "^" + t
++                    elif buf[-1:].isdigit():
++                        buf += " "
++                    else:
++                        buf += "^" + t
++                else:
++                    buf += t
++            lines_out.append(buf)
++        lines_out.append("")
++    return "\n".join(lines_out)
++
++
+ def pdf_page_texts(pdf_bytes: bytes) -> list[str]:
+-    """Return per-page extractable text. Empty list if PyMuPDF is unavailable."""
++    """Return per-page extractable text. Empty list if PyMuPDF is unavailable.
++
++    Built from text spans (see _page_text_from_spans) so raised footnote marks
++    and exponents are not glued onto numbers; plain get_text() if that fails.
++    """
+     if fitz is None:
+         return []
+     try:
+@@ -779,7 +906,14 @@ def pdf_page_texts(pdf_bytes: bytes) -> list[str]:
+         log.warning("Could not open PDF for text extraction: %s", exc)
+         return []
+     try:
+-        return [p.get_text() for p in doc]
++        out = []
++        for p in doc:
++            try:
++                out.append(_page_text_from_spans(p))
++            except Exception as exc:  # pragma: no cover - defensive
++                log.warning("span text failed on page %d (%s); plain text used", p.number + 1, exc)
++                out.append(p.get_text())
++        return out
+     finally:
+         doc.close()
+ 
+@@ -815,7 +949,7 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
+     if use_file_api:
+         uri = _upload_pdf_file(pdf_bytes, filename, api_key)
+         if not uri:
+-            return Extraction(doc_status="empty_extraction")
++            return Extraction(doc_status="request_failed")
+         parts.append({"fileData": {"mimeType": "application/pdf", "fileUri": uri}})
+     else:
+         parts.append(
+@@ -839,24 +973,50 @@ def extract_from_pdf(pdf_bytes: bytes, filename: str, api_key: str) -> Extractio
+     url = GEMINI_URL_TEMPLATE.format(model=model, key=api_key)
+     resp = gemini_request(url, payload)
+     if resp is None:
+-        return Extraction(doc_status="empty_extraction", model=model)
+-    return extraction_from_response(resp, model)
++        # transient (retries exhausted / non-retryable status): no reply to blame
++        return Extraction(doc_status="request_failed", model=model)
++    return extraction_from_response(resp, model, filename)
++
  
 +# Raw-reply hook (Space update "i", fix plan 6.13): when set, called with
 +# {"model", "prompt_version", "reply"} for every text-call reply, before it
 +# is parsed, so the caller can keep it and a later rule change re-runs
 +# without a new extraction. A failing hook never affects the extraction.
 +REPLY_HOOK = None
+ 
+-def extraction_from_response(resp: Any, model: Optional[str] = None) -> Extraction:
+-    """Extraction (with usage) from a generateContent response object or its
+-    parsed JSON dict (the Batch API hands back dicts)."""
 +
-+
- def extraction_from_response(resp: Any, model: Optional[str] = None) -> Extraction:
-     """Extraction (with usage) from a generateContent response object or its
-     parsed JSON dict (the Batch API hands back dicts)."""
++def extraction_from_response(resp: Any, model: Optional[str] = None,
++                             filename: str = "") -> Extraction:
++    """Extraction (with usage and finishReason) from a generateContent
++    response object or its parsed JSON dict (the Batch API hands back
++    dicts). A reply cut at the output limit is 'truncated', one without
++    usable JSON 'empty_extraction' — both keep the billed usage."""
      model = model or text_model()
 +    if REPLY_HOOK is not None:
 +        try:
@@ -2464,8 +3305,1064 @@ index a300b61..6fe86eb 100644
 +        except Exception as exc:
 +            log.warning("reply hook failed: %s", redact_secrets(exc))
      tokens_in, tokens_out, tokens_thinking = usage_detail(resp)
++    usage = {"tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_thinking": tokens_thinking}
++    info = reply_info(resp)
++    if info["finish_reason"] == "MAX_TOKENS":
++        log.warning("%s: Gemini reply cut at the output limit (prompt %s, output %s tokens)",
++                    filename, info["prompt_tokens"], info["output_tokens"])
++        return Extraction(doc_status="truncated", model=model, **usage, **info)
      raw = _parse_extraction_json(resp)
      if not raw:
+         # The call was made and billed even though nothing usable came back.
+-        return Extraction(doc_status="empty_extraction", model=model,
+-                          tokens_in=tokens_in, tokens_out=tokens_out,
+-                          tokens_thinking=tokens_thinking)
++        log.warning("%s: no usable JSON in the Gemini reply (finishReason=%s, output %s tokens)",
++                    filename, info["finish_reason"] or "?", info["output_tokens"])
++        return Extraction(doc_status="empty_extraction", model=model, **usage, **info)
+     out = _extraction_from_json(raw)
+     out.model = model
+     out.tokens_in, out.tokens_out, out.tokens_thinking = tokens_in, tokens_out, tokens_thinking
++    out.finish_reason = info["finish_reason"]
++    out.prompt_tokens = info["prompt_tokens"]
++    out.output_tokens = info["output_tokens"]
+     return out
+ 
+ 
+@@ -1066,19 +1226,65 @@ def _clean_number(tok: str) -> Optional[float]:
+         return None
+ 
+ 
++# '2.5 x 10^3', '2.5 × 10^-8', '3.1×10-8' (a superscript exponent arrives as
++# '^-8' after _prep_numeric_text) -> '2.5e3'. The exponent needs a '^' or a
++# sign so a dimension like '2 x 100' or '2 x 10 mm' is left alone.
++_SCI_TIMES_RE = re.compile(
++    r"(\d*\.?\d+)\s*[x×*·]\s*10\s*(?:\^\s*([-+]?\d+)|([-+]\d+))(?!\d)", re.IGNORECASE)
++# A comma between digits that cannot be a thousands separator is a decimal
++# comma: '0,496', '3,5', '12,75', '12345,6'. '1,200' stays thousands.
++_DECIMAL_COMMA_RE = re.compile(r"(?<![\d,.])(\d+),(\d+)(?![\d,]|\.\d)")
++
++
++def _decimal_comma(m: "re.Match[str]") -> str:
++    whole, frac = m.group(1), m.group(2)
++    if whole.startswith("0") or len(frac) != 3 or len(whole) > 3:
++        return f"{whole}.{frac}"
++    return m.group(0)
++
++
++def _prep_numeric_text(text: str) -> str:
++    """Fold a printed value into plain ASCII number syntax: superscript
++    exponents, NFKC, typographic minus/dashes, 'x 10^n' and decimal commas."""
++    s = _SUPERSCRIPT_RE.sub(lambda m: "^" + m.group(1).translate(_SUP_TRANS), text)
++    s = unicodedata.normalize("NFKC", s).strip()
++    # NFKC does NOT fold the typographic minus (U+2212) or dashes to '-'. PDFs
++    # typeset negatives and ranges with them, so without this a Tg of '−60 °C'
++    # parses as +60 and '20−30' loses its range. Same folding as _normalize_text.
++    s = s.replace("−", "-").replace("–", "-").replace("—", "-")
++    # '7.53 × 1013' (an exponent NFKC flattened) -> '7.53 × 10^13'
++    s = _FLAT_EXPONENT_RE.sub(r"\1 × 10^\2", s)
++    s = _SCI_TIMES_RE.sub(lambda m: f"{m.group(1)}e{m.group(2) or m.group(3)}", s)
++    # '1 200' / '12 500.5': a space-grouped thousands number is one number
++    s = _SPACE_THOUSANDS_RE.sub(lambda m: m.group(0).replace(" ", ""), s)
++    return _DECIMAL_COMMA_RE.sub(_decimal_comma, s)
++
++
++# A number as printed in a value: not glued to a letter on its left, so the
++# '2' of 'kJ/m2' or the '6' of 'C6' is not read as part of the value.
++_VALUE_NUM_RE = re.compile(rf"(?<![A-Za-z^])(?:{_NUM_RE.pattern})")
++
++
++def value_numbers(value_raw: str) -> list[float]:
++    """Every number printed in `value_raw`, in order (unit digits excluded)."""
++    out: list[float] = []
++    for tok in _VALUE_NUM_RE.findall(_prep_numeric_text(value_raw or "")):
++        v = _clean_number(tok)
++        if v is not None:
++            out.append(v)
++    return out
++
++
+ def parse_value_raw(value_raw: str) -> tuple[Optional[float], Optional[float], Optional[float], str]:
+     """Parse a printed value into (value_num, value_min, value_max, qualifier).
+ 
+     Handles ranges ('100-120', '100 to 120'), qualifiers ('<= -18', '~3.5'),
+-    plus-minus ('5.0 +/- 0.2'), thousands separators and scientific notation.
++    plus-minus ('5.0 +/- 0.2'), thousands separators, decimal commas ('0,496')
++    and scientific notation ('2.5e3', '2.5 x 10^3', '2.5 × 10⁻⁸').
+     """
+     if not value_raw:
+         return None, None, None, ""
+-    s = unicodedata.normalize("NFKC", value_raw).strip()
+-    # NFKC does NOT fold the typographic minus (U+2212) or dashes to '-'. PDFs
+-    # typeset negatives and ranges with them, so without this a Tg of '−60 °C'
+-    # parses as +60 and '20−30' loses its range. Same folding as _normalize_text.
+-    s = s.replace("−", "-").replace("–", "-").replace("—", "-")
++    s = _prep_numeric_text(value_raw)
+ 
+     qualifier = ""
+     for needle, canon in _QUALIFIER_MAP:
+@@ -1185,7 +1391,9 @@ class _Family:
+ # reports and laminate datasheets label second-heating Tg and the two CTE
+ # regimes).
+ _SHORT_TOKENS = frozenset({"tg", "tm", "tc", "hdt", "cte", "clte", "cai", "sbs",
+-                           "young", "young's", "youngs"})
++                           "young", "young's", "youngs",
++                           # 'gic' would otherwise hit "magic", 'kic' "kick"
++                           "kic", "k1c", "gic", "giic", "g1c", "g2c", "cof"})
+ _KEYWORD_RE_CACHE: dict[str, "re.Pattern[str]"] = {}
+ 
+ 
+@@ -1210,6 +1418,7 @@ _CTE_UNIT_MAP: dict[str, float] = {
+     "um/(m*c)": 1.0, "um/(m*k)": 1.0, "um/(m·c)": 1.0, "um/(m·k)": 1.0,
+     "um/m·c": 1.0, "um/m·k": 1.0, "um/m°c": 1.0, "um/mk": 1.0, "um/m*c": 1.0, "um/m*k": 1.0,
+     "um·/m/k": 1.0, "um/m/m/k": 1.0,
++    "um/m-°c": 1.0, "um/m-c": 1.0, "um/m-k": 1.0, "um/m-degc": 1.0,
+     "10^-6/c": 1.0, "10^-6/k": 1.0, "10^-6/degc": 1.0, "10^-6/°c": 1.0,
+     "10-6/c": 1.0, "10-6/k": 1.0, "10-6/°c": 1.0,
+     "x10^-6/c": 1.0, "x10^-6/k": 1.0, "x10^-6/°c": 1.0,
+@@ -1240,6 +1449,27 @@ _SPECIFIC_GRAVITY_UNIT_MAP: dict[str, float] = {
+     "g/l": 0.001, "kg/m3": 0.001, "kg/m^3": 0.001, "kg/dm3": 1.0, "kg/dm^3": 1.0,
+     "kg/l": 1.0,
+ }
++# Volume / mass shares printed in percent (fiber volume fraction, void
++# content, crystallinity, water absorption). A weight percent on a VOLUME
++# fraction is a different quantity: not in the volume maps -> unit_review.
++_VOL_PERCENT_UNIT_MAP: dict[str, float] = {
++    "%": 1.0, "vol%": 1.0, "vol.%": 1.0, "v%": 1.0, "v/v%": 1.0, "%v/v": 1.0,
++    "percent": 1.0, "": 1.0, "-": 1.0,
++}
++_PERCENT_UNIT_MAP: dict[str, float] = {
++    "%": 1.0, "percent": 1.0, "wt%": 1.0, "wt.%": 1.0, "mass%": 1.0, "": 1.0, "-": 1.0,
++}
++_DIMENSIONLESS_UNIT_MAP: dict[str, float] = {"": 1.0, "-": 1.0}
++# -> W/(m·K). _norm_unit_key drops spaces and parens and folds 'x^-1' to '/x'
++# ('W m-1 K-1' -> '/wm/k').
++_THERMAL_CONDUCTIVITY_UNIT_MAP: dict[str, float] = {
++    "w/m*k": 1.0, "w/mk": 1.0, "w/m/k": 1.0, "w/m-k": 1.0, "w/m.k": 1.0, "w/m·k": 1.0,
++    "w/m*°c": 1.0, "w/m°c": 1.0, "w/m/°c": 1.0, "w/m*c": 1.0, "w/mc": 1.0,
++    "/wm/k": 1.0, "w*/m/k": 1.0, "w/km": 1.0, "w/k*m": 1.0,
++    "mw/m*k": 1e-3, "mw/mk": 1e-3, "mw/m/k": 1e-3,
++    "btu*in/h*ft^2*°f": 0.1442279, "btu*in/hr*ft^2*°f": 0.1442279,
++    "btu*in/h*ft2*°f": 0.1442279, "btu*in/hr*ft2*°f": 0.1442279,
++}
+ 
+ 
+ def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[float]:
+@@ -1263,11 +1493,34 @@ def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[flo
+         return 100.0 if abs(rep) < 0.5 else 1.0
+     if fam.name == "cte":
+         return 1e6 if 0 < abs(rep) < 1e-3 else 1.0
+-    if fam.name == "specific_gravity":
++    if fam.name in ("specific_gravity", "poisson_ratio", "friction_coefficient"):
+         return 1.0
++    if fam.name in ("fiber_volume_fraction", "crystallinity"):
++        # Vf 0.55 / Xc 0.35 are fractions; 55 / 35 are percents
++        if "%" in value_raw:
++            return 1.0
++        return 100.0 if abs(rep) <= 1.0 else 1.0
++    # void content / water absorption: 0.8 may be 0.8 % or 80 % -> review
+     return None
+ 
+ 
++def unit_notes(prop: Property) -> list[str]:
++    """Soft notes on a unit the checks GUESSED (complaint A11): a raw-family
++    value printed with no unit was read by its magnitude (elongation 0.3 ->
++    30 %, CTE 2.3e-5 -> 23 ppm/°C, Vf 0.55 -> 55 %). The status is not
++    changed; the note lets an audit find these rows."""
++    fam = _match_family(prop)
++    rep = _representative_value(prop)
++    if fam is None or fam.kind != "raw" or rep is None:
++        return []
++    if _norm_unit_key(prop.unit) not in ("", "-") or "%" in prop.value_raw:
++        return []
++    factor = _bare_value_factor(fam, rep, prop.value_raw)
++    if factor is None or fam.name in ("specific_gravity", "poisson_ratio", "friction_coefficient"):
++        return []
++    return [f"note:bare_unit_guess:{fam.name}:x{factor:g}"]
++
++
+ # Ordered: specific keywords before generic ones (first match wins).
+ # "passthrough" families exist to *shield* generic keywords: e.g. dielectric,
+ # impact and tear strength are not pressures, so they must not fall into the
+@@ -1275,6 +1528,41 @@ def _bare_value_factor(fam: _Family, rep: float, value_raw: str) -> Optional[flo
+ # Compression-after-impact (CAI) is a real MPa strength and must be caught
+ # BEFORE the impact shield.
+ PROPERTY_FAMILIES: list[_Family] = [
++    # Shields (validation fix B7 / plan 4.2), FIRST: names that contain a
++    # family keyword but are another quantity. "Weibull modulus" is no
++    # stiffness, "areal density" no g/cm³, "melting enthalpy" (J/g) no
++    # temperature, "strength retention" (%) no MPa, a "change" or an
++    # "improvement factor" is a difference or a ratio, crystallization
++    # kinetics parameters are fit constants.
++    _Family("shield_ratio_or_change",
++            ("retention", "improvement factor", "enhancement factor", "change",
++             "normalized", "normalised", "knock-down", "knockdown"),
++            "", "", 0.0, 0.0, "passthrough"),
++    _Family("shield_modulus",
++            ("weibull", "specific modulus", "specific stiffness", "section modulus",
++             "specific tensile modulus", "specific flexural modulus"),
++            "", "", 0.0, 0.0, "passthrough"),
++    _Family("shield_strength", ("specific strength", "specific tensile strength",
++                                "specific flexural strength"),
++            "", "", 0.0, 0.0, "passthrough"),
++    _Family("shield_density",
++            ("areal density", "linear density", "crosslink density", "cross-link density",
++             "crosslinking density", "cross-linking density", "energy density",
++             "power density", "current density", "charge density", "optical density",
++             "packing density", "grafting density", "defect density",
++             "dislocation density", "number density"),
++            "", "", 0.0, 0.0, "passthrough"),
++    _Family("shield_thermal",
++            ("enthalpy", "heat of fusion", "heat of crystallization",
++             "heat of crystallisation", "kinetic", "half-time", "half time",
++             "crystallization rate", "crystallisation rate", "cooling rate",
++             "heating rate", "avrami"),
++            "", "", 0.0, 0.0, "passthrough"),
++    # dL/g or a ratio, not Pa·s
++    _Family("shield_viscosity", ("intrinsic viscosity", "inherent viscosity",
++                                 "reduced viscosity", "viscosity number", "viscosity ratio",
++                                 "relative viscosity", "specific viscosity"),
++            "", "", 0.0, 0.0, "passthrough"),
+     _Family("cai_strength", ("compression after impact", "compression-after-impact",
+                              "cai"),
+             "MPa", "MPa", 0.5, 6000.0, "physical"),
+@@ -1289,6 +1577,50 @@ PROPERTY_FAMILIES: list[_Family] = [
+     _Family("peel_strength", ("peel strength", "peel resistance", "bond strength",
+                               "adhesion strength", "adhesive strength", "weld strength"),
+             "", "", 0.0, 0.0, "passthrough"),
++    # Fracture toughness has two quantities: an energy release rate (G, J/m²;
++    # interlaminar mode I/II) and a stress intensity (K, MPa·√m). Only names
++    # that say which are checked; a bare "fracture toughness" is not.
++    _Family("fracture_energy",
++            ("interlaminar fracture toughness", "fracture energy", "energy release rate",
++             "gic", "giic", "g1c", "g2c", "mode i fracture", "mode ii fracture",
++             "mode-i fracture", "mode-ii fracture"),
++            "J/m**2", "J/m²", 1.0, 100000.0, "physical"),
++    _Family("stress_intensity", ("kic", "k1c", "stress intensity", "critical stress intensity"),
++            "MPa*m**0.5", "MPa·m^0.5", 0.05, 200.0, "physical"),
++    _Family("thermal_conductivity", ("thermal conductivity",),
++            "W/(m*K)", "W/(m·K)", 0.005, 2500.0, "raw", si_factor=1.0,
++            unit_map=_THERMAL_CONDUCTIVITY_UNIT_MAP),
++    _Family("viscosity", ("viscosity",),
++            "Pa*s", "Pa·s", 1e-4, 1e9, "physical"),
++    _Family("fiber_volume_fraction", ("fiber volume fraction", "fibre volume fraction",
++                                      "fiber volume content", "fibre volume content",
++                                      "volume fraction of fiber", "volume fraction of fibre"),
++            "%", "%", 1.0, 90.0, "raw", si_factor=0.01, unit_map=_VOL_PERCENT_UNIT_MAP),
++    _Family("void_content", ("void content", "void fraction", "porosity"),
++            "%", "%", 0.0, 60.0, "raw", si_factor=0.01, unit_map=_VOL_PERCENT_UNIT_MAP),
++    # 'Crystallinity temperature' is a crystallization temperature (°C), not a %
++    _Family("crystallinity_temperature", ("crystallinity temperature",),
++            "degC", "°C", 0.0, 500.0, "temperature"),
++    _Family("crystallinity", ("crystallinity", "degree of crystallization",
++                              "degree of crystallisation"),
++            "%", "%", 0.0, 100.0, "raw", si_factor=0.01, unit_map=_PERCENT_UNIT_MAP),
++    _Family("water_absorption", ("water absorption", "moisture absorption",
++                                 "water uptake", "moisture uptake"),
++            "%", "%", 0.0, 100.0, "raw", si_factor=0.01, unit_map=_PERCENT_UNIT_MAP),
++    _Family("poisson_ratio", ("poisson",),
++            "", "", -1.0, 2.0, "raw", si_factor=1.0, unit_map=_DIMENSIONLESS_UNIT_MAP),
++    _Family("friction_coefficient", ("coefficient of friction", "friction coefficient", "cof"),
++            "", "", 0.0, 2.0, "raw", si_factor=1.0, unit_map=_DIMENSIONLESS_UNIT_MAP),
++    # Use / processing temperatures (°C). After the specific temperature
++    # families below would be too late for 'softening'; none of these words
++    # occurs in their keywords.
++    _Family("other_temperature",
++            ("vicat", "softening temperature", "service temperature",
++             "temperature of usage", "use temperature", "operating temperature",
++             "nozzle temperature", "bed temperature", "mold temperature",
++             "mould temperature", "processing temperature", "consolidation temperature",
++             "printing temperature", "extrusion temperature"),
++            "degC", "°C", -100.0, 1000.0, "temperature"),
+     _Family("tensile_modulus",
+             ("tensile modulus", "modulus of elasticity", "young", "young's",
+              "youngs", "elastic modulus"),
+@@ -1347,9 +1679,19 @@ PROPERTY_FAMILIES: list[_Family] = [
+              "strength"),
+             "MPa", "MPa", 0.5, 10000.0, "physical"),
+ ]
++_LINEAR_DENSITY_SHIELD_FAMILY = _Family("shield_per_linear_density", (), "", "", 0.0, 0.0,
++                                        "passthrough")
++
++
++# A value per linear density (yarn tenacity / modulus in cN/dtex, g/den) is a
++# specific quantity whatever its name says ('modulus of yarn').
++_PER_LINEAR_DENSITY_RE = re.compile(r"/\s*(?:d?tex|den(?:ier)?)\b|\bgpd\b|(?:d?tex|den)\s*-1\b",
++                                    re.IGNORECASE)
+ 
+ 
+ def _match_family(prop: Property) -> Optional[_Family]:
++    if _PER_LINEAR_DENSITY_RE.search(prop.unit or ""):
++        return _LINEAR_DENSITY_SHIELD_FAMILY
+     name = prop.property_name.lower()
+     for fam in PROPERTY_FAMILIES:
+         for kw in fam.keywords:
+@@ -1374,6 +1716,9 @@ def _norm_unit_key(unit: str) -> str:
+     u = unicodedata.normalize("NFKC", u).lower()
+     u = u.replace("µ", "u").replace("μ", "u")
+     u = u.replace("−", "-").replace("–", "-").replace("—", "-")
++    # A spaced inverse ('W m-1 K-1', 'µm m-1 K-1') must be split BEFORE the
++    # spaces go, or the letters run together ('umm-1' -> '/umm').
++    u = re.sub(r"(?<=\s)([a-z°]+)\^?-1\b", r"/\1", u)
+     u = u.replace(" ", "").replace("(", "").replace(")", "")
+     u = u.replace("**", "^").replace("×", "x").replace("*10", "x10").replace("e-06", "e-6")
+     u = u.replace("·", "*")
+@@ -1423,6 +1768,14 @@ def _preprocess_unit(unit: str) -> str:
+     # (was a hardcoded list that missed 'mm2' — the standard European MPa
+     # spelling 'N/mm2' failed to parse and landed in unit_review).
+     u = _UNIT_POWER_RE.sub(r"**\1", u)
++    # stress intensity: 'MPa·√m', 'MPa m^1/2', 'MPa·m0.5' -> m**0.5 ('m**1/2'
++    # would parse as (m**1)/2)
++    u = re.sub(r"\*?\s*√\s*\(?m\)?", "*m**0.5", u)
++    u = re.sub(r"(?<=m)(?:\*\*)?\(?1/2\)?", "**0.5", u)
++    u = re.sub(r"(?<=m)0\.5\b", "**0.5", u)
++    # viscosity: 'Pa.s', 'Pas', 'Pa s', 'mPa.s'; 'cps' (centipoise)
++    u = re.sub(r"Pa\s*\.?\s*s\b", "Pa*s", u)
++    u = re.sub(r"\bcps\b", "cP", u, flags=re.IGNORECASE)
+     return u
+ 
+ 
+@@ -1467,6 +1820,11 @@ def canonicalize(prop: Property) -> tuple[str, Optional[float], Optional[str]]:
+                 return (fam.display, None, f"unit_review:bad_temp_unit:{prop.unit}")
+             q = _UREG.Quantity(rep, src)
+             value_si = q.to("kelvin").magnitude
++            if not key:
++                # Assumed °C (the usual case), but a bare number may as well
++                # be K or °F: keep the guess and send it to review, like the
++                # pressure families' missing_unit.
++                return (fam.display, value_si, "unit_review:missing_unit")
+             return (fam.display, value_si, None)
+ 
+         # physical (pressure, density, ...)
+@@ -1514,6 +1872,40 @@ def _canonical_value(prop: Property, fam: _Family) -> Optional[float]:
+         return None
+ 
+ 
++def _same_number(a: float, b: float) -> bool:
++    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
++
++
++def value_mismatch(prop: Property) -> Optional[str]:
++    """Is every number the model returned (value_num/min/max) printed in
++    value_raw? Grounding checks value_raw; value_si, the range check and every
++    consumer read value_num. A model that prints '2410' and returns 2140 used to
++    pass. Returns a reason, or None when the numbers agree.
++
++    Accepted: the num/min/max that parse_value_raw reads (fix plan 1.1), and
++    a value_num inside a printed range (a midpoint the model chose to give).
++    NOT any number in the string: '2410 ± 30' with value_num 30, or '10-60'
++    with value_num -60 (a range dash read as a minus), are mismatches. Only
++    when the parser finds no value at all are the printed numbers used.
++    """
++    claimed = [(n, v) for n, v in (("value_num", prop.value_num),
++                                   ("value_min", prop.value_min),
++                                   ("value_max", prop.value_max)) if v is not None]
++    if not claimed:
++        return None
++    num, lo, hi, _ = parse_value_raw(prop.value_raw)
++    printed = [x for x in (num, lo, hi) if x is not None] or value_numbers(prop.value_raw)
++    if not printed:
++        return "value_mismatch:no_number_in_value_raw"
++    for name, v in claimed:
++        if any(_same_number(v, p) for p in printed):
++            continue
++        if name == "value_num" and lo is not None and hi is not None and lo <= v <= hi:
++            continue
++        return f"value_mismatch:{name}={v:g}!~{prop.value_raw}"
++    return None
++
++
+ def plausibility_problem(prop: Property) -> Optional[str]:
+     """Range-check the value *after* unit conversion. Returns reason or None."""
+     fam = _match_family(prop)
+@@ -1546,14 +1938,22 @@ def _empty_value(prop: Property) -> bool:
+ _SUPERSCRIPT_CHARS_RE = re.compile(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉]+")
+ 
+ 
+-def _normalize_text(s: str) -> str:
+-    # Superscript/subscript digits are footnote markers or degree signs glued
+-    # to a value ('776¹', '0⁰/45⁰/90⁰'); NFKC would fold them into the number
+-    # ('7761'). Replace them with a space BEFORE normalizing.
++_SUP_EXPONENT_RE = re.compile(r"([x×*·]\s*10)([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
++
++
++def _normalize_text(s: str, keep_newlines: bool = False) -> str:
++    # A superscript after 'x 10' is an exponent ('3.1 × 10⁻⁸' -> '× 10^-8').
++    s = _SUP_EXPONENT_RE.sub(lambda m: m.group(1) + "^" + m.group(2).translate(_SUP_TRANS), s)
++    # Other superscript/subscript digits are footnote markers or degree signs
++    # glued to a value ('776¹', '0⁰/45⁰/90⁰'); NFKC would fold them into the
++    # number ('7761'). Replace them with a space BEFORE normalizing.
+     s = _SUPERSCRIPT_CHARS_RE.sub(" ", s)
+     s = unicodedata.normalize("NFKC", s)
+     s = s.replace("–", "-").replace("—", "-").replace("−", "-")
+-    s = re.sub(r"\s+", " ", s)
++    # Every whitespace run becomes ONE character: a space, or (keep_newlines)
++    # a newline when the run held one — so both forms have the same length
++    # and positions in one are positions in the other.
++    s = re.sub(r"\s+", (lambda m: "\n" if "\n" in m.group(0) else " ") if keep_newlines else " ", s)
+     return s.lower().strip()
+ 
+ 
+@@ -1598,19 +1998,393 @@ def _grounded(needle: str, haystacks: list[str]) -> bool:
+     return any(n in h for h in haystacks)
+ 
+ 
++# evidence_level: how a value grounded, strongest first. Stored in its own
++# column so the strength of a row's evidence is not hidden in flag_reason.
++EVIDENCE_LEVELS = (
++    "cited_page_in_quote",  # on the cited page, inside its quote (phase 3)
++    "cited_page",           # on the cited page
++    "off_page",             # in the PDF, not on the cited page
++    "quote_only",           # only the quote (holding the value) was found
++    "unchecked",            # no PDF text, or the cited page has almost none
++    "none",                 # not found / empty value
++)
++
++# Row status by precedence: every check runs and every reason is kept in
++# flag_reason; the row's status is the first entry here that some check
++# raised ('ok' when none did). Running all checks matters for the review
++# queue: a row that failed grounding used to skip the unit and range checks,
++# so a reviewer never saw that it was also in the wrong unit.
++STATUS_PRECEDENCE = (
++    "empty_value",      # nothing to check
++    "value_mismatch",   # value_num/min/max are not the printed value_raw
++    "unverified",       # value not found in the PDF text
++    "unchecked",        # no PDF text to check against (never 'ok' unchecked)
++    "quote_only",       # value not found; only the quote (>= 20 chars, holding the value) was
++    "off_page",         # value found, but not on the cited page
++    "short_value",      # < 3 significant digits, on the page but no unit / property word near it
++    "unit_review",      # unit missing / wrong dimension for the family
++    "out_of_range",     # outside the family's plausible band after conversion
++)
++
++
++def _status_from(raised: list[str]) -> str:
++    for s in STATUS_PRECEDENCE:
++        if s in raised:
++            return s
++    return "ok"
++
++
++# The quote fallback: a quote shorter than this ('Tg', 'Table 2') says nothing;
++# a longer one must start on a page (its first _QUOTE_FALLBACK_PREFIX chars).
++MIN_QUOTE_FALLBACK_CHARS = 20
++_QUOTE_FALLBACK_PREFIX = 40
++# Leading number of a value printed with its unit ('2410 MPa', '≤ -18.0 °C').
++_VALUE_PREFIX_RE = re.compile(r"^[-+~<>=≤≥≈±.,\d\s/]*\d[-+~<>=≤≥≈±.,\d\s/eE]*")
++# A value printed with fewer digits than this ('3', '45', '2.5') occurs on
++# almost any page ('Table 2', a [0/45/90] layup): it also needs its unit or a
++# word of its property name next to it (validation fix A3 / plan 3.6). Every
++# printed digit counts (see _sig_digits); a value with several numbers is
++# short only when all of them are.
++SHORT_VALUE_DIGITS = 3
++# How far from the number the unit / property word may stand (characters).
++SHORT_VALUE_WINDOW = 60
++# A page with fewer than SCANNED_TEXT_PER_PAGE characters is "text-poor" only
++# when the same PDF has a page with at least this many (a mixed PDF).
++TEXT_RICH_PAGE_CHARS = 4 * SCANNED_TEXT_PER_PAGE
++
++
++def _value_needle(value_raw: str) -> str:
++    """value_raw with a trailing unit split off, so the number is grounded on
++    digit boundaries: '2410 MPa' was a text needle and matched '12410 MPa'."""
++    v = value_raw.strip()
++    m = _VALUE_PREFIX_RE.match(v)
++    if m and m.end() < len(v):
++        core = m.group(0).rstrip().rstrip("eE").rstrip()
++        if re.search(r"\d", core):
++            return core
++    return v
++
++
++# --- numbers on a page --------------------------------------------------------
++#
++# Grounding compares NUMBERS, not strings (plan 3.2): '1,200', '1200' and
++# '1 200' are one number, '3.50' is '3.5', '.5' is '0.5', '3.1e-8' is
++# '3.1 × 10^-8', and a range end ('60' in '10-60') is a number of its own.
++# Text is _normalize_text output (lowercase, dashes folded to '-').
++
++_TOKEN_RE = re.compile(
++    r"(?P<sci>(?<![\d.])\d*\.?\d+ ?[x×*·] ?10 ?(?:\^ ?[-+]?\d+|[-+]\d+)(?!\d))"
++    r"|(?P<e>(?<![\d.])\d*\.?\d+e[-+]?\d+(?![\d.]))"
++    r"|(?P<thou>(?<![\d.,])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,]|\.\d))"
++    r"|(?P<dc>(?<![\d.,])\d+,\d+(?![\d,]|\.\d))"
++    r"|(?P<num>(?<![\d])\d*\.?\d+)"
++)
++# '1 200' / '12 500.5' (a thin-space thousands group) read as one number too.
++_SPACE_THOUSANDS_RE = re.compile(r"(?<![\d.,])\d{1,3}(?: \d{3})+(?:\.\d+)?(?![\d])")
++_SCI_PARTS_RE = re.compile(r"(\d*\.?\d+) ?[x×*·] ?10 ?\^? ?([-+]?\d+)")
++_SPACED_DECIMAL_RE = re.compile(r"(?<![\d.])(\d+)\. (\d+)(?![\d.])")
++# '0,58', '3,5', '12,75', '2,4567': a comma that cannot be thousands
++_UNAMBIGUOUS_DECIMAL_COMMA_RE = re.compile(
++    r"(?<![\d.,])(?:0,\d+|\d+,\d{1,2}|\d+,\d{4,})(?![\d,])")
++_ONE_GROUP_THOUSANDS_RE = re.compile(r"(?<![\d.,])[1-9]\d{0,2},\d{3}(?![\d,]|\.\d)")
++_SCI_ALT_RE = re.compile(r"(?<![\d.])(\d*\.?\d+) ?[x×*·] ?10 ?\^ ?\+?(\d{1,3})(?!\d)")
++
++
++@dataclasses.dataclass
++class _NumTok:
++    values: tuple[float, ...]   # readings; values[0] is the primary one
++    start: int
++    end: int
++    digits: int                 # significant digits as printed
++    glued: bool                 # glued to a letter / '^' on its left (a unit power)
++    alt: bool = False           # an extra reading of the same digits ('3,5' as 3 and 5; '1 200')
++
++
++def _num_key(v: float) -> float:
++    return float(f"{v:.9g}")
++
++
++def _sig_digits(text: str) -> int:
++    """Digits as PRINTED (leading zeros included: '0.064' -> 4, '2.4' -> 2,
++    '60e-6' -> 3). What makes a number match by chance is how few
++    characters it has, so '0.064' is as distinctive as '6.40'. Trailing
++    zeros of a fraction do not count: '3.00' matches any '3' (the '3' of
++    'ISO 527-3'), so it is as short as '3'."""
++    mant = re.split(r"[eE]", text)[0]
++    if re.search(r"[.,]\d*$", mant):
++        mant = mant.rstrip("0").rstrip(".,")
++    return len(re.sub(r"\D", "", mant)) + len(re.sub(r"\D", "", text[len(re.split(r"[eE]", text)[0]):]))
++
++
++def _sign_readings(text: str, start: int, v: float) -> tuple[float, ...]:
++    """Readings of an unsigned number given the character before it.
++
++    '-' glued to a letter is a hyphen ('Ti-6Al'); after a digit it is a range
++    dash ('10-60' -> 60), unless spaced only on its left ('2818 -0.46', both
++    readings kept); anywhere else ('Tg: -18', 'between -50 and') a minus."""
++    if start == 0 or text[start - 1] != "-":
++        return (v,)
++    j = start - 1
++    if j > 0 and text[j - 1].isalpha():
++        return (v,)
++    k = j - 1
++    while k >= 0 and text[k] == " ":
++        k -= 1
++    if k >= 0 and text[k].isdigit():
++        return (v, -v) if k < j - 1 else (v,)
++    return (-v,)
++
++
++def _tokenize_numbers(text: str, layout: Optional[str] = None) -> list[_NumTok]:
++    """Numbers in `text` (_normalize_text output). `layout`, when given, is
++    the same text with line breaks kept (same length, see _normalize_text):
++    the readings that join digits across a space ('1 200', '71. 7') are only
++    taken within one line, so two table cells never merge into one number."""
++    layout = layout if layout is not None and len(layout) == len(text) else text
++    toks: list[_NumTok] = []
++    for m in _TOKEN_RE.finditer(text):
++        kind, s = m.lastgroup, m.group(0)
++        start = m.start()
++        if kind == "sci":
++            p = _SCI_PARTS_RE.match(s)
++            # via the float parser: '10^309' is inf, not an OverflowError
++            vals = [float(f"{p.group(1)}e{p.group(2)}")]
++        elif kind == "thou":
++            # '0,496' is a decimal comma, not thousands
++            vals = [float(s.replace(",", "."))] if s.startswith("0") else [float(s.replace(",", ""))]
++        elif kind == "dc":
++            whole, frac = s.split(",")
++            vals = [float(f"{whole}.{frac}")]
++        else:
++            if kind == "num" and s.startswith(".") and start > 0 and text[start - 1].isalpha():
++                # 'fig.5', 'eq.3', 'no.2': the dot ends an abbreviation
++                s, start = s[1:], start + 1
++            try:
++                vals = [float(s)]
++            except ValueError:
++                continue
++        readings = tuple(r for v in vals for r in _sign_readings(text, start, v))
++        glued = start > 0 and (text[start - 1].isalpha() or text[start - 1] == "^")
++        if kind == "e" and glued:
++            glued = False
++        toks.append(_NumTok(readings, start, m.end(), _sig_digits(s), glued))
++        if kind == "dc":
++            # '3,5' may also be the list 3, 5
++            for part in re.finditer(r"\d+", s):
++                toks.append(_NumTok((float(part.group(0)),), start + part.start(),
++                                    start + part.end(), _sig_digits(part.group(0)), False, alt=True))
++    for m in _SPACE_THOUSANDS_RE.finditer(layout):
++        toks.append(_NumTok((float(m.group(0).replace(" ", "")),), m.start(), m.end(),
++                            _sig_digits(m.group(0).replace(" ", "")), False, alt=True))
++    for m in _SPACED_DECIMAL_RE.finditer(layout):
++        # '71. 7' — a text layer that put a space after the decimal point
++        v = float(m.group(1) + "." + m.group(2))
++        toks.append(_NumTok((v,), m.start(), m.end(), _sig_digits(m.group(0)), False, alt=True))
++    return toks
++
++
++# NFKC flattens '7.53 × 10¹³' to '7.53 × 1013', and the model copies that. In
++# a VALUE, a decimal mantissa times '10dd' is read as the exponent form (an
++# integer one, '2 × 100', stays a product).
++_FLAT_EXPONENT_RE = re.compile(r"(\d+\.\d+) ?× ?10(\d{1,3})(?!\d)")
++
++
++def _value_tokens(value_raw: str) -> list[_NumTok]:
++    """The numbers of a printed value (unit powers like the 2 of 'kJ/m2' left out)."""
++    text = _FLAT_EXPONENT_RE.sub(r"\1 × 10^\2", _normalize_text(value_raw))
++    toks = _tokenize_numbers(text)
++    # A thin-space thousands group in the value ('1 200') is ONE number: keep
++    # it and drop the pieces it covers; other extra readings are page-side only.
++    groups = [t for t in toks if t.alt and " " in text[t.start:t.end]]
++    out = [t for t in toks if not t.alt and not t.glued
++           and not any(g.start <= t.start and t.end <= g.end for g in groups)]
++    return sorted(out + groups, key=lambda t: t.start)
++
++
++# A hyphen between letters, spaced or not: dropped on BOTH sides of a quote
++# search, so a line-break hyphen ('compo- site') matches 'composite' and a
++# real one broken at a line end ('epoxy- based') still matches 'epoxy-based'.
++_LETTER_HYPHEN_RE = re.compile(r"(?<=[a-z]) ?- ?(?=[a-z])")
++
++
++def _compact(text: str) -> tuple[str, list[int]]:
++    """Text without whitespace and hyphens between letters, with the index in
++    `text` of every kept character — so a quote broken across lines, columns
++    or table cells still matches, and the match maps back."""
++    drop = set()
++    for m in _LETTER_HYPHEN_RE.finditer(text):
++        drop.update(range(m.start(), m.end()))
++    keep = [i for i, ch in enumerate(text) if not ch.isspace() and i not in drop]
++    return "".join(text[i] for i in keep), keep
++
++
++class _PageIndex:
++    """One page: normalized text, its numbers by value, a compacted copy for
++    quote search."""
++
++    def __init__(self, raw: str):
++        self.text = _normalize_text(raw)
++        self.chars = len(raw.strip())
++        self.by_value: dict[float, list[_NumTok]] = {}
++        for t in _tokenize_numbers(self.text, _normalize_text(raw, keep_newlines=True)):
++            for v in t.values:
++                self.by_value.setdefault(_num_key(v), []).append(t)
++        if _UNAMBIGUOUS_DECIMAL_COMMA_RE.search(self.text):
++            # A page that writes '0,58' writes decimals with a comma, so its
++            # '1,601' may be 1.601 too (elsewhere it stays thousands only).
++            for m in _ONE_GROUP_THOUSANDS_RE.finditer(self.text):
++                v = float(m.group(0).replace(",", "."))
++                t = _NumTok((v,), m.start(), m.end(), _sig_digits(m.group(0)), False, alt=True)
++                self.by_value.setdefault(_num_key(v), []).append(t)
++        self._compact: Optional[tuple[str, list[int]]] = None
++
++    def find(self, v: float) -> list[_NumTok]:
++        return self.by_value.get(_num_key(v), [])
++
++    def quote_span(self, quote: str) -> Optional[tuple[int, int]]:
++        """(start, end) of the whole quote in self.text, whitespace and
++        line-break-hyphen tolerant; an ellipsis in the quote may skip text."""
++        if self._compact is None:
++            self._compact = _compact(self.text)
++        ctext, cmap = self._compact
++        parts = [_compact(_normalize_text(p))[0]
++                 for p in re.split(r"\.\.\.|…", quote or "")]
++        parts = [p for p in parts if p]
++        if not parts or not ctext:
++            return None
++        pos, first = 0, None
++        for p in parts:
++            i = ctext.find(p, pos)
++            if i < 0:
++                return None
++            if first is None:
++                first = i
++            pos = i + len(p)
++        return cmap[first], cmap[pos - 1] + 1
++
++
++def _property_words(prop: Property) -> list[str]:
++    name = _normalize_text(prop.property_name)
++    words = [w for w in re.findall(r"[a-z]+", name) if len(w) >= 4 or w in _SHORT_TOKENS]
++    return words
++
++
++def _has_context(prop: Property, text: str, start: int, end: int, window: int) -> bool:
++    """Unit or a property-name word within `window` characters of [start, end)."""
++    seg = text[max(0, start - window):end + window]
++    unit = _normalize_text(prop.unit)
++    # on word boundaries: unit 'h' must not count because "the" is nearby
++    if re.search(r"[a-z%°µ]", unit) and re.search(
++            r"(?<![a-z0-9])" + re.escape(unit) + r"(?![a-z0-9])", seg):
++        return True
++    return any(re.search(r"(?<![a-z])" + re.escape(w), seg) for w in _property_words(prop))
++
++
++@dataclasses.dataclass
++class _Grounding:
++    level: str = ""          # an EVIDENCE_LEVELS entry, '' = not found
++    short: bool = False      # short value without unit / property word nearby
++
++
++def _ground_numbers(prop: Property, toks: list[_NumTok], pages: list[_PageIndex],
++                    reasons: list[str]) -> _Grounding:
++    wanted = [t.values[0] for t in toks]
++    short = max(t.digits for t in toks) < SHORT_VALUE_DIGITS
++    quote = prop.source_quote or ""
++    idx = (prop.page - 1) if prop.page else None
++    cited = pages[idx] if idx is not None and 0 <= idx < len(pages) else None
++
++    if cited is not None:
++        hits = [cited.find(v) for v in wanted]
++        if all(hits):
++            span = cited.quote_span(quote) if quote.strip() else None
++            in_quote = span is not None and all(
++                any(span[0] <= h.start and h.end <= span[1] for h in hs) for hs in hits)
++            level = "cited_page_in_quote" if in_quote else "cited_page"
++            if short:
++                ctx = (in_quote and _has_context(prop, cited.text, span[0], span[1], 0)) or any(
++                    _has_context(prop, cited.text, h.start, h.end, SHORT_VALUE_WINDOW)
++                    for hs in hits for h in hs)
++                if not ctx:
++                    reasons.append("short_value_without_context")
++                    return _Grounding(level, short=True)
++            return _Grounding(level)
++    for p in pages:
++        if p is cited:
++            continue
++        hits = [p.find(v) for v in wanted]
++        if all(hits) and (not short or any(
++                _has_context(prop, p.text, h.start, h.end, SHORT_VALUE_WINDOW)
++                for hs in hits for h in hs)):
++            # The number IS in the PDF, but not where the row says. A missing
++            # or non-existent cited page is a wrong page too. (A short number
++            # counts only next to its unit / property word: '3' in 'ISO
++            # 527-3' on another page is no evidence at all.)
++            reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
++            return _Grounding("off_page")
++    if len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS:
++        qvals = {_num_key(v) for t in _tokenize_numbers(_normalize_text(quote)) for v in t.values}
++        if all(_num_key(v) in qvals for v in wanted) and any(
++                p.quote_span(quote[:_QUOTE_FALLBACK_PREFIX]) for p in pages):
++            # Value not found as a number on any page (a text-layer quirk the
++            # span reading did not undo), but a real-length quote that holds
++            # it starts on a page: weak evidence -> review.
++            reasons.append("grounded_via_quote")
++            return _Grounding("quote_only")
++    return _Grounding()
++
++
++def _ground_value(prop: Property, pages: list[_PageIndex], reasons: list[str]) -> _Grounding:
++    """Value grounding: cited page (inside the quote or not), then any page,
++    then the quote fallback. See EVIDENCE_LEVELS; the weak paths leave their
++    note in `reasons`."""
++    idx = (prop.page - 1) if prop.page else None
++    toks = _value_tokens(prop.value_raw)
++    if toks:
++        found: list[str] = []
++        g = _ground_numbers(prop, toks, pages, found)
++        if (g.level not in ("cited_page_in_quote", "cited_page")
++                and idx is not None and 0 <= idx < len(pages)
++                and pages[idx].chars < SCANNED_TEXT_PER_PAGE
++                and max(p.chars for p in pages) >= TEXT_RICH_PAGE_CHARS):
++            # Plan 3.7: the cited page has almost no text while others are
++            # full (a scanned appendix in a digital PDF), so not finding the
++            # value there proves nothing either way.
++            reasons.append("text_poor_page")
++            return _Grounding("unchecked")
++        reasons.extend(found)
++        return g
++    # A value without a number ('Excellent', 'Yes', 'V-0'): text grounding,
++    # tolerant of line breaks and hyphenation like the quote search.
++    needle = _value_needle(prop.value_raw)
++    quote = prop.source_quote or ""
++    if idx is not None and 0 <= idx < len(pages):
++        at = pages[idx].quote_span(needle)
++        if at:
++            span = pages[idx].quote_span(quote) if quote.strip() else None
++            in_quote = span is not None and span[0] <= at[0] and at[1] <= span[1]
++            return _Grounding("cited_page_in_quote" if in_quote else "cited_page")
++    if any(p.quote_span(needle) for p in pages):
++        reasons.append("grounded_off_page" if prop.page else "grounded_off_page:no_page_cited")
++        return _Grounding("off_page")
++    if (len(quote.strip()) >= MIN_QUOTE_FALLBACK_CHARS
++            and _compact(_normalize_text(needle))[0] in _compact(_normalize_text(quote))[0]
++            and any(p.quote_span(quote[:_QUOTE_FALLBACK_PREFIX]) for p in pages)):
++        reasons.append("grounded_via_quote")
++        return _Grounding("quote_only")
++    return _Grounding()
++
++
+ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extraction:
+-    """Ground each property's value in the PDF text (Task 1).
++    """Validate each property against the PDF text (Task 1).
+ 
+-    For every property: if `value_raw` (or a chunk of `source_quote`) appears on
+-    the cited page (falling back to any page), mark `status='ok'`; otherwise
+-    `status='unverified'`. Also folds in empty-value, unit, and range checks,
+-    using this precedence:
+-        empty_value > unverified > unit_review > out_of_range > ok
++    Checks, all run on every row (see STATUS_PRECEDENCE for how the status
++    is picked and what each one means): empty value, value_num agrees with
++    value_raw, value grounded in the text (cited page first), unit, range.
++    With no PDF text the row is 'unchecked', never 'ok'.
+     """
+-    if not page_texts:
+-        norm_pages: list[str] = []
+-    else:
+-        norm_pages = [_normalize_text(t) for t in page_texts]
++    pages = [_PageIndex(t) for t in page_texts or []]
++    norm_pages = [p.text for p in pages]
+ 
+     for material in extraction.materials:
+         for prop in material.properties:
+@@ -1620,57 +2394,79 @@ def verify_against_text(extraction: Extraction, page_texts: list[str]) -> Extrac
+             prop.value_si = value_si
+ 
+             reasons: list[str] = []
+-            status = "ok"
++            raised: list[str] = []
++            level = "none"
+ 
+             if _empty_value(prop):
+-                status = "empty_value"
++                raised.append("empty_value")
+                 reasons.append("empty_value")
+             else:
+-                # grounding
+-                if norm_pages:
+-                    page_idx = (prop.page - 1) if prop.page else None
+-                    page_in_range = page_idx is not None and 0 <= page_idx < len(norm_pages)
+-                    cited = [norm_pages[page_idx]] if page_in_range else []
+-                    if page_idx is not None and not page_in_range:
+-                        # A cited page that doesn't exist is a wrong page too:
+-                        # ground anywhere, but say so.
+-                        found = _grounded(prop.value_raw, norm_pages)
+-                        if found:
+-                            reasons.append("grounded_off_page")
+-                    else:
+-                        found = _grounded(prop.value_raw, cited or norm_pages)
+-                    if not found and cited:
+-                        # Fallback: any page. Still grounded (the number IS in
+-                        # the PDF) but the cited page was wrong — record it as
+-                        # a soft reason so reviewers can see the weaker chain.
+-                        found = _grounded(prop.value_raw, norm_pages)
+-                        if found:
+-                            reasons.append("grounded_off_page")
+-                    if not found and prop.source_quote:
+-                        chunk = prop.source_quote[:40]
+-                        found = _grounded(chunk, norm_pages)
+-                        if found:
+-                            reasons.append("grounded_via_quote")
+-                    if not found:
+-                        status = "unverified"
++                mismatch = value_mismatch(prop)
++                if mismatch:
++                    raised.append("value_mismatch")
++                    reasons.append(mismatch)
++                if not norm_pages:
++                    # PyMuPDF missing or the PDF would not open: nothing was
++                    # checked, so the row must not read as verified.
++                    level = "unchecked"
++                    raised.append("unchecked")
++                    reasons.append("no_pdf_text")
++                else:
++                    g = _ground_value(prop, pages, reasons)
++                    level = g.level or "none"
++                    if level == "none":
++                        raised.append("unverified")
+                         reasons.append("value_not_in_pdf_text")
+-                # unit problem
+-                if status == "ok" and unit_problem:
+-                    status = "unit_review"
++                    elif level in ("off_page", "quote_only", "unchecked"):
++                        raised.append(level)
++                    if g.short:
++                        raised.append("short_value")
++                if unit_problem:
++                    raised.append("unit_review")
+                     reasons.append(unit_problem)
+-                # plausibility (only meaningful once unit is sane)
+-                if status == "ok":
+-                    rng = plausibility_problem(prop)
+-                    if rng:
+-                        status = "out_of_range"
+-                        reasons.append(rng)
+-
+-            prop.status = status
++                reasons.extend(unit_notes(prop))
++                # plausibility_problem returns None when the unit cannot be
++                # converted, so it is safe to run next to a unit problem.
++                rng = plausibility_problem(prop)
++                if rng:
++                    raised.append("out_of_range")
++                    reasons.append(rng)
++
++            prop.status = _status_from(raised)
+             prop.flag_reason = "; ".join(reasons)
++            prop.evidence_level = level
++            prop.verifier_version = VERIFIER_VERSION
++    _note_conflicts(extraction)
+     verify_processes(extraction, norm_pages)
+     return extraction
+ 
+ 
++def _note_conflicts(extraction: Extraction) -> None:
++    """Complaint C8 / plan 4.5: two different values for the same material,
++    property, test condition and processing route in ONE document. Both are
++    kept (either may be right); each gets a soft note so a reviewer or an
++    audit can find the pair. Compared in SI where the family converts (so
++    '100 MPa' and '14.5 ksi' agree), else as printed with the unit."""
++    groups: dict[tuple, list[tuple[Property, tuple]]] = {}
++    for material in extraction.materials:
++        mkey = material_key(material)
++        for prop in material.properties:
++            rep = _representative_value(prop)
++            if prop.status == "empty_value" or rep is None:
++                continue
++            value = (("si", float(f"{prop.value_si:.4g}")) if prop.value_si is not None
++                     else ("raw", _normalize_text(prop.unit), _num_key(rep)))
++            key = (mkey, _normalize_text(prop.property_name), _normalize_text(prop.test_condition),
++                   prop.process_id or "")
++            groups.setdefault(key, []).append((prop, value))
++    for items in groups.values():
++        distinct = {v for _, v in items}
++        if len(distinct) > 1:
++            note = f"note:conflict_in_document:{len(distinct)}_values"
++            for prop, _ in items:
++                prop.flag_reason = "; ".join(x for x in (prop.flag_reason, note) if x)
++
++
+ # How much of the route's quote must be found. Like the value fallback above,
+ # a leading chunk: PDF text layers break long sentences across lines/columns.
+ _PROCESS_QUOTE_CHUNK = 40
+@@ -1845,6 +2641,8 @@ def to_rows(extraction: Extraction, source_pdf: str, source_sha1: str) -> list[P
+                     process_quote=route.source_quote if route else "",
+                     process_page=route.page if route else None,
+                     process_status=route.status if route else "",
++                    evidence_level=prop.evidence_level,
++                    verifier_version=prop.verifier_version,
+                 )
+             )
+     return rows
+diff --git a/figures.py b/figures.py
+index 9b43d46..a2663d8 100644
+--- a/figures.py
++++ b/figures.py
+@@ -997,6 +997,8 @@ def _figure_status(prop: Property, fig: Figure, series_name: str) -> None:
+     unit_canonical, value_si, unit_problem = canonicalize(prop)
+     prop.unit_canonical = unit_canonical
+     prop.value_si = value_si
++    prop.evidence_level = "figure"
++    prop.verifier_version = extraction.VERIFIER_VERSION
+     origin = f"read from {fig.label} ({fig.figure_kind or 'figure'}"
+     origin += f", series '{series_name}')" if series_name else ")"
+     if _empty_value(prop):
+diff --git a/migrate.py b/migrate.py
+index f7db207..854cc9b 100644
+--- a/migrate.py
++++ b/migrate.py
+@@ -81,6 +81,19 @@ EXTRA_COLUMNS: list[tuple[str, str]] = [
+     ("process_quote", "TEXT"),
+     ("process_page", "INTEGER"),
+     ("process_status", "TEXT"),
++    # Validation bookkeeping (6 Oct 2026, additive). verifier_version: the
++    # rule set the row's status came from (extraction.VERIFIER_VERSION; NULL
++    # = checked before versioning). evidence_level: how the value grounded
++    # (cited_page_in_quote | cited_page | off_page | quote_only | unchecked |
++    # none | figure). The review trail is written by --promote: who, when,
++    # promote / correct / correct_rejected / reject, and a corrected value;
++    # the original status reason in flag_reason is kept.
++    ("verifier_version", "TEXT"),
++    ("evidence_level", "TEXT"),
++    ("reviewed_by", "TEXT"),
++    ("reviewed_at", "TEXT"),
++    ("review_action", "TEXT"),
++    ("value_corrected", "TEXT"),
+ ]
+ 
+ TARGET_TABLES = ("Polymers", "Fibers", "Composites_materials")
+@@ -122,6 +135,71 @@ FIGURE_EXTRA_COLUMNS: list[tuple[str, str]] = [
+ ]
+ 
+ 
++# Extractions that came back unusable (reply cut at the output limit, no
++# usable JSON), keyed by content hash. A failed PDF is not in `sources`, so it
++# used to be re-sent (and paid for) on every run; batch_ingest skips it after
++# MAX_EXTRACTION_ATTEMPTS until --retry-failed. Transient request failures are
++# not recorded here. The Postgres twin is created by pg_migrate.py --apply.
++FAILURES_DDL = """
++CREATE TABLE IF NOT EXISTS extraction_failures (
++    pdf_sha1 TEXT PRIMARY KEY,
++    pdf_filename TEXT,
++    reason TEXT,
++    attempts INTEGER,
++    finish_reason TEXT,
++    output_tokens INTEGER,
++    last_attempt_at TEXT
++);
++"""
++
++
++# Row history (fix plan 6.14, 7 Oct 2026): the previous values of a material
++# row, written before a review decision or a re-verification changes it in
++# place, so any change set can be undone (undo_changes.py) by time, kind,
++# reviewer or verifier version. Rows are identified by the dedup grain, not
++# by an address (a ctid moves on update). Append-only; nothing reads it on
++# the ingest path. The Postgres twin is created by pg_migrate.py --apply.
++HISTORY_DDL = """
++CREATE TABLE IF NOT EXISTS row_history (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    changed_at TEXT DEFAULT CURRENT_TIMESTAMP,
++    table_name TEXT,
++    source_sha1 TEXT,
++    material_key TEXT,
++    section TEXT,
++    property_name TEXT,
++    test_condition TEXT,
++    value_raw TEXT,
++    origin TEXT,
++    change_kind TEXT,
++    changed_by TEXT,
++    old_values TEXT,
++    undone_at TEXT
++);
++"""
++
++
++def ensure_history_table(conn: sqlite3.Connection) -> bool:
++    """Create `row_history` if missing. Idempotent; True if created."""
++    existed = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='row_history'"
++    ).fetchone() is not None
++    conn.executescript(HISTORY_DDL)
++    cols = {r[1] for r in conn.execute("PRAGMA table_info(row_history)")}
++    if "section" not in cols:                      # tables created before 'section' was kept
++        conn.execute("ALTER TABLE row_history ADD COLUMN section TEXT")
++    return not existed
++
++
++def ensure_failures_table(conn: sqlite3.Connection) -> bool:
++    """Create `extraction_failures` if missing. Idempotent; True if created."""
++    existed = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extraction_failures'"
++    ).fetchone() is not None
++    conn.executescript(FAILURES_DDL)
++    return not existed
++
++
+ def ensure_figures_table(conn: sqlite3.Connection) -> bool:
+     """Create the `figures` table + index if missing, and add any missing
+     FIGURE_EXTRA_COLUMNS to an existing one. Idempotent; True if created."""
+@@ -275,6 +353,8 @@ def migrate(db_path: Path, backup: bool = True) -> dict[str, list[str]]:
+         else:
+             result["sources"] = []
+         result["figures"] = ["created"] if ensure_figures_table(conn) else []
++        result["extraction_failures"] = ["created"] if ensure_failures_table(conn) else []
++        result["row_history"] = ["created"] if ensure_history_table(conn) else []
+         conn.commit()
+     finally:
+         conn.close()
+@@ -300,7 +380,7 @@ def main() -> int:
+             print(f"{table}: already up to date")
+         elif table == "sources":
+             print(f"{table}: rebuilt -> {added[0]}")
+-        elif table == "figures":
++        elif table in ("figures", "extraction_failures", "row_history"):
+             print(f"{table}: table created")
+         else:
+             print(f"{table}: added {len(added)} columns: {', '.join(added)}")
 diff --git a/page_files/Dashboard.py b/page_files/Dashboard.py
 index aec8c2c..5a2c8f1 100644
 --- a/page_files/Dashboard.py
@@ -2481,10 +4378,10 @@ index aec8c2c..5a2c8f1 100644
      proc["grounded"] = pd.to_numeric(proc["grounded"], errors="coerce").fillna(0).astype(int)
 diff --git a/page_files/Health.py b/page_files/Health.py
 new file mode 100644
-index 0000000..c4d63f0
+index 0000000..7410500
 --- /dev/null
 +++ b/page_files/Health.py
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,157 @@
 +"""Health — is the agent working, and if not, why (update "i", fix plan 6.4).
 +
 +One page for what used to be read from the logs: the last good cycle, the
@@ -2630,6 +4527,11 @@ index 0000000..c4d63f0
 +    else:
 +        st.caption(f"No backup yet; the first runs at the next scheduled hour ({b.get('repo')}).")
 +
++sr = facts.get("second_reading")
++if sr:
++    st.caption("Second reading of weak rows, last 7 days: "
++               + ", ".join(f"{k} {v:,}" for k, v in sorted(sr.items())))
++
 +if sent:
 +    with st.expander("Alerts sent (last week)"):
 +        st.dataframe(pd.DataFrame(sorted(sent.items(), key=lambda kv: kv[1], reverse=True),
@@ -2638,7 +4540,7 @@ index 0000000..c4d63f0
 +if facts.get("check_errors"):
 +    st.warning("Some checks could not run: " + "; ".join(facts["check_errors"]))
 diff --git a/page_files/Review_Queue.py b/page_files/Review_Queue.py
-index 9244215..bc7ebee 100644
+index 9244215..2fc0f15 100644
 --- a/page_files/Review_Queue.py
 +++ b/page_files/Review_Queue.py
 @@ -86,38 +86,9 @@ status_banner()
@@ -2683,6 +4585,127 @@ index 9244215..bc7ebee 100644
  
  
  frames, read_errors, _have = [], [], {}
+@@ -216,7 +187,7 @@ with st.container(border=True):
+         ])
+ 
+     # -- table ----------------------------------------------------------------
+-    show = view.drop(columns=[c for c in ("id",) if c in view.columns])
++    show = view.drop(columns=[c for c in ("id", "row_id") if c in view.columns])
+     _ORDER = ["status", "origin", "flag_reason", "material_name", "section",
+               "property_name", "value_raw", "unit", "value_si", "unit_canonical",
+               "test_condition", "process_type", "process_conditions", "process_status",
+@@ -330,61 +301,64 @@ if _fig_ids:
+                 st.caption(f"Showing the first {_GALLERY_CAP} of {len(_fig_ids)} figures — "
+                            f"narrow the filters above to see the rest.")
+ 
+-# --- promote (admin) --------------------------------------------------------
++# --- review decisions (admin) ---------------------------------------------
++# Per row, never per PDF (fix plan 2.5): the old card promoted every flagged
++# row of a PDF in one click, figure estimates included on a checkbox. Each
++# row now gets its own decision, applied with batch_ingest's review rules
++# (agent/review_q.apply_decisions): promote, correct (the corrected value is
++# re-checked), reject; reviewer, time and the original flag reason are kept.
+ with st.container(border=True):
+-    T.card_title("Promote corrected rows", sub="admin action",
++    T.card_title("Review decisions", sub="admin action, one row at a time",
+                  right_html=_right_html(T.pill_html("ok", "admin unlocked") if admin
+                                         else T.pill_html("off", "locked")))
+-    st.caption("After a human verifies a flagged value is correct, promote it to "
+-               "status 'ok' so it appears in search results. Same semantics as "
+-               "`batch_ingest.py --promote`.")
++    st.caption("Pick a decision per row after checking it against the source PDF (figure rows: "
++               "against their crop above). promote = status ok; correct = enter the right value, "
++               "it is re-checked for unit and range; reject = out of the queue for good. Same "
++               "rules as `batch_ingest.py --promote`.")
+     if admin:
+-        p1, p2 = st.columns([3, 2])
+-        with p1:
+-            sel_pdf = st.selectbox("Promote all flagged rows from PDF",
+-                                   ["(choose)"] + sorted(view["source_pdf"].dropna().unique()),
+-                                   key="rq_promote_pdf")
+-        with p2:
+-            if sel_pdf != "(choose)":
+-                _n_sel = int((queue["source_pdf"] == sel_pdf).sum())
+-                st.html(f'<div class="aim-note" style="margin-top:2.1rem">'
+-                        f'{_n_sel:,} flagged row{"s" if _n_sel != 1 else ""} '
+-                        f'currently listed from <b>{T.esc(sel_pdf)}</b></div>')
+-        sure = st.checkbox("I reviewed these values against the source PDF",
+-                           key="rq_promote_sure")
+-        inc_figs = st.checkbox(
+-            "Also promote figure-derived estimate rows",
+-            key="rq_promote_figs",
+-            help="Figure rows are values read off plots/table images — estimates "
+-                 "by design. Leave this off unless you checked each reading "
+-                 "against its crop above.")
+-        if st.button("✅ Promote", disabled=(sel_pdf == "(choose)" or not sure),
+-                     key="rq_promote_btn", type="primary"):
++        from agent import review_q as _rq
++        _cols = [c for c in ("table_name", "row_id", "status", "origin", "material_name", "property_name",
++                             "value_raw", "unit", "flag_reason", "source_pdf", "page", "source_sha1",
++                             "material_key", "section", "test_condition") if c in view.columns]
++        _ed = view[_cols].head(200).copy()
++        _ed.insert(0, "decision", "")
++        _ed.insert(1, "value_corrected", "")
++        # A new key after every apply: a keyed editor keeps its edits by row
++        # position, and the decided rows leave the queue, so the old
++        # decisions would otherwise sit on the rows that moved up.
++        _nonce = int(st.session_state.get("rq_nonce", 0))
++        edited = st.data_editor(
++            _ed, hide_index=True, width="stretch", key=f"rq_decisions_{_nonce}",
++            disabled=[c for c in _ed.columns if c not in ("decision", "value_corrected")],
++            column_order=["decision", "value_corrected"] + [c for c in _cols if c not in
++                                                            ("row_id", "source_sha1", "material_key",
++                                                             "section", "test_condition")],
++            column_config={
++                "decision": st.column_config.SelectboxColumn("Decision", options=["", *_rq.DECISIONS],
++                                                             width=110),
++                "value_corrected": st.column_config.TextColumn("Corrected value", width=120),
++            })
++        if len(view) > 200:
++            st.caption(f"The first 200 of {len(view):,} rows in view — narrow the filters for the rest.")
++        reviewer = st.text_input("Your name (recorded with each decision)", key="rq_reviewer")
++        sure = st.checkbox("I checked each decided row against its source", key=f"rq_decide_sure_{_nonce}")
++        decided = [r for r in edited.to_dict("records") if str(r.get("decision") or "").strip()]
++        if st.button(f"Apply {len(decided)} decision(s)", type="primary", key="rq_apply",
++                     disabled=not (decided and sure and reviewer.strip())):
+             conn = agdb.connect()
+             try:
+-                n = 0
+-                with conn.cursor() as cur:
+-                    for t in TABLES:
+-                        # Only tables that have the origin column can tell a
+-                        # figure row from a text row; before the migration
+-                        # every flagged row is a text row.
+-                        _origin_sql = ("" if inc_figs or "origin" not in _have.get(t, {})
+-                                       else " AND COALESCE(origin, 'text') = 'text'")
+-                        cur.execute(
+-                            f'UPDATE "{t}" SET status = \'ok\', flag_reason = \'promoted\' '
+-                            f"WHERE source_pdf = %s AND COALESCE(status, 'ok') <> 'ok'"
+-                            + _origin_sql,
+-                            (sel_pdf,))
+-                        n += cur.rowcount
+-                conn.commit()
+-                agdb.log_event(conn, f"promoted {n} rows from {sel_pdf}"
+-                               + (" (incl. figure estimates)" if inc_figs
+-                                  else " (text rows only)"),
++                n = _rq.apply_decisions(conn, decided, reviewer)
++                agdb.log_event(conn, f"review: {n} of {len(decided)} decision(s) applied by "
++                                     f"{reviewer.strip()[:60]} ("
++                               + ", ".join(f"{a} {sum(1 for d in decided if d['decision'] == a)}"
++                                           for a in _rq.DECISIONS
++                                           if any(d["decision"] == a for d in decided)) + ")",
+                                node="review")
+             finally:
+                 conn.close()
+-            st.success(f"Promoted {n} rows.")
+-            st.toast(f"Promoted {n} rows")
++            st.session_state["rq_nonce"] = _nonce + 1
++            st.success(f"Applied {n} decision(s)." + ("" if n == len(decided) else
++                       f" {len(decided) - n} row(s) had changed or were already decided — reload."))
+             st.rerun()
+     else:
+-        st.html('<div class="aim-note">🔒 Unlock admin in the sidebar to promote rows.</div>')
++        st.html('<div class="aim-note">🔒 Unlock admin in the sidebar to review rows.</div>')
 diff --git a/pdf_crawler.py b/pdf_crawler.py
 index 95115ec..f59c4f1 100644
 --- a/pdf_crawler.py
@@ -2908,8 +4931,38 @@ index 95115ec..f59c4f1 100644
      return {
          "filename": fname, "title": cand.title, "doi": cand.doi,
          "url": url, "year": cand.year, "source": cand.source,
+diff --git a/pg_migrate.py b/pg_migrate.py
+index c1f0399..dbaa17b 100644
+--- a/pg_migrate.py
++++ b/pg_migrate.py
+@@ -74,6 +74,10 @@ def main() -> int:
+             print("  sources table: missing")
+         print(f"  figures table: "
+               f"{'present' if pg_mirror.figures_table_exists(conn) else 'missing'}")
++        print(f"  extraction_failures table: "
++              f"{'present' if pg_mirror.failures_table_exists(conn) else 'missing'}")
++        print(f"  row_history table: "
++              f"{'present' if pg_mirror.history_table_exists(conn) else 'missing'}")
+ 
+         # ---------- plan ----------
+         print("\n=== Plan ===")
+@@ -106,6 +110,14 @@ def main() -> int:
+             any_change = True
+             print("  CREATE TABLE figures (crop provenance + image_bytes; "
+                   "--figures/--link-figures with --pg refuse to run until this exists)")
++        if not pg_mirror.failures_table_exists(conn):
++            any_change = True
++            print("  CREATE TABLE extraction_failures (unusable Gemini replies per "
++                  "pdf_sha1, so they are not re-sent every run)")
++        if not pg_mirror.history_table_exists(conn):
++            any_change = True
++            print("  CREATE TABLE row_history (previous values of rows a review decision or "
++                  "reverify.py changes; undo_changes.py restores them)")
+         if not any_change:
+             print("  Nothing to do — schema already migrated.")
+ 
 diff --git a/pg_mirror.py b/pg_mirror.py
-index 78c432a..b15ba85 100644
+index 78c432a..bd42e5a 100644
 --- a/pg_mirror.py
 +++ b/pg_mirror.py
 @@ -92,10 +92,16 @@ _KEEPALIVE_KW = dict(
@@ -2967,7 +5020,100 @@ index 78c432a..b15ba85 100644
                      (SOURCES_SHA1_INDEX,))
          return cur.fetchone() is not None
  
-@@ -439,7 +445,7 @@ def ensure_figures_table(conn) -> None:
+@@ -267,10 +273,47 @@ def ensure_schema(conn) -> dict[str, list[str]]:
+             f"CREATE UNIQUE INDEX IF NOT EXISTS {SOURCES_SHA1_INDEX} "
+             "ON sources (pdf_sha1) WHERE pdf_sha1 IS NOT NULL"
+         )
++        # Unusable extractions per sha1 (mirrors migrate.FAILURES_DDL).
++        cur.execute(FAILURES_TABLE_DDL)
++        # Previous values of changed rows (mirrors migrate.HISTORY_DDL, 6.14).
++        cur.execute(HISTORY_TABLE_DDL)
++        cur.execute("ALTER TABLE row_history ADD COLUMN IF NOT EXISTS section text")
++        cur.execute("CREATE INDEX IF NOT EXISTS ix_row_history_changed ON row_history (changed_at)")
++        cur.execute("CREATE INDEX IF NOT EXISTS ix_row_history_sha1 ON row_history (source_sha1)")
+     conn.commit()
+     return added
+ 
+ 
++FAILURES_TABLE_DDL = (
++    "CREATE TABLE IF NOT EXISTS extraction_failures ("
++    " pdf_sha1 text PRIMARY KEY,"
++    " pdf_filename text,"
++    " reason text,"
++    " attempts integer,"
++    " finish_reason text,"
++    " output_tokens integer,"
++    " last_attempt_at text)"
++)
++
++
++def failures_table_exists(conn) -> bool:
++    return bool(existing_columns(conn, "extraction_failures"))
++
++
++HISTORY_TABLE_DDL = (
++    "CREATE TABLE IF NOT EXISTS row_history ("
++    " id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,"
++    " changed_at timestamptz DEFAULT now(),"
++    " table_name text, source_sha1 text, material_key text, section text, property_name text,"
++    " test_condition text, value_raw text, origin text,"
++    " change_kind text, changed_by text, old_values jsonb, undone_at timestamptz)"
++)
++
++
++def history_table_exists(conn) -> bool:
++    return bool(existing_columns(conn, "row_history"))
++
++
+ def check_schema(conn) -> None:
+     """Raise (with instructions) unless every table has all hardening columns."""
+     problems: list[str] = []
+@@ -286,6 +329,8 @@ def check_schema(conn) -> None:
+         problems.append("sources table is missing")
+     elif not sources_sha1_index_exists(conn):
+         problems.append("sources is not keyed on pdf_sha1 (legacy pdf_filename key)")
++    if not failures_table_exists(conn):
++        problems.append("extraction_failures table is missing")
+     if problems:
+         raise RuntimeError(
+             "Postgres schema is not migrated yet — run `python pg_migrate.py` "
+@@ -340,6 +385,35 @@ def record_source(conn, pdf_path: Path, sha1: str,
+         )
+ 
+ 
++def failed_attempts(conn, sha1: str) -> tuple[int, str]:
++    """(attempts, reason) recorded for this PDF; (0, '') when none."""
++    with conn.cursor() as cur:
++        cur.execute("SELECT attempts, reason FROM extraction_failures WHERE pdf_sha1 = %s",
++                    (sha1,))
++        r = cur.fetchone()
++    return (int(r[0] or 0), r[1] or "") if r else (0, "")
++
++
++def record_failure(conn, pdf_path: Path, sha1: str, reason: str,
++                   finish_reason: str = "", output_tokens: Optional[int] = None) -> None:
++    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
++    with conn.cursor() as cur:
++        cur.execute(
++            "INSERT INTO extraction_failures (pdf_sha1, pdf_filename, reason, attempts, "
++            "finish_reason, output_tokens, last_attempt_at) VALUES (%s, %s, %s, 1, %s, %s, %s) "
++            "ON CONFLICT (pdf_sha1) DO UPDATE SET "
++            "attempts = extraction_failures.attempts + 1, reason = EXCLUDED.reason, "
++            "finish_reason = EXCLUDED.finish_reason, output_tokens = EXCLUDED.output_tokens, "
++            "pdf_filename = EXCLUDED.pdf_filename, last_attempt_at = EXCLUDED.last_attempt_at",
++            (sha1, pdf_path.name, reason, finish_reason or None, output_tokens, now),
++        )
++
++
++def clear_failure(conn, sha1: str) -> None:
++    with conn.cursor() as cur:
++        cur.execute("DELETE FROM extraction_failures WHERE pdf_sha1 = %s", (sha1,))
++
++
+ def already_inserted(conn, table: str, row: PropertyRow) -> bool:
+     """Same dedup grain and NULL semantics as the SQLite version (incl.
+     origin — the v2 unique index carries it too, so `--figures --pg` and the
+@@ -439,7 +513,7 @@ def ensure_figures_table(conn) -> None:
  
  def _legacy_dedup_index_exists(conn, table: str) -> bool:
      with conn.cursor() as cur:
@@ -2976,6 +5122,80 @@ index 78c432a..b15ba85 100644
                      (_legacy_dedup_index_name(table),))
          return cur.fetchone() is not None
  
+@@ -643,13 +717,17 @@ def update_row_link(conn, table: str, row_id: Any, row: PropertyRow) -> None:
+ 
+ def export_review_queue(conn, path: Path) -> int:
+     """review_queue.csv = SELECT ... WHERE status != 'ok' across the 3 tables."""
+-    select_cols = [c for c in _bi._REVIEW_COLUMNS if c != "table_name"]
+     rows: list[list[Any]] = []
+     with conn.cursor() as cur:
+         for table in TARGET_TABLES:
++            # The team's tables have no id column: the row address is the
++            # ctid then (promote checks the row's content before using it).
++            select_cols = [("id" if _has_id_column(conn, table) else "ctid::text AS id")
++                           if c == "id" else c
++                           for c in _bi._REVIEW_COLUMNS if c != "table_name"]
+             cur.execute(
+                 f"SELECT {', '.join(select_cols)} FROM {_q(table)} "
+-                f"WHERE COALESCE(status, 'ok') <> 'ok'"
++                f"WHERE COALESCE(status, 'ok') NOT IN ('ok', '{_bi.REJECTED_STATUS}')"
+             )
+             for r in cur.fetchall():
+                 rows.append([table, *r])
+@@ -661,32 +739,25 @@ def export_review_queue(conn, path: Path) -> int:
+     return len(rows)
+ 
+ 
+-def promote_review_queue(conn, path: Path) -> int:
+-    """Re-admit corrected rows from a review CSV as status='ok'.
+-
+-    Same grain + guards as the SQLite version: full dedup grain incl. section,
+-    and only rows whose status is not already 'ok'.
+-    """
+-    promoted = 0
+-    with path.open("r", newline="", encoding="utf-8") as fh, conn.cursor() as cur:
+-        for r in csv.DictReader(fh):
+-            table = r.get("table_name")
+-            if table not in TARGET_TABLES:
+-                continue
+-            cur.execute(
+-                f"UPDATE {_q(table)} SET status='ok', flag_reason='promoted' "
+-                f"WHERE COALESCE(source_pdf,'')=%s AND COALESCE(material_key,'')=%s "
+-                f"  AND COALESCE(section,'')=%s "
+-                f"  AND COALESCE(property_name,'')=%s AND COALESCE(test_condition,'')=%s "
+-                f"  AND COALESCE(value_raw,'')=%s "
+-                f"  AND COALESCE(origin,'text')=%s "
+-                f"  AND COALESCE(status,'ok') <> 'ok'",
+-                (r.get("source_pdf") or "", r.get("material_key") or "",
+-                 r.get("section") or "",
+-                 r.get("property_name") or "", r.get("test_condition") or "",
+-                 r.get("value_raw") or "",
+-                 (r.get("origin") or "text").strip() or "text"),
+-            )
+-            promoted += cur.rowcount
++def promote_review_queue(conn, path: Path, reviewer: str = "") -> int:
++    """Apply a reviewed review CSV: the same per-row logic as the SQLite
++    version (batch_ingest.apply_review_rows) — match on table_name + id,
++    promote / correct / reject, review trail, original flag_reason kept."""
++    with path.open("r", newline="", encoding="utf-8") as fh:
++        rows = list(csv.DictReader(fh))
++    with conn.cursor() as cur:
++        def fetch(sql, params):
++            cur.execute(sql, params)
++            return cur.fetchall()
++
++        def execute(sql, params):
++            cur.execute(sql, params)
++            return cur.rowcount
++
++        ids = {t: ("id" if _has_id_column(conn, t) else "ctid") for t in TARGET_TABLES}
++        n = _bi.apply_review_rows(rows, fetch, execute, ph="%s",
++                                  reviewer=reviewer or _bi._default_reviewer(), quote=_q,
++                                  id_col=lambda t: ids.get(t, "id"),
++                                  history_json="jsonb_build_object" if history_table_exists(conn) else None)
+     conn.commit()
+-    return promoted
++    return n
 diff --git a/requirements.txt b/requirements.txt
 index c0601bd..8d65aa8 100644
 --- a/requirements.txt
@@ -2985,6 +5205,578 @@ index c0601bd..8d65aa8 100644
  apscheduler>=3.10,<4    # background autonomy loop (3.x skip-a-busy-tick semantics; 4 is a rewrite)
  langgraph              # agent graph (plan→discover→dedupe→download→ingest→report)
 +huggingface_hub        # nightly backups to a private dataset (update "i")
+diff --git a/reverify.py b/reverify.py
+new file mode 100644
+index 0000000..38f7297
+--- /dev/null
++++ b/reverify.py
+@@ -0,0 +1,331 @@
++"""Re-verify stored rows under the current rules, without calling Gemini
++(fix plan of 6 Oct 2026, phase 7.1 / 7.2).
++
++    python reverify.py --count                    # 7.1: documents by where their page text comes from
++    python reverify.py --report reverify_out      # 7.2: old -> new status of every row, nothing written
++    python reverify.py --apply --report reverify_out   # write the new verdicts
++
++Every text row of the material tables (Polymers, Fibers, Composites_materials)
++in the database DATABASE_URL / DB_* point at is checked again with
++extraction.verify_against_text against its document's page text, taken from
++
++  1. agent_doc_text (the Space keeps the page text of every PDF it reads
++     since update "h", 5 Oct 2026), else
++  2. a PDF on disk with the same sha1 (--pdf-dir, repeatable; default
++     Papers/ and crawl_out/pdfs/), else
++  3. nothing: the row keeps its old verdict and its verifier_version stays
++     empty — "checked under the old rule" (the plan's default for decision 4;
++     a re-download pass would move documents into group 1 or 2).
++
++All rows of one document are checked together, grouped by material, so the
++cross-row notes (conflicting values) work as at ingest. Rows a person decided
++(review_action set), figure rows and rejected rows are never touched.
++
++--apply writes status, flag_reason, evidence_level, verifier_version and,
++where the columns exist, unit_canonical / value_si; the previous values go
++to row_history first, so `python undo_changes.py undo --kind "reverify v6"
++--apply` puts them back. A row is addressed by
++id, or by ctid on the team's tables (no id column), and only while it still
++has the same source_sha1, property_name and value_raw. One transaction per
++document. Needs the validation columns (python pg_migrate.py --apply).
++
++The report folder gets summary.json (old x new status per table and in all,
++the share of 'ok' rows that leave 'ok', new rows by evidence level, the
++document counts of 7.1) and changed_rows.csv (every row whose verdict
++changes).
++"""
++from __future__ import annotations
++
++import argparse
++import csv
++import hashlib
++import json
++import sys
++import zlib
++from collections import Counter, defaultdict
++from pathlib import Path
++from typing import Any, Iterable, Optional
++
++import extraction as E
++
++TABLES = ("Polymers", "Fibers", "Composites_materials")
++DEFAULT_PDF_DIRS = ("Papers", "crawl_out/pdfs")
++ROW_COLS = ("source_sha1", "source_pdf", "material_name", "material_key", "material_class", "section",
++            "property_name", "value_raw", "value_num", "value_min", "value_max", "qualifier", "unit",
++            "test_condition", "comments", "source_quote", "page", "status", "flag_reason",
++            "evidence_level", "verifier_version", "origin", "review_action", "unit_canonical", "value_si",
++            "trade_grade", "process_type", "process_name", "process_conditions")
++# notes other tools append to flag_reason; a re-verification keeps them
++KEPT_NOTES = ("second_reading:",)
++NUMERIC = ("value_num", "value_min", "value_max")
++DOC_TEXT_CODEC = "zlib-json-v1"
++
++
++# ---------------------------------------------------------------------------
++# pure core (unit-tested in tests/test_reverify.py)
++# ---------------------------------------------------------------------------
++
++def _f(v) -> Optional[float]:
++    try:
++        return None if v is None or v == "" else float(v)
++    except (TypeError, ValueError):
++        return None
++
++
++def _i(v) -> Optional[int]:
++    try:
++        return None if v is None or v == "" else int(float(v))
++    except (TypeError, ValueError):
++        return None
++
++
++def skip_reason(row: dict) -> str:
++    """Why a row is left alone ('' = re-verify it)."""
++    if (row.get("origin") or "text") != "text":
++        return "figure row"
++    if (row.get("review_action") or "").strip():
++        return "decided by a person"
++    if (row.get("status") or "") == "rejected":
++        return "rejected"
++    if not (row.get("source_sha1") or "").strip():
++        return "no source_sha1"
++    return ""
++
++
++def reverify_document(rows: list[dict], page_texts: list[str]) -> list[dict]:
++    """New verdicts for the rows of one document. Returns one dict per input
++    row: {status, flag_reason, evidence_level, verifier_version,
++    unit_canonical, value_si}."""
++    by_mat: dict[str, E.Material] = {}
++    props: list[E.Property] = []
++    for r in rows:
++        key = r.get("material_key") or r.get("material_name") or ""
++        m = by_mat.get(key)
++        if m is None:
++            # name and grade from the stored key, so extraction.material_key()
++            # gives that key back: two grades of one name stay two materials
++            # for the cross-row conflict notes, as at ingest
++            name, _, grade = key.partition("|")
++            m = E.Material(material_name=name or (r.get("material_name") or ""),
++                           trade_grade=grade or (r.get("trade_grade") or ""),
++                           material_class=r.get("material_class") or "")
++            by_mat[key] = m
++        p = E.Property(section=r.get("section") or "", property_name=r.get("property_name") or "",
++                       value_raw=r.get("value_raw") or "", unit=r.get("unit") or "",
++                       value_num=_f(r.get("value_num")), value_min=_f(r.get("value_min")),
++                       value_max=_f(r.get("value_max")), qualifier=r.get("qualifier") or "",
++                       test_condition=r.get("test_condition") or "", comments=r.get("comments") or "",
++                       source_quote=r.get("source_quote") or "", page=_i(r.get("page")),
++                       # the stored route stands in for the process_id of the reply
++                       process_id="|".join(str(r.get(k) or "") for k in
++                                           ("process_type", "process_name", "process_conditions")).strip("|"))
++        m.properties.append(p)
++        props.append(p)
++    E.verify_against_text(E.Extraction(materials=list(by_mat.values())), page_texts)
++    out = []
++    for r, p in zip(rows, props):
++        kept = [x.strip() for x in (r.get("flag_reason") or "").split(";")
++                if x.strip().startswith(KEPT_NOTES)]
++        out.append({"status": p.status, "flag_reason": "; ".join([x for x in [p.flag_reason] if x] + kept),
++                    "evidence_level": p.evidence_level,
++                    "verifier_version": p.verifier_version or E.VERIFIER_VERSION,
++                    "unit_canonical": p.unit_canonical, "value_si": p.value_si})
++    return out
++
++
++def summarize(changes: Iterable[tuple[str, dict, dict]], doc_counts: dict) -> dict:
++    """changes: (table, old row, new verdict) for every re-verified row."""
++    cross: dict[str, Counter] = defaultdict(Counter)
++    levels: Counter = Counter()
++    ok_before = ok_left = n = 0
++    for table, old, new in changes:
++        o, nw = old.get("status") or "ok", new["status"]
++        for t in (table, "all"):
++            cross[t][f"{o} -> {nw}"] += 1
++        levels[new["evidence_level"] or "?"] += 1
++        n += 1
++        if o == "ok":
++            ok_before += 1
++            ok_left += nw != "ok"
++    return {"rows_reverified": n, "ok_before": ok_before, "ok_leaving_ok": ok_left,
++            "ok_leaving_share": round(ok_left / ok_before, 4) if ok_before else 0.0,
++            "status_old_to_new": {t: dict(c.most_common()) for t, c in sorted(cross.items())},
++            "evidence_level_new": dict(levels.most_common()), "documents": doc_counts,
++            "verifier_version": E.VERIFIER_VERSION}
++
++
++# ---------------------------------------------------------------------------
++# database side
++# ---------------------------------------------------------------------------
++
++def _columns(conn, table: str) -> set:
++    with conn.cursor() as cur:
++        cur.execute("SELECT column_name FROM information_schema.columns "
++                    "WHERE table_schema = current_schema() AND table_name = %s", (table,))
++        return {r[0] for r in cur.fetchall()}
++
++
++def load_rows(conn, table: str, have: set, sha1s: Optional[list] = None) -> list[dict]:
++    """Rows with a source_sha1 (only those of `sha1s` when given)."""
++    if "source_sha1" not in have:
++        return []
++    addr = "id::text" if "id" in have else "ctid::text"
++    sel = [f"{addr} AS _addr"] + [(c if c in have else f"NULL AS {c}") for c in ROW_COLS]
++    with conn.cursor() as cur:
++        if sha1s is not None:
++            cur.execute(f'SELECT {", ".join(sel)} FROM "{table}" WHERE source_sha1 = ANY(%s)', (list(sha1s),))
++        else:
++            cur.execute(f'SELECT {", ".join(sel)} FROM "{table}" WHERE COALESCE(source_sha1, \'\') <> \'\'')
++        names = [d[0] for d in cur.description]
++        return [dict(zip(names, r)) for r in cur.fetchall()]
++
++
++def stored_texts(conn, sha1s: list[str]) -> dict[str, list[str]]:
++    with conn.cursor() as cur:
++        cur.execute("SELECT to_regclass('agent_doc_text')")
++        if cur.fetchone()[0] is None:
++            return {}
++        cur.execute("SELECT sha1, codec, pages FROM agent_doc_text WHERE sha1 = ANY(%s)", (list(sha1s),))
++        out = {}
++        for sha1, codec, blob in cur.fetchall():
++            if codec == DOC_TEXT_CODEC:
++                out[sha1] = list(json.loads(zlib.decompress(bytes(blob)).decode("ascii")))
++        return out
++
++
++def pdfs_on_disk(dirs: Iterable[str]) -> dict[str, Path]:
++    out = {}
++    for d in dirs:
++        for p in Path(d).glob("*.pdf"):
++            out[hashlib.sha1(p.read_bytes()).hexdigest()] = p
++    return out
++
++
++def write_verdict(conn, table: str, have: set, row: dict, new: dict, history: bool = False) -> int:
++    """Write one row's new verdict; with `history`, its previous values go to
++    row_history first (fix plan 6.14: undo_changes.py --kind 'reverify v<N>')."""
++    sets = {k: new[k] for k in ("status", "flag_reason", "evidence_level", "verifier_version",
++                                "unit_canonical", "value_si") if k in have}
++    import batch_ingest
++    where = ("id = %s" if "id" in have else "ctid = %s::tid") + \
++        f" AND {batch_ingest.grain_guard('%s')} AND review_action IS NULL"
++    params = (row["_addr"], *batch_ingest.grain_values(row))
++    with conn.cursor() as cur:
++        if history:
++            def execute(sql, p):
++                cur.execute(sql, p)
++                return cur.rowcount
++            batch_ingest.record_history(execute, "%s", lambda t: f'"{t}"', "jsonb_build_object", table,
++                                        where, params, f"reverify v{new['verifier_version']}",
++                                        "reverify.py")
++        cur.execute(f'UPDATE "{table}" SET ' + ", ".join(f"{k} = %s" for k in sets) + f" WHERE {where}",
++                    (*sets.values(), *params))
++        return cur.rowcount
++
++
++def run(conn, pdf_dirs, apply: bool = False, report: Optional[Path] = None,
++        count_only: bool = False, limit_docs: int = 0) -> dict:
++    tables = {t: _columns(conn, t) for t in TABLES}
++    missing = [c for c in ("verifier_version", "evidence_level", "review_action")
++               if any(c not in h for h in tables.values() if h)]
++    if apply and missing:
++        raise SystemExit(f"--apply needs the validation columns ({', '.join(missing)}): "
++                         f"run `python pg_migrate.py --apply` first")
++    import pg_mirror
++    history = bool(apply) and pg_mirror.history_table_exists(conn)
++    rows_by_doc: dict[str, list[tuple[str, dict]]] = defaultdict(list)
++    skipped: Counter = Counter()
++    for t, have in tables.items():
++        for r in load_rows(conn, t, have):
++            why = skip_reason(r)
++            if why:
++                skipped[why] += 1
++                continue
++            rows_by_doc[r["source_sha1"]].append((t, r))
++    docs = sorted(rows_by_doc)
++    if limit_docs:
++        docs = docs[:limit_docs]
++    texts = stored_texts(conn, docs)
++    disk = pdfs_on_disk(pdf_dirs) if pdf_dirs else {}
++    groups = {"agent_doc_text": 0, "pdf_on_disk": 0, "no_text": 0}
++    for s in docs:
++        groups["agent_doc_text" if s in texts else "pdf_on_disk" if s in disk else "no_text"] += 1
++    doc_counts = {**groups, "documents": len(docs),
++                  "rows_without_text": sum(len(rows_by_doc[s]) for s in docs
++                                           if s not in texts and s not in disk),
++                  "rows_skipped": dict(skipped)}
++    if count_only:
++        return {"documents": doc_counts}
++    changes: list[tuple[str, dict, dict]] = []
++    changed_rows: list[dict] = []
++    written = 0
++    for s in docs:
++        pages = texts.get(s)
++        if pages is None and s in disk:
++            pages = E.pdf_page_texts(disk[s].read_bytes())
++        if not pages:
++            continue
++        items = rows_by_doc[s]
++        verdicts = reverify_document([r for _, r in items], pages)
++        for (t, r), new in zip(items, verdicts):
++            changes.append((t, r, new))
++            if (new["status"], new["evidence_level"]) != (r.get("status"), r.get("evidence_level")) \
++                    or (r.get("verifier_version") or "") != new["verifier_version"]:
++                changed_rows.append({"table": t, "row": r["_addr"], "source_pdf": r.get("source_pdf"),
++                                     "material": r.get("material_name"), "property": r.get("property_name"),
++                                     "value_raw": r.get("value_raw"), "page": r.get("page"),
++                                     "old_status": r.get("status"), "new_status": new["status"],
++                                     "old_evidence": r.get("evidence_level"),
++                                     "new_evidence": new["evidence_level"],
++                                     "new_flag_reason": new["flag_reason"]})
++                if apply:
++                    written += write_verdict(conn, t, tables[t], r, new, history=history)
++        if apply:
++            conn.commit()
++    out = summarize(changes, doc_counts)
++    out["rows_changed"] = len(changed_rows)
++    out["rows_written"] = written if apply else 0
++    out["applied"] = bool(apply)
++    if report:
++        report.mkdir(parents=True, exist_ok=True)
++        (report / "summary.json").write_text(json.dumps(out, indent=1, default=str))
++        with (report / "changed_rows.csv").open("w", newline="", encoding="utf-8") as fh:
++            w = csv.DictWriter(fh, fieldnames=list(changed_rows[0].keys()) if changed_rows else ["table"])
++            w.writeheader()
++            w.writerows(changed_rows)
++    return out
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--count", action="store_true", help="only count documents by page-text source (7.1)")
++    ap.add_argument("--report", type=Path, default=None, help="folder for summary.json + changed_rows.csv")
++    ap.add_argument("--apply", action="store_true", help="write the new verdicts")
++    ap.add_argument("--pdf-dir", action="append", default=None,
++                    help=f"folder of PDFs to read text from (repeatable; default {', '.join(DEFAULT_PDF_DIRS)})")
++    ap.add_argument("--limit-docs", type=int, default=0)
++    args = ap.parse_args(argv)
++    import pg_mirror
++    conn = pg_mirror.connect_from_env()
++    try:
++        out = run(conn, args.pdf_dir if args.pdf_dir is not None else list(DEFAULT_PDF_DIRS),
++                  apply=args.apply, report=args.report, count_only=args.count, limit_docs=args.limit_docs)
++    finally:
++        conn.close()
++    d = out["documents"]
++    print(f"documents: {d['documents']:,} — page text from agent_doc_text {d['agent_doc_text']:,}, "
++          f"from a PDF on disk {d['pdf_on_disk']:,}, none {d['no_text']:,} "
++          f"({d['rows_without_text']:,} rows keep the old verdict); skipped rows: {d['rows_skipped']}")
++    if args.count:
++        return 0
++    print(f"re-verified {out['rows_reverified']:,} rows under verifier {out['verifier_version']}: "
++          f"{out['ok_leaving_ok']:,} of {out['ok_before']:,} ok rows leave ok "
++          f"({out['ok_leaving_share']:.1%}); {out['rows_changed']:,} rows change"
++          + (f"; {out['rows_written']:,} written" if args.apply else " (report only: --apply writes)"))
++    for k, v in list(out["status_old_to_new"].get("all", {}).items())[:15]:
++        print(f"  {k:40s} {v:,}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/second_reading.py b/second_reading.py
+new file mode 100644
+index 0000000..2815697
+--- /dev/null
++++ b/second_reading.py
+@@ -0,0 +1,229 @@
++"""Second reading of weak rows by another model (fix plan of 6 Oct 2026, 6.12).
++
++    python second_reading.py --model gemini-2.5-flash --limit 50            # dry run: read, compare, report
++    python second_reading.py --model gemini-2.5-flash --limit 50 --apply    # also record it on the rows
++    python -m eval --second-reading --model gemini-2.5-flash                # measure it on the gold PDFs first
++
++Rows whose evidence is weak — the value was found only off the cited page
++(off_page), only through its quote (quote_only), a short number with no
++unit or property word near it (short_value), or a bare table cell as quote
++— get a second, independent reading: the cited page's text (from
++agent_doc_text, or a PDF on disk) and one question to a second model:
++"what does this page give as <property> of <material> (<condition>)?"
++
++  agree      the second reading has the same number (within 0.5 %) and a
++             compatible unit: the note `second_reading:agree:<model>` goes on
++             the row — one more piece of evidence, the status is not changed
++  disagree   another number, or none: the row stays where it is (in review)
++             with `second_reading:disagree:<model>:<value> <unit>`
++  not_found  the page has no such value: `second_reading:not_found:<model>`
++
++Every reading (question, answer, verdict, tokens) is stored in
++second_readings; with --apply the note is appended to flag_reason, the
++row's previous values going to row_history first (undo_changes.py --kind
++second_reading). Off by default everywhere: the Space runs it only when
++`second_reading_per_day` > 0 and a fallback model is configured, at most
++that many rows a day. One call per row, page text only (no PDF upload):
++about 1-3k input tokens.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import math
++import re
++import sys
++from typing import Any, Callable, Optional
++
++import extraction as E
++
++WEAK_LEVELS = ("off_page", "quote_only")
++WEAK_STATUSES = ("short_value", "off_page", "quote_only")
++NOTE = "second_reading"
++TABLE_DDL = (
++    "CREATE TABLE IF NOT EXISTS second_readings ("
++    " id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, read_at timestamptz DEFAULT now(),"
++    " table_name text, source_sha1 text, material_key text, property_name text, test_condition text,"
++    " value_raw text, origin text, page integer, model text, verdict text, reading jsonb,"
++    " tokens_in integer, tokens_out integer)")
++
++_SCHEMA = {"type": "OBJECT", "properties": {
++    "found": {"type": "BOOLEAN"}, "value_raw": {"type": "STRING"}, "unit": {"type": "STRING"},
++    "quote": {"type": "STRING"}}, "required": ["found"]}
++
++
++def is_weak(row: dict) -> bool:
++    """A row that deserves a second reading (and has not had one)."""
++    if (row.get("origin") or "text") != "text" or (row.get("review_action") or "").strip():
++        return False
++    if f"{NOTE}:" in (row.get("flag_reason") or ""):
++        return False
++    if row.get("status") == "rejected" or not row.get("page"):
++        return False
++    if (row.get("evidence_level") or "") in WEAK_LEVELS or (row.get("status") or "") in WEAK_STATUSES:
++        return True
++    q = (row.get("source_quote") or "").strip()
++    return bool(q) and (len(q) <= 15 or not re.search(r"[A-Za-z]{4,}", q))     # a bare table cell
++
++
++def prompt(page_text: str, row: dict) -> str:
++    cond = (row.get("test_condition") or "").strip()
++    return (
++        "You are checking one value in a materials-science document. Below is the text of ONE page.\n"
++        f"Question: what value does this page give for the property \"{row.get('property_name')}\" "
++        f"of the material \"{row.get('material_name')}\""
++        + (f" under the condition \"{cond}\"" if cond else "") + "?\n"
++        "Answer only from this page. If the page does not state it, answer found=false. "
++        "value_raw: the value exactly as printed (with a range or ± if printed so); unit: as printed; "
++        "quote: the shortest verbatim text that states it.\n\n--- PAGE TEXT ---\n" + page_text[:20000])
++
++
++def parse_reply(data: Any) -> dict:
++    try:
++        d = data.json() if hasattr(data, "json") else data
++        text = d["candidates"][0]["content"]["parts"][0]["text"]
++        out = json.loads(text)
++        return out if isinstance(out, dict) else {"found": False}
++    except Exception:
++        return {"found": False, "error": "unparseable reply"}
++
++
++def _unit_key(u: str) -> str:
++    return re.sub(r"[\s·*^()]", "", (u or "").lower().replace("°", "").replace("º", ""))
++
++
++def compare(row: dict, reading: dict) -> str:
++    """agree | disagree | not_found."""
++    if not reading.get("found"):
++        return "not_found"
++    mine = E.value_numbers(row.get("value_raw") or "")
++    theirs = E.value_numbers(str(reading.get("value_raw") or ""))
++    if not mine or not theirs:
++        return "disagree"
++    same = all(any(math.isclose(a, b, rel_tol=0.005, abs_tol=1e-12) for b in theirs) for a in mine)
++    u1, u2 = _unit_key(row.get("unit") or ""), _unit_key(reading.get("unit") or "")
++    return "agree" if same and (not u1 or not u2 or u1 == u2) else "disagree"
++
++
++def note(verdict: str, model: str, reading: dict) -> str:
++    if verdict == "disagree":
++        return f"{NOTE}:disagree:{model}:{str(reading.get('value_raw') or '')[:40]} {reading.get('unit') or ''}".strip()
++    return f"{NOTE}:{verdict}:{model}"
++
++
++def read_one(page_text: str, row: dict, model: str, api_key: str,
++             request: Optional[Callable] = None) -> tuple[dict, int, int]:
++    """(reading, tokens_in, tokens_out) for one row: one generateContent call."""
++    request = request or E.gemini_request
++    url = E.GEMINI_URL_TEMPLATE.format(model=model, key=api_key)
++    payload = {"contents": [{"parts": [{"text": prompt(page_text, row)}]}],
++               "generationConfig": {"temperature": 0, "responseMimeType": "application/json",
++                                    "responseSchema": _SCHEMA}}
++    resp = request(url, payload)
++    if resp is None:
++        return {"found": False, "error": "no reply"}, 0, 0
++    tin, tout, _think = E.usage_detail(resp)
++    return parse_reply(resp), tin, tout
++
++
++# ---------------------------------------------------------------------------
++# database run
++# ---------------------------------------------------------------------------
++
++def run(conn, model: str, api_key: str, limit: int, apply: bool = False, pdf_dirs=(),
++        request: Optional[Callable] = None) -> dict:
++    import batch_ingest
++    import pg_mirror
++    import reverify
++    with conn.cursor() as cur:
++        cur.execute(TABLE_DDL)
++    conn.commit()
++    # Only documents whose page text is at hand: otherwise the first `limit`
++    # weak rows of every run were the same old rows without text, and the
++    # day's budget was never spent (the Space has agent_doc_text only).
++    disk = reverify.pdfs_on_disk(pdf_dirs) if pdf_dirs else {}
++    with conn.cursor() as cur:
++        cur.execute("SELECT to_regclass('agent_doc_text')")
++        stored = []
++        if cur.fetchone()[0] is not None:
++            cur.execute("SELECT sha1 FROM agent_doc_text")
++            stored = [r[0] for r in cur.fetchall()]
++    readable = sorted(set(stored) | set(disk))
++    targets = []
++    for t in reverify.TABLES:
++        have = reverify._columns(conn, t)
++        targets += [(t, have, r) for r in reverify.load_rows(conn, t, have, sha1s=readable) if is_weak(r)]
++    targets.sort(key=lambda x: (x[2].get("source_sha1") or "", x[2].get("page") or 0))
++    targets = targets[:max(0, limit)]
++    sha1s = sorted({r["source_sha1"] for _, _, r in targets})
++    texts = reverify.stored_texts(conn, sha1s)
++    history = apply and pg_mirror.history_table_exists(conn)
++    out = {"targets": len(targets), "read": 0, "agree": 0, "disagree": 0, "not_found": 0, "no_text": 0,
++           "tokens_in": 0, "tokens_out": 0, "model": model, "applied": apply}
++    for t, have, r in targets:
++        pages = texts.get(r["source_sha1"])
++        if pages is None and r["source_sha1"] in disk:
++            pages = E.pdf_page_texts(disk[r["source_sha1"]].read_bytes())
++        idx = int(r["page"]) - 1
++        if not pages or not (0 <= idx < len(pages)):
++            out["no_text"] += 1
++            continue
++        reading, tin, tout = read_one(pages[idx], r, model, api_key, request)
++        verdict = compare(r, reading)
++        out["read"] += 1
++        out[verdict] += 1
++        out["tokens_in"] += tin
++        out["tokens_out"] += tout
++        with conn.cursor() as cur:
++            cur.execute("INSERT INTO second_readings (table_name, source_sha1, material_key, property_name, "
++                        "test_condition, value_raw, origin, page, model, verdict, reading, tokens_in, tokens_out) "
++                        "VALUES (%s, %s, %s, %s, %s, %s, 'text', %s, %s, %s, %s::jsonb, %s, %s)",
++                        (t, r.get("source_sha1"), r.get("material_key"), r.get("property_name"),
++                         r.get("test_condition"), r.get("value_raw"), r.get("page"), model, verdict,
++                         json.dumps(reading), tin, tout))
++            if apply:
++                where = ("id = %s" if "id" in have else "ctid = %s::tid") + \
++                        f" AND {batch_ingest.grain_guard('%s')}"
++                params = (r["_addr"], *batch_ingest.grain_values(r))
++                if history:
++                    def execute(sql, p):
++                        cur.execute(sql, p)
++                        return cur.rowcount
++                    batch_ingest.record_history(execute, "%s", lambda x: f'"{x}"', "jsonb_build_object", t,
++                                                where, params, NOTE, model)
++                cur.execute(f'UPDATE "{t}" SET flag_reason = '
++                            f"CASE WHEN COALESCE(flag_reason, '') = '' THEN %s "
++                            f"ELSE flag_reason || '; ' || %s END WHERE {where}",
++                            (note(verdict, model, reading), note(verdict, model, reading), *params))
++        conn.commit()
++    return out
++
++
++def main(argv=None) -> int:
++    import os
++    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    ap.add_argument("--model", required=True, help="the second model (a stable one, not the extraction model)")
++    ap.add_argument("--limit", type=int, default=50)
++    ap.add_argument("--apply", action="store_true")
++    ap.add_argument("--pdf-dir", action="append", default=None)
++    args = ap.parse_args(argv)
++    if re.search(r"preview|-exp\b|experimental", args.model, re.I):
++        print("refusing a preview / experimental model", file=sys.stderr)
++        return 2
++    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
++    if not key:
++        print("GEMINI_API_KEY is not set", file=sys.stderr)
++        return 2
++    import pg_mirror
++    conn = pg_mirror.connect_from_env()
++    try:
++        out = run(conn, args.model, key, args.limit, args.apply,
++                  args.pdf_dir if args.pdf_dir is not None else ["Papers", "crawl_out/pdfs"])
++    finally:
++        conn.close()
++    print(json.dumps(out, indent=1))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
 diff --git a/staging_cycle.py b/staging_cycle.py
 new file mode 100644
 index 0000000..c2ba5b7
@@ -3826,6 +6618,38 @@ index 2abc56d..d7cdc47 100644
      try:
          at = run(page)
          exc = list(at.exception)
+diff --git a/test_process_e2e.py b/test_process_e2e.py
+index 8229829..f1aeca3 100644
+--- a/test_process_e2e.py
++++ b/test_process_e2e.py
+@@ -165,7 +165,10 @@ check("no PDF text -> route 'unchecked'", {r.status for r in no_text.processes}
+ cols = [c for c, _ in migrate.EXTRA_COLUMNS]
+ PROC_COLS = ["process_type", "process_name", "process_conditions", "process_quote",
+              "process_page", "process_status"]
+-check("migration columns appended in order", cols[-6:] == PROC_COLS)
++VAL_COLS = ["verifier_version", "evidence_level", "reviewed_by", "reviewed_at",
++            "review_action", "value_corrected"]
++check("migration columns appended in order (routes, then the 6 Oct validation columns)",
++      cols[-12:] == PROC_COLS + VAL_COLS)
+ vals = dict(zip(batch_ingest._INSERT_COLS, batch_ingest._row_values(r1)))
+ check("insert mapping carries the route", vals["process_type"] == r1.process_type
+       and vals["process_page"] == 1 and vals["process_status"] == "grounded")
+diff --git a/test_review_queue_page.py b/test_review_queue_page.py
+index bc10c43..768ea17 100644
+--- a/test_review_queue_page.py
++++ b/test_review_queue_page.py
+@@ -52,7 +52,10 @@ def check(name, cond):
+ POST_SEP1 = ("origin", "figure_id", "figure_ref", "figure_link_score", "figure_link_signals",
+              # processing route per property (prompt 2.1, Oct 2026)
+              "process_type", "process_name", "process_conditions", "process_quote",
+-             "process_page", "process_status")
++             "process_page", "process_status",
++             # validation bookkeeping (fix plan of 6 Oct 2026, synced from the pipeline)
++             "verifier_version", "evidence_level", "reviewed_by", "reviewed_at",
++             "review_action", "value_corrected")
+ 
+ 
+ def rebuild(conn, hardening: bool, with_origin: bool):
 diff --git a/test_robustness_i_e2e.py b/test_robustness_i_e2e.py
 new file mode 100644
 index 0000000..ab99106
@@ -4158,6 +6982,294 @@ index d798c40..bf916cc 100644
      attempts.append(url)
      if url == "https://r.org/files/paper.pdf":
          return {"filename": "ok.pdf", "url": url}
+diff --git a/test_sync_validation_e2e.py b/test_sync_validation_e2e.py
+new file mode 100644
+index 0000000..11299df
+--- /dev/null
++++ b/test_sync_validation_e2e.py
+@@ -0,0 +1,282 @@
++"""E2E tests (scratch Postgres, no network) for the sync of the pipeline's
++validation fixes (fix plan of 6 Oct 2026, phases 1-4) into the Space:
++
++  * an ingest writes verifier_version and evidence_level on every row; the
++    stricter statuses arrive (value_mismatch); rows are stamped with the model used
++  * a truncated / empty Gemini reply keeps its usage and finishReason; the
++    reply hook still sees it; request_failed is kept for the next cycle
++  * the review export and --promote work on the team's tables, which have
++    no id column (row address = ctid, guarded by the row's content)
++  * Review Queue decisions (2.5) are per row: promote, correct (re-checked),
++    reject (out of the queue); reviewer and time recorded, the original
++    flag_reason kept; a figure row is only ever decided on its own
++  * check_schema requires the extraction_failures table
++
++  python test_sync_validation_e2e.py   (DATABASE_URL = a migrated scratch DB)
++"""
++import csv
++import json
++import os
++import tempfile
++from pathlib import Path
++
++os.environ.setdefault("AGENT_WORK_DIR", "/tmp/agent_sync_test")
++os.environ["GEMINI_API_KEY"] = "test-key-not-used"
++os.environ["AGENT_SEED_QUERY_GRID"] = "0"
++
++import fitz  # noqa: E402
++
++import batch_ingest  # noqa: E402
++import extraction  # noqa: E402
++import pg_mirror  # noqa: E402
++from agent import agdb, config as C, orchestrator, review_q  # noqa: E402
++
++C.GEMINI_API_KEY = "test-key-not-used"
++fails = []
++
++
++def check(name, cond):
++    print(("PASS " if cond else "FAIL ") + name)
++    if not cond:
++        fails.append(name)
++
++
++def q(sql, params=()):
++    conn = agdb.connect()
++    try:
++        with conn.cursor() as cur:
++            cur.execute(sql, params) if params else cur.execute(sql)
++            try:
++                return cur.fetchall()
++            except Exception:
++                return None
++    finally:
++        conn.commit()
++        conn.close()
++
++
++orchestrator.bootstrap(seed_default_queries=False)
++
++# --- schema -------------------------------------------------------------------
++pg = pg_mirror.connect_from_env()
++try:
++    pg_mirror.check_schema(pg)
++    check("check_schema passes on the migrated scratch DB (extraction_failures present)",
++          pg_mirror.failures_table_exists(pg))
++    have = pg_mirror.existing_columns(pg, "Polymers")
++    check("the validation columns are on the material tables",
++          all(c in have for c in ("verifier_version", "evidence_level", "reviewed_by", "reviewed_at",
++                                  "review_action", "value_corrected")) and "id" not in have)
++finally:
++    pg.close()
++
++# --- an ingest ------------------------------------------------------------------
++QUOTE = "The tensile strength of the PEEK resin was 98.5 MPa at 23 C (ISO 527)."
++doc = fitz.open()
++page = doc.new_page()
++page.insert_text((72, 100), "PEEK resin datasheet")
++page.insert_text((72, 130), QUOTE)
++pdf_bytes = doc.tobytes()
++doc.close()
++work = Path(tempfile.mkdtemp())
++pdf = work / "peek_sync.pdf"
++pdf.write_bytes(pdf_bytes)
++
++
++def reply(payload, finish="STOP"):
++    return {"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}, "finishReason": finish}],
++            "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 100, "thoughtsTokenCount": 20}}
++
++
++GOOD = {"materials": [{"material_name": "Polyetheretherketone", "material_abbreviation": "PEEK",
++                       "material_class": "Polymer", "properties": [
++                           {"section": "Mechanical", "property_name": "Tensile strength", "value_raw": "98.5",
++                            "value_num": 98.5, "unit": "MPa", "source_quote": QUOTE, "page": 1},
++                           {"section": "Mechanical", "property_name": "Tensile strength at 150 C",
++                            "value_raw": "98.5", "value_num": 89.5, "unit": "MPa", "source_quote": QUOTE,
++                            "page": 1}]}]}
++SEEN = []
++extraction.REPLY_HOOK = lambda info: SEEN.append(info)
++batch_ingest.extract_from_pdf = lambda b, f, k: extraction.extraction_from_response(reply(GOOD), "gemini-x")
++conn = pg_mirror.connect_from_env()
++res = batch_ingest.process_pdf(pdf, conn, "k", db=pg_mirror)
++conn.close()
++rows = q('SELECT property_name, status, evidence_level, verifier_version, model, flag_reason FROM "Polymers" '
++         "ORDER BY property_name")
++check(f"ingest: 2 rows inserted ({res.inserted}, error {res.error})", res.inserted == 2 and not res.error)
++check(f"ingest: verifier_version {extraction.VERIFIER_VERSION} and an evidence level on every row ({rows})",
++      all(r[3] == extraction.VERIFIER_VERSION and r[2] for r in rows))
++by = {r[0]: r for r in rows}
++check("ingest: the grounded value is ok, quoted on its page",
++      by["Tensile strength"][1] == "ok" and by["Tensile strength"][2] == "cited_page_in_quote")
++check("ingest: value_num that is not the printed value is value_mismatch",
++      by["Tensile strength at 150 C"][1] == "value_mismatch")
++check("ingest: rows carry the model of the call", {r[4] for r in rows} == {"gemini-x"})
++check("the reply hook still sees every reply", len(SEEN) == 1 and SEEN[0]["model"] == "gemini-x")
++
++cut = extraction.extraction_from_response(reply(GOOD, finish="MAX_TOKENS"), "gemini-x", "big.pdf")
++check("a reply cut at the output limit is 'truncated' and keeps its usage",
++      cut.doc_status == "truncated" and cut.tokens_in == 900 and cut.tokens_out == 120
++      and cut.finish_reason == "MAX_TOKENS")
++empty = extraction.extraction_from_response({"candidates": [], "usageMetadata": {"promptTokenCount": 5}}, "m")
++check("a reply without JSON is 'empty_extraction' with its usage", empty.doc_status == "empty_extraction"
++      and empty.tokens_in == 5)
++
++# --- review export + --promote on tables without id ----------------------------
++q('INSERT INTO "Fibers" (material_name, material_key, section, property_name, value, value_raw, unit, '
++  "source_pdf, source_sha1, page, status, flag_reason, origin) VALUES "
++  "('CF', 'cf', 'Mechanical', 'Tensile modulus', '230', '230', 'GPa', 'f.pdf', %s, 2, 'short_value', "
++  "'short_value:no_unit_near', 'text'), "
++  "('CF', 'cf', 'Mechanical', 'Density', '1.8', '1.8', 'g/cm3', 'f.pdf', %s, 2, 'unit_review', "
++  "'unit_review:x', 'text'), "
++  "('CF', 'cf', 'Mechanical', 'Strength (fig)', '4900', '4900', 'MPa', 'f.pdf', %s, 3, 'figure_estimate', "
++  "'figure estimate', 'figure')", ("b" * 40, "b" * 40, "b" * 40))
++csv_path = work / "review.csv"
++conn = pg_mirror.connect_from_env()
++n = pg_mirror.export_review_queue(conn, csv_path)
++conn.close()
++exp = list(csv.DictReader(csv_path.open(encoding="utf-8")))
++fib = [r for r in exp if r["table_name"] == "Fibers"]
++check(f"export works without an id column: the row address is the ctid ({fib[0]['id'] if fib else None})",
++      n >= 4 and fib and all(r["id"].startswith("(") for r in fib))
++for r in fib:
++    r["review_action"] = {"Tensile modulus": "promote", "Density": "reject"}.get(r["property_name"], "")
++    r["reviewed_by"] = "tester"
++with csv_path.open("w", newline="", encoding="utf-8") as fh:
++    w = csv.DictWriter(fh, fieldnames=list(exp[0].keys()))
++    w.writeheader()
++    # only decided rows: a blank review_action in a CSV means promote (pipeline rule)
++    w.writerows([r for r in fib if r["review_action"]])
++conn = pg_mirror.connect_from_env()
++applied = pg_mirror.promote_review_queue(conn, csv_path)
++conn.close()
++st = dict((r[0], r[1:]) for r in q('SELECT property_name, status, review_action, reviewed_by, flag_reason '
++                                    'FROM "Fibers"'))
++check(f"--promote on a table without id: one promoted, one rejected ({applied})",
++      applied == 2 and st["Tensile modulus"][0] == "ok" and st["Density"][0] == "rejected")
++check("the review trail is written and the original flag_reason kept",
++      st["Tensile modulus"][1] == "promote" and st["Tensile modulus"][2] == "tester"
++      and st["Tensile modulus"][3] == "short_value:no_unit_near")
++check("a row without a decision (the figure row) is untouched", st["Strength (fig)"][0] == "figure_estimate")
++
++# --- Review Queue decisions (2.5) ------------------------------------------------
++conn = agdb.connect()
++have = pg_mirror.existing_columns(conn, "Fibers")
++with conn.cursor() as cur:
++    cur.execute(review_q.queue_select("Fibers", have))
++    cols = [d[0] for d in cur.description]
++    queue = [dict(zip(cols, r)) for r in cur.fetchall()]
++check("the queue leaves out ok and rejected rows and carries a row address",
++      [r["property_name"] for r in queue] == ["Strength (fig)"] and queue[0]["row_id"].startswith("("))
++fig = queue[0]
++stale = dict(fig, row_id="(999,1)")
++n0 = review_q.apply_decisions(conn, [dict(stale, review_action="promote")], "ana")
++check("a stale row address falls back to the content match", n0 == 1)
++q('UPDATE "Fibers" SET status = \'figure_estimate\', review_action = NULL WHERE property_name = \'Strength (fig)\'')
++other = dict(fig, value_raw="9999")
++n1 = review_q.apply_decisions(conn, [dict(other, review_action="promote")], "ana")
++check("a row address whose content no longer matches is not applied", n1 == 0)
++try:
++    review_q.apply_decisions(conn, [dict(fig, review_action="promote")], "  ")
++    check("a reviewer name is required", False)
++except ValueError:
++    check("a reviewer name is required", True)
++q('INSERT INTO "Polymers" (material_name, material_key, section, property_name, value, value_raw, unit, '
++  "source_pdf, source_sha1, page, status, flag_reason, origin) VALUES "
++  "('PEEK', 'peek', 'Mechanical', 'Tensile strength', '9850', '9850', 'MPa', 'p.pdf', %s, 1, "
++  "'out_of_range', 'out_of_range', 'text')", ("c" * 40,))
++have_p = pg_mirror.existing_columns(conn, "Polymers")
++with conn.cursor() as cur:
++    cur.execute(review_q.queue_select("Polymers", have_p))
++    cols = [d[0] for d in cur.description]
++    pq = [dict(zip(cols, r)) for r in cur.fetchall()]
++target = next(r for r in pq if r["value_raw"] == "9850")
++good = review_q.apply_decisions(conn, [dict(target, review_action="correct", value_corrected="98.5")], "ana")
++row = q('SELECT status, value_corrected, review_action, reviewed_by FROM "Polymers" WHERE value_raw = \'9850\'')[0]
++check(f"correct: a plausible corrected value is re-checked and the row becomes ok ({row})",
++      good == 1 and row[0] == "ok" and row[1] == "98.5" and row[2] == "correct" and row[3] == "ana")
++conn.close()
++hist = q("SELECT change_kind, changed_by, old_values->>'status' FROM row_history "
++         "WHERE changed_by = 'ana' ORDER BY id")
++check(f"6.14: every applied decision left the row's previous values in row_history ({hist})",
++      ("correct", "ana", "out_of_range") in hist and len(hist) >= 2)
++
++# --- second reading (6.12): off by default, capped per day -------------------------
++from agent import scheduler  # noqa: E402
++conn = agdb.connect()
++check("6.12: off by default", scheduler.second_reading_budget(conn, agdb.get_config(conn)) == 0)
++agdb.set_config(conn, {"second_reading_per_day": 3})
++check("6.12: off without a fallback model", scheduler.second_reading_budget(conn, agdb.get_config(conn)) == 0)
++agdb.set_config(conn, {"gemini_fallback_model": "gemini-stable-b"})
++check("6.12: on with a cap and a fallback model", scheduler.second_reading_budget(conn, agdb.get_config(conn)) == 3)
++conn.close()
++q('INSERT INTO "Polymers" (material_name, material_key, section, property_name, value, value_raw, unit, '
++  "source_pdf, source_sha1, page, status, evidence_level, flag_reason, origin) VALUES "
++  "('PEEK', 'peek', 'Mechanical', 'Glass transition', '143', '143', '°C', 'p.pdf', %s, 1, 'short_value', "
++  "'cited_page', 'short_value', 'text')", ("d" * 40,))
++q("INSERT INTO agent_doc_text (sha1, filename, n_pages, n_chars, codec, pages) VALUES (%s, 'p.pdf', 1, 30, %s, %s)",
++  ("d" * 40, agdb.DOC_TEXT_CODEC, agdb.encode_pages(["Glass transition 143 °C (DSC)"])))
++
++
++class _R:
++    def __init__(self, d):
++        self.d = d
++
++    def json(self):
++        return self.d
++
++
++_orig_req = extraction.gemini_request
++extraction.gemini_request = lambda url, payload, **kw: _R({"candidates": [{"content": {"parts": [{"text": json.dumps(
++    {"found": True, "value_raw": "143", "unit": "°C"})}]}}], "usageMetadata": {"promptTokenCount": 400}})
++scheduler._second_reading_job()
++extraction.gemini_request = _orig_req
++fr = q("SELECT flag_reason FROM \"Polymers\" WHERE property_name = 'Glass transition'")[0][0]
++conn = agdb.connect()
++left = scheduler.second_reading_budget(conn, agdb.get_config(conn))
++conn.close()
++check(f"6.12: the job reads weak rows with the fallback model and notes them ({fr})",
++      "second_reading:agree:gemini-stable-b" in fr and left < 3)
++conn = agdb.connect()
++agdb.set_config(conn, {"second_reading_per_day": 100})
++agdb.set_state(conn, "autonomy_paused", {"class": "credits", "at": "2026-10-06T00:00:00+00:00"})
++check("6.12: no second reading while the failure stop holds the cycles",
++      scheduler.second_reading_budget(conn, agdb.get_config(conn)) == 0)
++agdb.set_state(conn, "autonomy_paused", None)
++agdb.set_config(conn, {"budget_usd_per_day": 0.5})
++q("INSERT INTO agent_runs (trigger, status, kind, started_at, cost_usd) VALUES ('t', 'ok', 'cycle', now(), 0.6)")
++check("6.12: no second reading past the daily Gemini budget",
++      scheduler.second_reading_budget(conn, agdb.get_config(conn)) == 0)
++agdb.set_config(conn, {"second_reading_per_day": 0, "budget_usd_per_day": 0})
++conn.close()
++
++# --- the page's record shape: the editor's column is `decision` -------------------
++q('INSERT INTO "Fibers" (material_name, material_key, section, property_name, value, value_raw, unit, '
++  "source_pdf, source_sha1, page, status, flag_reason, origin) VALUES "
++  "('GF', 'gf', 'Mechanical', 'Elongation', '2.4', '2.4', '%%', 'g.pdf', %s, 1, 'unit_review', 'x', 'text')",
++  ("e" * 40,))
++conn = agdb.connect()
++have = pg_mirror.existing_columns(conn, "Fibers")
++with conn.cursor() as cur:
++    cur.execute(review_q.queue_select("Fibers", have))
++    cols = [d[0] for d in cur.description]
++    rec = next(dict(zip(cols, r)) for r in cur.fetchall() if r[cols.index("property_name")] == "Elongation")
++editor_record = {k: rec[k] for k in ("table_name", "row_id", "status", "origin", "material_name", "property_name",
++                                     "value_raw", "unit", "flag_reason", "source_pdf", "page", "source_sha1",
++                                     "material_key", "section", "test_condition")}
++editor_record.update({"decision": "promote", "value_corrected": ""})
++n_page = review_q.apply_decisions(conn, [editor_record], "ana")
++conn.close()
++st_ = q("SELECT status, review_action FROM \"Fibers\" WHERE property_name = 'Elongation'")[0]
++check(f"the page's own record shape (`decision`) is applied ({n_page}, {st_})",
++      n_page == 1 and st_ == ("ok", "promote"))
++
++# --- request_failed is kept for the next cycle -----------------------------------
++check("request_failed is a transient failure for the cycle (kept, retried)",
++      "request_failed" in open(orchestrator.__file__, encoding="utf-8").read())
++
++print()
++if fails:
++    print(f"{len(fails)} FAILED: {fails}")
++    raise SystemExit(1)
++print("all checks passed")
 diff --git a/test_throughput_h_e2e.py b/test_throughput_h_e2e.py
 index c8da661..2897ac5 100644
 --- a/test_throughput_h_e2e.py
@@ -4176,3 +7288,20 @@ index c8da661..2897ac5 100644
  
  # --- 16. an alt URL that worked still links the queue row --------------------------------------
  reset_db()
+diff --git a/test_tokens.py b/test_tokens.py
+index 13ed430..3c5dcbc 100644
+--- a/test_tokens.py
++++ b/test_tokens.py
+@@ -91,8 +91,10 @@ try:
+ 
+     extraction.gemini_request = lambda url, payload, **kw: None
+     ex3 = extraction.extract_from_pdf(PDF, "t.pdf", "k")
+-    check("extract_from_pdf: no response -> zero tokens",
+-          ex3.doc_status == "empty_extraction" and (ex3.tokens_in, ex3.tokens_out) == (0, 0))
++    # synced pipeline (6 Oct 2026): no reply at all is 'request_failed' (transient,
++    # retried), no longer 'empty_extraction'
++    check("extract_from_pdf: no response -> request_failed, zero tokens",
++          ex3.doc_status == "request_failed" and (ex3.tokens_in, ex3.tokens_out) == (0, 0))
+ finally:
+     extraction.gemini_request = _orig
+ 
