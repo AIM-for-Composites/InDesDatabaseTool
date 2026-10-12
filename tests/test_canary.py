@@ -1,5 +1,6 @@
 """Canary gate (fix plan 6.5): the comparison logic and an offline run over
 the real gold PDFs with a stubbed model that answers from the gold files."""
+import pytest
 import copy
 
 import extraction as E
@@ -27,12 +28,14 @@ def _stub(pdf_bytes, filename, api_key):
     return _from_gold(gold)
 
 
+@pytest.mark.skipif(not canary.canary_cases(), reason="private corpus not present")
 def test_canaries_are_the_text_gold_cases():
     cases = canary.canary_cases()
     assert len(cases) >= 4
     assert all(c.get("kind") != "figure" for c in cases)
 
 
+@pytest.mark.skipif(not canary.canary_cases(), reason="private corpus not present")
 def test_offline_run_scores_every_canary():
     out = canary.run("no-key", extract=_stub)
     assert len(out["cases"]) == len(canary.canary_cases())

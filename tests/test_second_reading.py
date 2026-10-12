@@ -1,5 +1,6 @@
 """second_reading.py (fix plan 6.12): which rows qualify, how a reading is
 compared, the prompt, reply parsing, and the gold measurement with a stub."""
+import pytest
 import json
 from pathlib import Path
 
@@ -52,6 +53,7 @@ def test_notes():
     assert SR.note("disagree", "m", {"value_raw": "89.5", "unit": "MPa"}) == "second_reading:disagree:m:89.5 MPa"
 
 
+@pytest.mark.skipif(not list((ROOT / "eval" / "gold").glob("tc910*.pdf")), reason="private corpus not present")
 def test_gold_measurement_with_a_stub_model(tmp_path):
     pdf = next((ROOT / "eval" / "gold").glob("tc910*.pdf"))
     gold = json.loads((ROOT / "eval" / "gold" / "tc910_pa6.json").read_text(encoding="utf-8"))

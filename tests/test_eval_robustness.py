@@ -1,6 +1,7 @@
 """eval/gt_convert.py (7.4) and eval/robustness.py (7.5 / 7.6), offline:
 the GT readers and the value locator on the real files, the ablation and
 the repeat comparison with a stub model."""
+import pytest
 import json
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from eval import gt_convert, robustness
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.skipif(not (ROOT / "GT").is_dir(), reason="private corpus not present")
 def test_both_gt_formats_read_with_the_standard_library():
     for name in ("GroundTruth_srep23058.xlsx", "GroundTruth_Pub57451.csv"):
         rows = gt_convert.read_gt(ROOT / "GT" / name)
@@ -33,6 +35,7 @@ def test_locate_picks_the_page_with_the_number_next_to_the_property_words():
     assert amb["locate"] == "ambiguous" and len(amb["candidates"]) == 2
 
 
+@pytest.mark.skipif(not (ROOT / "GT").is_dir() or not list((ROOT / "Papers").glob("srep23058*.pdf")), reason="private corpus not present")
 def test_converted_cases_keep_the_harness_format(tmp_path):
     pdf = next((ROOT / "Papers").glob("srep23058*.pdf"))
     case, stats = gt_convert.convert(ROOT / "GT" / "GroundTruth_srep23058.xlsx", pdf)
@@ -75,6 +78,7 @@ def test_repeat_counts_rows_that_come_and_go():
     assert abs(c["jaccard_mean"] - 1 / 3) < 1e-3
 
 
+@pytest.mark.skipif(not list((ROOT / "eval" / "gold").glob("tc910*.pdf")), reason="private corpus not present")
 def test_cached_ablation_needs_no_call(tmp_path, monkeypatch):
     pdf = next((ROOT / "eval" / "gold").glob("tc910*.pdf"))
     gold = json.loads((ROOT / "eval" / "gold" / "tc910_pa6.json").read_text(encoding="utf-8"))
