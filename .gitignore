@@ -1,1 +1,15 @@
 *.dll
+# Python caches and local state
+__pycache__/
+*.pyc
+*.pyc.*
+.pytest_cache/
+
+# Secrets: set GEMINI_API_KEY as an environment variable or Space secret
+.env
+.streamlit/secrets.toml
+
+# Local virtual environments, crawled PDFs and vector stores
+# (note: langchain-env/ is still tracked; see README "Repository cleanup")
+.venv/
+venv/
