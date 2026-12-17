@@ -6,6 +6,8 @@ Saves to ./downloads/ (relative path — portable across machines).
 """
 import re
 import time
+from urllib.parse import urlparse
+
 import requests
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -17,6 +19,16 @@ DOWNLOAD_DIR.mkdir(exist_ok=True)
 MIN_PDF_BYTES = 50_000     # 50 KB  — smaller = probably not a real paper
 MAX_PDF_BYTES = 30_000_000 # 30 MB  — larger = probably a book or dataset dump
 RATE_LIMIT    = 1.5        # seconds between downloads (politeness)
+
+SKIP_WORDS = {
+    "syllabus", "form", "forms", "template", "brochure", "newsletter",
+    "manual", "handbook", "slides", "presentation", "poster",
+}
+
+
+def looks_like_pdf(data: bytes) -> bool:
+    """True if the bytes start with the PDF signature (allowing a short preamble)."""
+    return b"%PDF-" in data[:1024]
 
 
 def is_likely_paper_pdf(url: str) -> bool:
@@ -30,13 +42,12 @@ def is_likely_paper_pdf(url: str) -> bool:
     if not (".pdf" in url_lower or "/pdf/" in url_lower):
         return False
 
-    # Skip obvious non-papers
-    skip_patterns = [
-        "syllabus", "form", "application", "template",
-        "brochure", "newsletter", "manual", "handbook",
-        "slide", "presentation", "poster"
-    ]
-    if any(p in url_lower for p in skip_patterns):
+    # Skip obvious non-papers. Match whole words in the URL path only:
+    # plain substrings like "form" also hit "deformation", "performance",
+    # "formulation" and "thermoforming", and "application" hits
+    # "applications-of-composites", which threw away relevant papers.
+    path_words = set(re.split(r"[^a-z0-9]+", urlparse(url_lower).path))
+    if path_words & SKIP_WORDS:
         return False
 
     # Bonus: URL contains year (e.g. /2023/, /2024/) — good sign
@@ -70,7 +81,9 @@ def download_pdf(paper: Dict) -> Optional[str]:
         content_type = head.headers.get("Content-Type", "")
         content_length = int(head.headers.get("Content-Length", 0))
 
-        if "pdf" not in content_type.lower() and content_length > 0:
+        # Some servers reject HEAD or omit the type; only trust a clear "not PDF".
+        if head.ok and content_type and "pdf" not in content_type.lower() \
+                and "octet-stream" not in content_type.lower():
             print(f"  [Download] Skipped (not PDF content-type): {pdf_url[:60]}")
             return None
 
@@ -82,12 +95,18 @@ def download_pdf(paper: Dict) -> Optional[str]:
         resp = requests.get(pdf_url, timeout=60, stream=True)
         resp.raise_for_status()
 
-        data = b""
-        for chunk in resp.iter_content(chunk_size=8192):
-            data += chunk
-            if len(data) > MAX_PDF_BYTES:
+        buf = bytearray()  # appending to bytes was quadratic for large files
+        for chunk in resp.iter_content(chunk_size=65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_PDF_BYTES:
                 print(f"  [Download] Aborted (exceeded size limit): {pdf_url[:60]}")
                 return None
+        data = bytes(buf)
+
+        if not looks_like_pdf(data):
+            # Paywalls and login pages often come back as HTML with a .pdf URL.
+            print(f"  [Download] Skipped (not a PDF file): {pdf_url[:60]}")
+            return None
 
         if len(data) < MIN_PDF_BYTES:
             print(f"  [Download] Skipped (too small {len(data)} bytes): {pdf_url[:60]}")

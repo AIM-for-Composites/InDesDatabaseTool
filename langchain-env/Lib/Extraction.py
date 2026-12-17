@@ -78,7 +78,12 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s │ %(message)s")
 log = logging.getLogger(__name__)
 
 if OCR_AVAILABLE:
-    pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    # Windows default install path; on Linux (HF Spaces) tesseract is on PATH.
+    _tess = os.getenv("TESSERACT_CMD") or (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe" if os.name == "nt" else ""
+    )
+    if _tess:
+        pytesseract.pytesseract.tesseract_cmd = _tess
 
 API_KEY = os.getenv("GEMINI_API_KEY", "")
 
@@ -92,8 +97,9 @@ def get_available_model(api_key: str) -> str:
         return _cached_model
     try:
         resp = requests.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
-            timeout=10
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=10,
         )
         if not resp.ok:
             _cached_model = "gemini-1.5-flash"
@@ -122,12 +128,33 @@ def get_available_model(api_key: str) -> str:
         _cached_model = "gemini-1.5-flash"
         return _cached_model
  
-GEMINI_MODEL = get_available_model(API_KEY)
-API_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/"
-    f"models/{GEMINI_MODEL}:generateContent"
-    f"?key={API_KEY}"
-)
+# Resolved lazily: importing this module must not make network calls.
+# Set GEMINI_MODEL to pin a model and skip auto-detection.
+_PINNED_MODEL = os.getenv("GEMINI_MODEL", "").strip()
+
+
+def gemini_model() -> str:
+    return _PINNED_MODEL or get_available_model(API_KEY)
+
+
+def gemini_url() -> str:
+    # The key is sent as a header (x-goog-api-key), never in the URL, so it
+    # cannot end up in exception messages, logs or the error column.
+    return (
+        "https://generativelanguage.googleapis.com/v1beta/"
+        f"models/{gemini_model()}:generateContent"
+    )
+
+
+_KEY_RE = re.compile(r"(key=)[^&\s\"']+|AIza[0-9A-Za-z_\-]{20,}")
+
+
+def redact(text: str) -> str:
+    """Remove API keys from text before it is logged or stored."""
+    return _KEY_RE.sub(lambda m: (m.group(1) or "") + "<redacted>", str(text))
+
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 # ChromaDB
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_store")
@@ -141,7 +168,8 @@ NEIGHBOR_OVERLAP   = 1           # adjacent chunks merged for cross-boundary con
 MAX_BATCH_CHARS  = 1_500_000   # splits 1078 chunks into ~2 batches, each fast enough
 BATCH_CALL_DELAY = 65        # 65s between batches, safely under free tier RPM
 NEIGHBOR_OVERLAP = 0   
-RETRY_DELAYS     = [60, 120, 180]  # longer backoff if 429 hits
+RETRY_DELAYS     = [60, 120, 180]  # longer backoff on 429 / 5xx
+GEMINI_TIMEOUT_S = 600
 # Extraction
 MIN_TABLE_ROWS  = 2
 MIN_TABLE_COLS  = 2
@@ -905,11 +933,17 @@ def _call_gemini(text_payload: str) -> Tuple[Optional[Dict], str]:
             log.warning(f"429 rate limit — waiting {wait}s (retry {attempt})")
             time.sleep(wait)
         try:
-            resp = requests.post(API_URL, json=payload, timeout=600)
-            if resp.status_code == 429:
+            resp = requests.post(
+                gemini_url(),
+                json=payload,
+                headers={"x-goog-api-key": API_KEY},
+                timeout=GEMINI_TIMEOUT_S,
+            )
+            if resp.status_code in RETRYABLE_STATUS:
+                log.warning(f"Gemini HTTP {resp.status_code}, will retry")
                 continue
             if not resp.ok:
-                return None, f"HTTP {resp.status_code}: {resp.text[:2000]}"
+                return None, redact(f"HTTP {resp.status_code}: {resp.text[:2000]}")
 
             data       = resp.json()
             candidates = data.get("candidates", [])
@@ -927,9 +961,9 @@ def _call_gemini(text_payload: str) -> Tuple[Optional[Dict], str]:
             return None, "No JSON in Gemini response."
 
         except requests.Timeout:
-            return None, "Timeout after 180s."
+            return None, f"Timeout after {GEMINI_TIMEOUT_S}s."
         except Exception as e:
-            return None, f"Unexpected: {e}"
+            return None, redact(f"Unexpected: {e}")
 
     return None, "Max retries exceeded."
 
@@ -981,7 +1015,17 @@ def _richness(row: Dict) -> int:
     return sum(1 for v in row.values() if str(v).strip() not in ("", "N/A"))
 
 
+def _is_blank(v: Any) -> bool:
+    return str(v).strip() in ("", "N/A")
+
+
 def _fuzzy_dedup(rows: List[Dict]) -> List[Dict]:
+    """Merge rows that describe the same measurement, keeping the richer one.
+
+    The key includes the test condition, and two rows with different
+    non-empty values are both kept: the same property measured at 23 C and
+    at 80 C (or on two specimens) is two data points, not a duplicate.
+    """
     seen_fuzzy: Dict[tuple, int] = {}
     kept: List[Dict] = []
     for row in rows:
@@ -989,10 +1033,18 @@ def _fuzzy_dedup(rows: List[Dict]) -> List[Dict]:
             _norm(row.get("material_name", "")),
             _norm(row.get("property_name", "")),
             _norm(row.get("section", "")),
+            _norm(row.get("test_condition", "")),
         )
-        if key in seen_fuzzy:
-            existing_idx = seen_fuzzy[key]
-            existing     = kept[existing_idx]
+        existing_idx = seen_fuzzy.get(key)
+        if existing_idx is not None:
+            existing = kept[existing_idx]
+            if (
+                not _is_blank(row.get("value", ""))
+                and not _is_blank(existing.get("value", ""))
+                and _norm(row.get("value", "")) != _norm(existing.get("value", ""))
+            ):
+                kept.append(row)  # different value -> separate data point
+                continue
             if _richness(row) > _richness(existing):
                 merged = dict(row)
                 for k, v in existing.items():
@@ -1285,7 +1337,7 @@ def _run_streamlit():
     with st.sidebar:
         st.header("⚙️ Settings")
         st.divider()
-        st.markdown(f"**Model:** `{GEMINI_MODEL}`")
+        st.markdown(f"**Model:** `{gemini_model()}`")
         st.markdown(f"**Embedder:** `{EMBED_MODEL_NAME}`")
         st.markdown(f"**ChromaDB:** {'✅' if CHROMA_AVAILABLE else '❌ not installed'}")
         st.markdown(f"**Docling:** {'✅' if DOCLING_AVAILABLE else '❌'}")
@@ -1480,22 +1532,39 @@ def _value_match(pred_val: str, gt_val: str, tol: float = 0.05) -> bool:
     if pv == gv:
         return True
 
-    def _first_num(s: str) -> Optional[float]:
-        m = re.search(r"[\d.]+", s)
-        return float(m.group()) if m else None
-
     pn, gn = _first_num(pv), _first_num(gv)
-    if pn is not None and gn is not None and gn != 0:
-        if abs(pn - gn) / abs(gn) <= tol:
+    if pn is not None and gn is not None:
+        if gn == 0:
+            if pn == 0:
+                return True
+        elif abs(pn - gn) / abs(gn) <= tol:
             return True
 
-    range_m = re.match(r"([\d.]+)[^\d.]+([\d.]+)", gv)
+    range_m = _RANGE_RE.match(gv)
     if range_m and pn is not None:
-        lo, hi = float(range_m.group(1)), float(range_m.group(2))
+        lo, hi = sorted((float(range_m.group(1)), float(range_m.group(2))))
         if lo <= pn <= hi:
             return True
 
     return False
+
+
+# A signed number with optional decimals and exponent ("-40", "1.2e9", ".5").
+# The old pattern [\d.]+ matched a lone "." (float(".") -> crash), dropped the
+# minus sign (-40 matched 40) and read "1.2e9" as 1.2.
+_NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?"
+_NUM_RE = re.compile(_NUM)
+_RANGE_RE = re.compile(rf"({_NUM})\s*(?:-|to|~|\u2013)\s*({_NUM})")
+
+
+def _first_num(s: str) -> Optional[float]:
+    m = _NUM_RE.search(s)
+    if not m:
+        return None
+    try:
+        return float(m.group())
+    except ValueError:
+        return None
 
 
 def _load_records(path: str) -> List[Dict]:
