@@ -11,8 +11,10 @@ from typing import Dict, Any, Optional
 
 
 # Backend PDF extraction Logic
-API_KEY = ""  
-API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key={API_KEY}"
+# Key comes from the environment (never hard-code it) and goes in a header.
+API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 SCHEMA = {
     "type": "OBJECT",
@@ -49,18 +51,14 @@ def call_gemini_from_bytes(pdf_bytes: bytes, filename: str) -> Optional[Dict[str
         return None
 
     prompt = (
-         "Extract all experimental data from this research paper. "
-         "For each measurement, extract: "
-         "- experiment_name, measured_value, unit, uncertainty, method, conditions. "
-         "Return as JSON."
-        # "You are an expert materials scientist. From the attached PDF, extract the material name, "
-        # "abbreviation, and ALL properties across categories (Mechanical, Thermal, Electrical, Physical, "
-        # "Optical, Rheological, etc.). Return them as 'mechanical_properties' (a single list). "
-        # "For each property, you MUST extract:\n"
-        # "- property_name\n- value (or range)\n- unit\n"
-        # "- english (converted or alternate units, e.g., psi, °F, inches; write '' if not provided)\n"
-        # "- test_condition\n- comments (include any notes, footnotes, standards, remarks; write '' if none)\n"
-        # "All fields including english and comments are REQUIRED. Respond ONLY with valid JSON following the schema."
+        "You are an expert materials scientist. From the attached PDF, extract the material name, "
+        "abbreviation, and ALL properties across categories (Mechanical, Thermal, Electrical, Physical, "
+        "Optical, Rheological, etc.). Return them as 'mechanical_properties' (a single list). "
+        "For each property, you MUST extract:\n"
+        "- section\n- property_name\n- value (or range)\n- unit\n"
+        "- english (converted or alternate units, e.g., psi, \u00b0F, inches; write '' if not provided)\n"
+        "- test_condition\n- comments (include any notes, footnotes, standards, remarks; write '' if none)\n"
+        "Respond ONLY with valid JSON following the schema."
     )
 
     payload = {
@@ -80,7 +78,7 @@ def call_gemini_from_bytes(pdf_bytes: bytes, filename: str) -> Optional[Dict[str
     }
 
     try:
-        r = requests.post(API_URL, json=payload, timeout=300)
+        r = requests.post(API_URL, json=payload, headers={"x-goog-api-key": API_KEY}, timeout=300)
         r.raise_for_status()
         data = r.json()
         
@@ -135,7 +133,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 DB_PATH = "output_materials.db"
 EXCEL_PATH = "5.1__actual.xlsx"
 OUTPUT_EXCEL = "5.1__filled.xlsx"
-GEMINI_KEY = ""
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 
@@ -164,14 +162,14 @@ Rules:
 
     response = requests.post(
         GEMINI_URL,
-        params={"key": GEMINI_KEY},
+        headers={"x-goog-api-key": GEMINI_KEY},
         json=payload,
         timeout=60
     ).json()
 
     try:
         ans = response["candidates"][0]["content"]["parts"][0]["text"].strip().upper()
-    except:
+    except (KeyError, IndexError, TypeError):
         return False
 
     return ans == "YES"
@@ -180,7 +178,15 @@ Rules:
 # ==========================
 # SEMANTIC MATCHER (fallback)
 # ==========================
-embed_model = SentenceTransformer("all-MiniLM-L6-v2")
+_embed_model = None
+
+
+def get_embed_model():
+    # Loaded on first use, not at import time.
+    global _embed_model
+    if _embed_model is None:
+        _embed_model = SentenceTransformer("all-MiniLM-L6-v2")
+    return _embed_model
 
 def semantic_match(excel_prop, df_section):
     if df_section.empty:
@@ -188,8 +194,8 @@ def semantic_match(excel_prop, df_section):
 
     # compute embeddings
     db_props = df_section["property_name"].tolist()
-    db_vecs = embed_model.encode(db_props, convert_to_numpy=True)
-    q_vec = embed_model.encode([excel_prop], convert_to_numpy=True)
+    db_vecs = get_embed_model().encode(db_props, convert_to_numpy=True)
+    q_vec = get_embed_model().encode([excel_prop], convert_to_numpy=True)
 
     sims = cosine_similarity(q_vec, db_vecs)[0]
 
@@ -211,85 +217,92 @@ def semantic_match(excel_prop, df_section):
 # ==========================
 # MAIN PIPELINE
 # ==========================
-conn = sqlite3.connect(DB_PATH)
+def main():
+    """Fill the Excel template from the extracted SQLite DB (one sheet per material)."""
+    conn = sqlite3.connect(DB_PATH)
 
-# Get material tables
-tables = pd.read_sql_query(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
-    conn
-)["name"].tolist()
+    # Get material tables
+    tables = pd.read_sql_query(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';",
+        conn
+    )["name"].tolist()
 
-print(f"Detected tables: {tables}")
+    print(f"Detected tables: {tables}")
 
-# Load Excel template once
-df_excel_template = pd.read_excel(EXCEL_PATH)
-cols = df_excel_template.columns.tolist()
+    # Load Excel template once
+    df_excel_template = pd.read_excel(EXCEL_PATH)
+    cols = df_excel_template.columns.tolist()
 
-section_col = next((c for c in cols if "section" in c.lower()), None)
-prop_col = next((c for c in cols if "property" in c.lower()), cols[0])
+    section_col = next((c for c in cols if "section" in c.lower()), None)
+    prop_col = next((c for c in cols if "property" in c.lower()), cols[0])
 
-print(f"Detected section column: {section_col}")
-print(f"Detected property column: {prop_col}")
+    print(f"Detected section column: {section_col}")
+    print(f"Detected property column: {prop_col}")
 
-with pd.ExcelWriter(OUTPUT_EXCEL, engine="openpyxl") as writer:
+    with pd.ExcelWriter(OUTPUT_EXCEL, engine="openpyxl") as writer:
 
-    for table in tables:
-        print(f"\nProcessing table: {table}")
+        for table in tables:
+            print(f"\nProcessing table: {table}")
 
-        # Load DB table
-        df_db = pd.read_sql_query(f"""
-            SELECT section, property_name, value, unit, english, comments
-            FROM '{table}'
-        """, conn)
+            # Load DB table (quote the name so odd table names can't break the SQL)
+            quoted_table = '"' + table.replace('"', '""') + '"'
+            df_db = pd.read_sql_query(f"""
+                SELECT section, property_name, value, unit, english, comments
+                FROM {quoted_table}
+            """, conn)
 
-        df_excel = df_excel_template.copy()
-        df_excel["Matched Property"] = ""
-        df_excel["Value"] = ""
-        df_excel["Unit"] = ""
-        df_excel["English"] = ""
-        df_excel["Comments"] = ""
+            df_excel = df_excel_template.copy()
+            df_excel["Matched Property"] = ""
+            df_excel["Value"] = ""
+            df_excel["Unit"] = ""
+            df_excel["English"] = ""
+            df_excel["Comments"] = ""
 
-        # Process each Excel property
-        for i, row in df_excel.iterrows():
-            excel_prop = str(row[prop_col]).strip()
-            excel_section = str(row.get(section_col, "")).strip().lower()
+            # Process each Excel property
+            for i, row in df_excel.iterrows():
+                excel_prop = str(row[prop_col]).strip()
+                excel_section = (str(row.get(section_col, "")).strip().lower() if section_col else "")
 
 
-            if section_col:
-                df_sec = df_db[df_db["section"].str.lower() == excel_section]
-            else:
-                df_sec = df_db
+                if section_col:
+                    df_sec = df_db[df_db["section"].fillna("").str.lower() == excel_section]
+                else:
+                    df_sec = df_db
 
-            # ==========================
-            # 1️ EXACT MATCH
-            # ==========================
-            exact = df_sec[df_sec["property_name"].str.lower() == excel_prop.lower()]
+                # ==========================
+                # 1️ EXACT MATCH
+                # ==========================
+                exact = df_sec[df_sec["property_name"].fillna("").str.lower() == excel_prop.lower()]
 
-            if not exact.empty:
-                r = exact.iloc[0]
-                df_excel.at[i, "Matched Property"] = r["property_name"]
-                df_excel.at[i, "Value"] = r["value"]
-                df_excel.at[i, "Unit"] = r["unit"]
-                df_excel.at[i, "English"] = r["english"]
-                df_excel.at[i, "Comments"] = r["comments"]
-                continue  # done
+                if not exact.empty:
+                    r = exact.iloc[0]
+                    df_excel.at[i, "Matched Property"] = r["property_name"]
+                    df_excel.at[i, "Value"] = r["value"]
+                    df_excel.at[i, "Unit"] = r["unit"]
+                    df_excel.at[i, "English"] = r["english"]
+                    df_excel.at[i, "Comments"] = r["comments"]
+                    continue  # done
 
-            # ==========================
-            # 2️ SEMANTIC + GEMINI MATCH
-            # ==========================
-            best = semantic_match(excel_prop, df_sec)
+                # ==========================
+                # 2️ SEMANTIC + GEMINI MATCH
+                # ==========================
+                best = semantic_match(excel_prop, df_sec)
 
-            if best is not None:
-                df_excel.at[i, "Matched Property"] = best["property_name"]
-                df_excel.at[i, "Value"] = best["value"]
-                df_excel.at[i, "Unit"] = best["unit"]
-                df_excel.at[i, "English"] = best["english"]
-                df_excel.at[i, "Comments"] = best["comments"]
-            else:
-                df_excel.at[i, "Matched Property"] = ""
+                if best is not None:
+                    df_excel.at[i, "Matched Property"] = best["property_name"]
+                    df_excel.at[i, "Value"] = best["value"]
+                    df_excel.at[i, "Unit"] = best["unit"]
+                    df_excel.at[i, "English"] = best["english"]
+                    df_excel.at[i, "Comments"] = best["comments"]
+                else:
+                    df_excel.at[i, "Matched Property"] = ""
 
-        # Write one sheet per material
-        df_excel.to_excel(writer, sheet_name=table[:31], index=False)
+            # Write one sheet per material
+            df_excel.to_excel(writer, sheet_name=table[:31], index=False)
 
-print(f"\nDONE → Final filled Excel: {OUTPUT_EXCEL}")
-conn.close()
+    print(f"\nDONE → Final filled Excel: {OUTPUT_EXCEL}")
+    conn.close()
+
+
+if __name__ == "__main__":
+    main()

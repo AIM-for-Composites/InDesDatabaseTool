@@ -1,8 +1,14 @@
 import streamlit as st
 import pandas as pd
 from PIL import Image
+import os
 import re
 import base64
+
+from page_files.categorized.material_utils import (
+    extract_matrix_fiber_from_abbr,
+    plot_image_filename,
+)
 
 with open("images/Materials_bg_InDeS.png", "rb") as f:
     encoded = base64.b64encode(f.read()).decode()
@@ -10,53 +16,6 @@ with open("images/Materials_bg_InDeS.png", "rb") as f:
 image_url = f"data:image/png;base64,{encoded}"
 
 st.set_page_config(initial_sidebar_state="expanded")  
-
-
-def extract_matrix_fiber_from_abbr(abbr: str):
-    if not isinstance(abbr, str):
-        return None, None
-
-    text = abbr.lower()
-
-    matrix_map = {
-        "epoxy": "Epoxy",
-        "cyanate ester": "Cyanate Ester",
-        "cynate ester": "Cyanate Ester",  
-        "polypropylene": "Polypropylene",
-        "pp": "Polypropylene",
-        "peek": "PEEK",
-        "pei": "PEI",
-        "nylon": "Nylon",
-        "pa6": "PA6",
-        "polyester": "Polyester",
-        "vinyl ester": "Vinyl Ester",
-        "phenolic": "Phenolic"
-    }
-
-    matrix = None
-    for key, val in matrix_map.items():
-        if key in text:
-            matrix = val
-            break
-
-    fiber_map = {
-        "carbon": "Carbon Fiber",
-        "glass": "Glass Fiber",
-        "e-glass": "E-Glass Fiber",
-        "s-glass": "S-Glass Fiber",
-        "aramid": "Aramid Fiber",
-        "kevlar": "Kevlar Fiber",
-        "basalt": "Basalt Fiber",
-        "natural": "Natural Fiber"
-    }
-
-    fiber = None
-    for key, val in fiber_map.items():
-        if key in text:
-            fiber = val
-            break
-
-    return matrix, fiber
 
 
 def main():
@@ -127,7 +86,7 @@ def main():
     def load_data(material_type):
         file_map = {
             "Composites": "data/Composites_material_data.csv",
-            "Polymers": "data/polymers_material_data.csv",
+            "Polymers": "data/Polymers_material_data.csv",
             "Fibers": "data/Fibers_material_data.csv",
         }
         return pd.read_csv(file_map[material_type])
@@ -171,10 +130,27 @@ def main():
             sel = st.session_state[key]["selection"]["cells"]
             if sel:
                 row_idx = sel[0][0]
-                return df.iloc[row_idx][column_name]
+                if 0 <= row_idx < len(df):
+                    return df.iloc[row_idx][column_name]
         return None
 
-    mat = get_selected_value(materials_df, "material_table", "material_abbreviation")
+    def apply_composite_filters(frame):
+        # The table the user clicks is the filtered one, so the selected row
+        # index must be read against the same filtered frame.
+        if st.session_state.material_type != "Composites":
+            return frame
+        out = frame
+        matrix_choice = st.session_state.get("matrix_filter", "All")
+        fiber_choice = st.session_state.get("fiber_filter", "All")
+        if matrix_choice != "All":
+            out = out[out["Matrix"] == matrix_choice]
+        if fiber_choice != "All":
+            out = out[out["Fiber"] == fiber_choice]
+        return out.reset_index(drop=True)
+
+    mat = get_selected_value(
+        apply_composite_filters(materials_df), "material_table", "material_abbreviation"
+    )
 
     properties_df = pd.DataFrame(columns=["property_name", "section"])
 
@@ -241,22 +217,15 @@ def main():
 
         fcol1, fcol2, _ = st.columns([2, 2, 6])
         with fcol1:
-            selected_matrix = st.selectbox("Matrix Material", ["All"] + matrix_options)
+            selected_matrix = st.selectbox(
+                "Matrix Material", ["All"] + matrix_options, key="matrix_filter"
+            )
         with fcol2:
-            selected_fiber = st.selectbox("Fiber Material", ["All"] + fiber_options)
+            selected_fiber = st.selectbox(
+                "Fiber Material", ["All"] + fiber_options, key="fiber_filter"
+            )
 
-    filtered_materials_df = materials_df.copy()
-
-    if st.session_state.material_type == "Composites":
-        if selected_matrix != "All":
-            filtered_materials_df = filtered_materials_df[
-                filtered_materials_df["Matrix"] == selected_matrix
-            ]
-
-    if selected_fiber != "All":
-        filtered_materials_df = filtered_materials_df[
-            filtered_materials_df["Fiber"] == selected_fiber
-        ]
+    filtered_materials_df = apply_composite_filters(materials_df)
 
     st.dataframe(
         filtered_materials_df.style.set_properties(**{
@@ -306,7 +275,7 @@ def main():
             st.dataframe(result.T, use_container_width=True)
 
             st.subheader("Property Graph")
-            img_path = f"images/{mat}_{prop}.png"
+            img_path = os.path.join("images", plot_image_filename(mat, prop))
 
             try:
                 img = Image.open(img_path)

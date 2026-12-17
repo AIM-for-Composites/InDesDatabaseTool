@@ -14,15 +14,27 @@ import requests
 import base64
 from typing import Dict, Any, Optional
 from collections import defaultdict
-import base64
+
+from page_files.categorized.material_utils import get_gemini_api_key, plot_image_filename
 
 with open("images/Materials_bg_InDeS.png", "rb") as f:
     encoded = base64.b64encode(f.read()).decode()
 
 image_url = f"data:image/png;base64,{encoded}"
 
-API_KEY = ""
-API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key={API_KEY}"
+# The key comes from the GEMINI_API_KEY environment variable (a Space secret)
+# or .streamlit/secrets.toml, never from source code. It is sent in a header,
+# not the URL, so it cannot leak into error messages or logs.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
+
+def _gemini_headers() -> Dict[str, str]:
+    try:
+        secrets = st.secrets
+    except Exception:
+        secrets = None
+    return {"x-goog-api-key": get_gemini_api_key(secrets)}
 
 SCHEMA = {
     "type": "OBJECT",
@@ -122,8 +134,13 @@ def call_gemini_from_bytes(pdf_bytes: bytes, filename: str) -> Optional[Dict[str
         }
     }
 
+    headers = _gemini_headers()
+    if not headers["x-goog-api-key"]:
+        st.error("No Gemini API key set. Add GEMINI_API_KEY as a Space secret or in .streamlit/secrets.toml.")
+        return None
+
     try:
-        r = requests.post(API_URL, json=payload, timeout=300)
+        r = requests.post(API_URL, json=payload, headers=headers, timeout=300)
         r.raise_for_status()
         data = r.json()
         
@@ -582,7 +599,7 @@ def save_matched_images(df: pd.DataFrame, image_results: list, save_dir: str = "
                     
                     # CRITICAL FIX: Use the EXACT property name from database, not caption
                     # This must match exactly what Page 1 searches for
-                    filename = f"{mat_abbr}_{prop}.png"
+                    filename = plot_image_filename(mat_abbr, prop)
                     filepath = os.path.join(save_dir, filename)
                     
                     # Save the image
@@ -606,7 +623,7 @@ def save_single_image_with_property(img_array, mat_abbr: str, property_name: str
     os.makedirs(save_dir, exist_ok=True)
     
     # Use exact same naming convention as save_matched_images
-    filename = f"{mat_abbr}_{property_name}.png"
+    filename = plot_image_filename(mat_abbr, property_name)
     filepath = os.path.join(save_dir, filename)
     
     # Save the image
@@ -901,7 +918,7 @@ def main():
                                                         "path": filepath
                                                     }
                                                     
-                                                    st.success(f" Saved as `{mat_abbr}_{selected_property}.png`")
+                                                    st.success(f" Saved as `{os.path.basename(filepath)}`")
                                                     st.rerun()
                                                 else:
                                                     st.warning("Please select a property first")
